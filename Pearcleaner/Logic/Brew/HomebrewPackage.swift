@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: distinguish Homebrew packages by kind, name and tap.
+// Modified in this fork: identify packages and track upgrades by kind, name and tap.
 
 import Foundation
 
@@ -312,11 +312,20 @@ struct OutdatedVersionInfo: Equatable, Hashable {
     let available: String
 }
 
-extension Dictionary where Key == HomebrewPackageID, Value == OutdatedVersionInfo {
-    /// Keep the visible selection order, skipping stale or repeated rows.
-    func upgradeTargets(for selection: [HomebrewPackageID]) -> [HomebrewPackageID] {
-        var seen = Set<HomebrewPackageID>()
-        return selection.filter { self[$0] != nil && seen.insert($0).inserted }
+struct HomebrewUpgradeState {
+    private(set) var inProgress = Set<HomebrewPackageID>()
+
+    /// Claim the entire selection in order before the first upgrade can suspend.
+    /// A stale row or an overlapping batch cannot claim an installation twice.
+    mutating func begin(
+        _ selection: [HomebrewPackageID],
+        outdated: [HomebrewPackageID: OutdatedVersionInfo]
+    ) -> [HomebrewPackageID] {
+        selection.filter { outdated[$0] != nil && inProgress.insert($0).inserted }
+    }
+
+    mutating func finish(_ id: HomebrewPackageID) {
+        inProgress.remove(id)
     }
 }
 

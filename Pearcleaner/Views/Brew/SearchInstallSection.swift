@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: bind Brew rows, selections and actions to their exact installation.
+// Modified in this fork: bind Brew rows, selections and concurrent actions to their exact installation.
 
 import SwiftUI
 import AlinFoundation
@@ -37,8 +37,6 @@ struct SearchInstallSection: View {
     @State private var searchType: HomebrewSearchType = .installed
     @State private var installedCollapsedCategories: Set<String> = []
     @State private var availableCollapsedCategories: Set<String> = []
-    @State private var updatingPackages: Set<HomebrewPackageID> = []
-    @State private var isUpdatingAll: Bool = false
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
     @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
     @AppStorage("settings.brew.showOnlyInstalledOnRequest") private var showOnlyInstalledOnRequest: Bool = false
@@ -79,17 +77,13 @@ struct SearchInstallSection: View {
     }
 
     private func updateAllOutdated(packages: [HomebrewSearchResult]) {
+        let targets = brewManager.upgrades.begin(packages.map(\.id), outdated: brewManager.outdatedPackagesMap)
+        guard !targets.isEmpty else { return }
+
         Task { @MainActor in
-            guard !isUpdatingAll else { return }
-            isUpdatingAll = true
-            defer { isUpdatingAll = false }
-
             var updatedPackages: [HomebrewPackageID] = []
-            let targets = brewManager.outdatedPackagesMap.upgradeTargets(for: packages.map(\.id))
             for id in targets {
-                updatingPackages.insert(id)
-                defer { updatingPackages.remove(id) }
-
+                defer { brewManager.upgrades.finish(id) }
                 do {
                     try await HomebrewController.shared.upgradePackage(id)
                     updatedPackages.append(id)
@@ -249,7 +243,6 @@ struct SearchInstallSection: View {
                                                 },
                                                 isFirst: true,
                                                 onPackageSelected: onPackageSelected,
-                                                updatingPackages: updatingPackages,
                                                 brewManager: brewManager,
                                                 onUpdateAll: filteredOutdated.count > 1 ? {
                                                     updateAllOutdated(packages: filteredOutdated)
@@ -280,7 +273,6 @@ struct SearchInstallSection: View {
                                             },
                                             isFirst: !isOutdatedVisible,
                                             onPackageSelected: onPackageSelected,
-                                            updatingPackages: updatingPackages,
                                             brewManager: brewManager,
                                             onUpdateAll: nil,
                                             colorScheme: colorScheme,
@@ -305,7 +297,6 @@ struct SearchInstallSection: View {
                                             },
                                             isFirst: false,
                                             onPackageSelected: onPackageSelected,
-                                            updatingPackages: updatingPackages,
                                             brewManager: brewManager,
                                             onUpdateAll: nil,
                                             colorScheme: colorScheme,
@@ -330,8 +321,6 @@ struct SearchInstallSection: View {
                                                 },
                                                 isFirst: true,
                                                 onPackageSelected: onPackageSelected,
-                                                updatingPackages: updatingPackages,
-                                                brewManager: brewManager,
                                                 colorScheme: colorScheme
                                             )
                                         }
@@ -352,8 +341,6 @@ struct SearchInstallSection: View {
                                                 },
                                                 isFirst: false,
                                                 onPackageSelected: onPackageSelected,
-                                                updatingPackages: updatingPackages,
-                                                brewManager: brewManager,
                                                 colorScheme: colorScheme
                                             )
                                         }
@@ -414,7 +401,6 @@ struct SearchResultRowView: View {
     let result: HomebrewSearchResult
     private var isCask: Bool { result.isCask }
     let onInfoTapped: () -> Void
-    let updatingPackages: Set<HomebrewPackageID>
     @EnvironmentObject var brewManager: HomebrewManager
     @Environment(\.colorScheme) var colorScheme
     @AppStorage("settings.general.confirmAlert") private var confirmAlert: Bool = false
@@ -521,11 +507,12 @@ struct SearchResultRowView: View {
 
     @ViewBuilder
     private var actionButtons: some View {
-        if isInstalling || updatingPackages.contains(result.id) {
+        let isUpdating = brewManager.upgrades.inProgress.contains(result.id)
+        if isInstalling || isUpdating {
             HStack(spacing: 6) {
                 ProgressView()
                     .scaleEffect(0.8)
-                Text("Installing...")
+                Text(isUpdating ? "Updating..." : "Installing...")
                     .font(.caption)
                     .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
             }
@@ -840,9 +827,11 @@ struct SearchResultRowView: View {
     }
 
     private func performUpdate() {
-        Task {
-            await MainActor.run { isInstalling = true }
-            defer { Task { @MainActor in isInstalling = false } }
+        let id = result.id
+        guard !brewManager.upgrades.begin([id], outdated: brewManager.outdatedPackagesMap).isEmpty else { return }
+
+        Task { @MainActor in
+            defer { brewManager.upgrades.finish(id) }
 
             do {
                 // Check if formula is pinned before updating
@@ -850,29 +839,29 @@ struct SearchResultRowView: View {
 
                 // If pinned, unpin before updating
                 if wasPinned {
-                    try await HomebrewController.shared.unpinPackage(name: result.id.fullName)
+                    try await HomebrewController.shared.unpinPackage(name: id.fullName)
                 }
 
                 // Perform the update
                 var updateSucceeded = false
                 do {
-                    try await HomebrewController.shared.upgradePackage(result.id)
+                    try await HomebrewController.shared.upgradePackage(id)
                     updateSucceeded = true
                 } catch {
                     // Re-pin if update failed and package was originally pinned
                     if wasPinned {
-                        try? await HomebrewController.shared.pinPackage(name: result.id.fullName)
+                        try? await HomebrewController.shared.pinPackage(name: id.fullName)
                     }
                     throw error  // Re-throw to be caught by outer catch
                 }
 
                 // Re-pin at new version if update succeeded and was originally pinned
                 if wasPinned && updateSucceeded {
-                    try await HomebrewController.shared.pinPackage(name: result.id.fullName)
+                    try await HomebrewController.shared.pinPackage(name: id.fullName)
                 }
 
                 // Targeted refresh - only update this specific package (much faster than full scan)
-                await brewManager.refreshSpecificPackages([result.id])
+                await brewManager.refreshSpecificPackages([id])
 
                 // Refresh AppState.sortedApps to reflect updated version (casks only)
                 if isCask {
@@ -2557,7 +2546,6 @@ struct InstalledCategoryView: View {
     let onToggle: () -> Void
     let isFirst: Bool
     let onPackageSelected: (HomebrewSearchResult, Bool) -> Void
-    let updatingPackages: Set<HomebrewPackageID>
     let brewManager: HomebrewManager
     let onUpdateAll: (() -> Void)?
     let colorScheme: ColorScheme
@@ -2644,7 +2632,7 @@ struct InstalledCategoryView: View {
                     .help("Sort by \(sortOption.rawValue)")
 
                     // Show "Update All" button if provided
-                    if let onUpdateAll = onUpdateAll {
+                    if let onUpdateAll, packages.contains(where: { !brewManager.upgrades.inProgress.contains($0.id) }) {
                         Button {
                             onUpdateAll()
                         } label: {
@@ -2666,8 +2654,7 @@ struct InstalledCategoryView: View {
                     ForEach(sortedPackages) { result in
                         SearchResultRowView(
                             result: result,
-                            onInfoTapped: { onPackageSelected(result, result.isCask) },
-                            updatingPackages: updatingPackages
+                            onInfoTapped: { onPackageSelected(result, result.isCask) }
                         )
                     }
                 }
@@ -2684,8 +2671,6 @@ struct AvailableCategoryView: View {
     let onToggle: () -> Void
     let isFirst: Bool
     let onPackageSelected: (HomebrewSearchResult, Bool) -> Void
-    let updatingPackages: Set<HomebrewPackageID>
-    let brewManager: HomebrewManager
     let colorScheme: ColorScheme
 
     var body: some View {
@@ -2725,8 +2710,7 @@ struct AvailableCategoryView: View {
                     ForEach(packages) { result in
                         SearchResultRowView(
                             result: result,
-                            onInfoTapped: { onPackageSelected(result, result.isCask) },
-                            updatingPackages: updatingPackages
+                            onInfoTapped: { onPackageSelected(result, result.isCask) }
                         )
                     }
                 }

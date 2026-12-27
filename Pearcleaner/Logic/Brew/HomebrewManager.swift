@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: keep installed categories and update state separate by package identity.
+// Modified in this fork: share update status and active upgrades across rows by package identity.
 
 import Foundation
 import AlinFoundation
@@ -42,6 +42,7 @@ class HomebrewManager: ObservableObject {
     @Published var installedFormulae: [InstalledPackage] = []
     @Published var installedCasks: [InstalledPackage] = []
     @Published private(set) var outdatedPackagesMap: [HomebrewPackageID: OutdatedVersionInfo] = [:]
+    @Published var upgrades = HomebrewUpgradeState()
     @Published var isLoadingOutdated: Bool = false
 
     // Organized categories for Browse tab (matches UpdateManager pattern)

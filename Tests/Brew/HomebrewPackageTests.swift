@@ -1,3 +1,4 @@
+// Modified in this fork: exercise overlapping single and batch upgrades.
 // Run from the repository root. No Homebrew installation or network needed.
 // tmp=$(mktemp -d) && swiftc Pearcleaner/Logic/Brew/HomebrewPackage.swift Tests/Brew/HomebrewPackageTests.swift -o "$tmp/check" && "$tmp/check"
 
@@ -41,24 +42,43 @@ struct HomebrewPackageTests {
                      ["upgrade", "--cask", "vendor/apps/tool"])
 
         // A filtered batch keeps selection order and schedules each installed target once.
-        let batch = updates.upgradeTargets(for: [cask, formula, cask, renamed])
+        var upgrades = HomebrewUpgradeState()
+        let batch = upgrades.begin([cask, formula, cask, renamed], outdated: updates)
         precondition(batch.map(\.upgradeArguments) == [
             ["upgrade", "--cask", "codexbar"], ["upgrade", "--formula", "steipete/tap/codexbar"]
         ])
+        // Reserve the entire batch before its first request can suspend.
+        precondition(upgrades.begin([formula], outdated: updates).isEmpty)
+        precondition(upgrades.begin([cask, formula], outdated: updates).isEmpty)
+        upgrades.finish(cask)
+        upgrades.finish(formula)
         updates.removeValue(forKey: cask)
-        precondition(updates.upgradeTargets(for: [cask, formula]) == [formula])
+        precondition(upgrades.begin([cask, formula], outdated: updates) == [formula])
+        precondition(upgrades.begin([otherTap], outdated: tapped) == [otherTap])
+        upgrades.finish(otherTap)
+        upgrades.finish(formula)
         precondition(HomebrewOutdatedPackage.versionsByID([gui])[formula] == nil)
 
         let collision = HomebrewOutdatedPackage(id: transmission, installedVersion: "4.0", availableVersion: "4.1")
         let onlyCask = HomebrewOutdatedPackage.versionsByID([collision])
-        precondition(onlyCask.upgradeTargets(for: [sameName, transmission, renamed]) == [transmission])
+        precondition(upgrades.begin([sameName, transmission, renamed], outdated: onlyCask) == [transmission])
 
         let other = HomebrewOutdatedPackage(id: sameName, installedVersion: "5.0", availableVersion: "5.0_1")
         let both = HomebrewOutdatedPackage.versionsByID([collision, other, collision])
         precondition(both.count == 2 && both[transmission]?.available == "4.1" && both[sameName]?.available == "5.0_1")
-        precondition(both.upgradeTargets(for: [sameName, transmission]).map(\.upgradeArguments) == [
+        // A second row for the cask cannot start it again. An overlapping batch
+        // can still claim the same-name formula, without releasing the cask.
+        precondition(upgrades.begin([transmission], outdated: both).isEmpty)
+        precondition(upgrades.begin([transmission, sameName], outdated: both) == [sameName])
+        upgrades.finish(sameName)
+        precondition(upgrades.inProgress.contains(transmission))
+        upgrades.finish(transmission) // Failed updates remain eligible for retry.
+        precondition(upgrades.begin([sameName, transmission], outdated: both).map(\.upgradeArguments) == [
             ["upgrade", "--formula", "transmission"], ["upgrade", "--cask", "transmission"]
         ])
+        upgrades.finish(sameName)
+        upgrades.finish(transmission)
+        precondition(upgrades.inProgress.isEmpty)
         precondition(HomebrewOutdatedPackage.versionsByID([other])[transmission] == nil)
         print("Homebrew package identity and upgrade checks passed")
     }
