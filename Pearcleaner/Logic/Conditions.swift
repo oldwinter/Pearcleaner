@@ -3,11 +3,14 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 4/15/24.
+//  Modified by oldwinter to retain exact bundle IDs for targeted uninstall rules.
 //
 
 import Foundation
 
 struct Condition: Codable {
+    // Keep the existing normalized key for the orphan scanner.
+    let exactBundleIdentifier: String?
     var bundle_id: String
     var include: [String]
     var exclude: [String]
@@ -15,6 +18,7 @@ struct Condition: Codable {
     var excludeForce: [URL]?
 
     init(bundle_id: String, include: [String], exclude: [String], includeForce: [String]? = nil, excludeForce: [String]? = nil) {
+        self.exactBundleIdentifier = bundle_id.lowercased()
         self.bundle_id = bundle_id.pearFormat()
         self.include = include.map { $0.pearFormat() }
         self.exclude = exclude.map { $0.pearFormat() }

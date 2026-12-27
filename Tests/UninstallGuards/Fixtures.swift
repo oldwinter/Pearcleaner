@@ -32,9 +32,12 @@ final class FixtureFileManager: Foundation.FileManager, @unchecked Sendable {
 final class NSMetadataQuery: NSObject {
     static var hits: [URL] = []
     var predicate: NSPredicate?
-    var searchScopes: [String] = []
+    var searchScopes: [Any] = []
     var results: [Any] { Self.hits.compactMap(NSMetadataItem.init) }
     func start() {
+        let scopes = searchScopes.compactMap { ($0 as? URL)?.path }
+        precondition(scopes.contains(home + "/Library/Preferences"))
+        precondition(scopes.allSatisfy { $0.hasPrefix(home + "/Library/") || $0 == home + "/.config" })
         _ = Timer.scheduledTimer(withTimeInterval: 0.001, repeats: false) { _ in
             NotificationCenter.default.post(name: .NSMetadataQueryDidFinishGathering, object: self)
         }
@@ -80,7 +83,7 @@ final class AppState {
 final class FolderSettingsManager {
     static let shared = FolderSettingsManager()
     var fileFolderPathsApps: [String] = []
-    var folderPaths = [home + "/Applications", home + "/Documents/Tools", home + "/Custom/Editor"]
+    var folderPaths = [home + "/Applications", home + "/Documents/Tools", home + "/Custom/Editor", home + "/.config/EDITOR/"]
 }
 
 struct ZombieFileStorage {
@@ -100,4 +103,3 @@ func checkAppBundleArchitecture(at path: String) -> String { "" }
 func getIconForFileOrFolderNS(atPath path: URL) -> NSImage? { nil }
 func totalSizeOnDisk(for path: URL) -> Int64 { 0 }
 func darwinCT() -> (String, String) { (home + "/Cache", home + "/Temp") }
-func listAppSupportDirectories() -> [String] { ["Acme", "Google"] }

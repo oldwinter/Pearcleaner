@@ -11,12 +11,14 @@ trap 'rm -r "$build"' EXIT
     sed -n '/^    func pearFormat()/,/^    }/p' Pearcleaner/Logic/Utilities.swift
     echo '}'
     sed -n '/^enum SearchSensitivityLevel:/,/^}/p' Pearcleaner/Views/Settings/General.swift
+    sed -n '/^func listAppSupportDirectories()/,/^}/p' Pearcleaner/Logic/Logic.swift
 } > "$build/Definitions.swift"
 
 # The app's logging and icon dependencies are stubbed in Fixtures.swift.
 touch "$build/AlinFoundation.swift"
-swiftc -emit-module -module-name AlinFoundation "$build/AlinFoundation.swift" -o "$build/AlinFoundation.swiftmodule"
-set -- -swift-version 5 -I "$build" "$build/Definitions.swift" \
+target="$(uname -m)-apple-macosx13.0"
+swiftc -target "$target" -emit-module -module-name AlinFoundation "$build/AlinFoundation.swift" -o "$build/AlinFoundation.swiftmodule"
+set -- -target "$target" -swift-version 5 -I "$build" "$build/Definitions.swift" \
     Pearcleaner/Logic/AppPathsFetch.swift Pearcleaner/Logic/Conditions.swift Pearcleaner/Logic/Locations.swift \
     Tests/UninstallGuards/Fixtures.swift
 # Check system API integration first. Only the second, isolated build is executed.
