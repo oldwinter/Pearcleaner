@@ -1,4 +1,4 @@
-// Maintenance fork regression tests for the real CLI with synthetic roots.
+// Modified in the maintenance fork to cover help dispatch and incomplete directory scans.
 import Foundation
 
 let manager = FileManager.default
@@ -49,13 +49,13 @@ func snapshot() throws -> [String: Data] {
 
 @discardableResult
 func run(_ args: [String], via executable: URL = direct, settings: String = "gui",
-         failure: String? = nil) throws -> String {
+         term: String? = nil, failure: String? = nil) throws -> String {
     let before = try snapshot()
     let process = Process()
     process.executableURL = executable
     process.arguments = args
     process.environment = ["ORPHAN_FIXTURE": root.path, "SETTINGS": settings, "INVOKED_AS": executable.lastPathComponent]
-    if executable == direct { process.environment?["TERM"] = "dumb" }
+    if let term { process.environment?["TERM"] = term }
     process.standardInput = FileHandle.nullDevice
     let out = Pipe(), err = Pipe()
     process.standardOutput = out
@@ -64,10 +64,11 @@ func run(_ args: [String], via executable: URL = direct, settings: String = "gui
     process.waitUntilExit()
     let output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     let error = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-    let context = "\(args) status \(process.terminationStatus)\n\(output)\n\(error)"
+    let context = "\(executable.lastPathComponent) \(args) TERM=\(term ?? "unset") status \(process.terminationStatus)\n\(output)\n\(error)"
     check(process.terminationReason == .exit, context)
     if let failure {
         check(process.terminationStatus != 0 && output.isEmpty && error.contains(failure), context)
+        if failure != "Usage:" { check(error.contains("Nothing removed."), context) }
     } else {
         check(process.terminationStatus == 0 && error.isEmpty, context)
     }
@@ -84,49 +85,99 @@ try Data("test".utf8).write(to: orphan.appendingPathComponent("data"))
 let orphanFile = support.appendingPathComponent("org.example.Gone.plist")
 try Data("xyz".utf8).write(to: orphanFile)
 
-// Validate parsing before even a missing inventory can be read.
-check(try run(remove + ["--help"]).contains("--dry-run"), "Missing preview help")
+// No GUI initialization or lookup of settings is allowed, even for root help.
+for executable in [direct, link] {
+    for term in [nil, "dumb", "xterm-256color"] {
+        for command in [list, remove] {
+            let flags = ["-h", "--help", "--help-hidden"]
+            let cases = flags.flatMap { [[$0] + command, command + [$0]] } + [["help"] + command]
+            for args in cases {
+                let help = try run(args, via: executable, settings: "no-scan", term: term)
+                check(help.contains("USAGE: pear") && help.contains(command[0]), "Missing help for \(args)")
+                if args.first == remove.first { check(help.contains("--dry-run"), "Missing preview help") }
+            }
+        }
+    }
+}
+print("PASS \(runs) help invocations without GUI or settings access")
+for args in [["list", "list-orphaned"], ["uninstall", "remove-orphaned"],
+             ["ask-password", "--message", "list-orphaned"]] {
+    let result = try run(args, settings: "pass-through")
+    check(result == "Normal launch path\n", "Intercepted unrelated command \(args)")
+}
 for args in [list + ["--dry-run"], remove + ["--dryrun"], remove + ["--dry-run=false"],
              preview + ["--force"], preview + ["--yes"], preview + ["--dry-run"], remove + ["--"],
              remove + ["-AppleLanguages", "--dry-run"], remove + ["YES"], preview + ["extra"]] {
-    try run(args, failure: "Usage:")
+    try run(args, settings: "no-scan", failure: "Usage:")
 }
 print("PASS help, invalid and conflicting arguments")
 
-func inventoryFailure(_ reason: String, settings: String = "gui") throws {
+func scanFailure(_ reason: String, settings: String = "gui") throws {
     for args in [list, preview, remove] { try run(args, via: link, settings: settings, failure: reason) }
 }
 try directory(extra)
-try inventoryFailure("cannot scan")
+try scanFailure("cannot scan")
 try directory(apps)
-try inventoryFailure("no installed applications")
-try inventoryFailure("Invalid application folders", settings: "empty")
-try inventoryFailure("Invalid application folders", settings: "invalid")
+try scanFailure("no installed applications")
+try scanFailure("Invalid application folders", settings: "empty")
+try scanFailure("Invalid application folders", settings: "invalid")
 try app(apps.appendingPathComponent("Signal.app"), id: "org.example.Live", name: "Signal")
 try manager.removeItem(at: extra)
-try inventoryFailure("cannot scan") // A good default root cannot mask a missing configured one.
+try scanFailure("cannot scan") // A good default root cannot mask a missing configured one.
 try Data("file".utf8).write(to: extra)
-try inventoryFailure("cannot scan")
+try scanFailure("cannot scan")
 try manager.removeItem(at: extra)
 let broken = extra.appendingPathComponent("Nested/Unknown.app")
 try directory(broken)
-try inventoryFailure("cannot read a bundle identifier")
+try scanFailure("cannot read a bundle identifier")
 try app(broken, id: "  ", name: "Unknown")
-try inventoryFailure("cannot read a bundle identifier")
+try scanFailure("cannot read a bundle identifier")
 try manager.removeItem(at: broken)
 let userApps = root.appendingPathComponent("User/Applications")
 try directory(userApps.deletingLastPathComponent())
 try manager.createSymbolicLink(at: userApps, withDestinationURL: root.appendingPathComponent("Missing"))
-try inventoryFailure("Incomplete application inventory")
+try scanFailure("Incomplete application inventory")
+try manager.removeItem(at: userApps)
+try manager.createSymbolicLink(at: userApps, withDestinationURL: userApps)
+try scanFailure("Incomplete application inventory")
 try manager.removeItem(at: userApps)
 let external = root.appendingPathComponent("External")
 try directory(external)
 let externalLink = extra.appendingPathComponent("Linked")
 try manager.createSymbolicLink(at: externalLink, withDestinationURL: external)
-try inventoryFailure("unresolved application folder link")
+try scanFailure("unresolved application folder link")
+try manager.removeItem(at: externalLink)
+try manager.createSymbolicLink(at: externalLink, withDestinationURL: externalLink)
+try scanFailure("broken or cyclic link")
 try manager.removeItem(at: externalLink)
 try manager.createSymbolicLink(at: externalLink, withDestinationURL: apps)
 print("PASS missing, empty, failed and partial inventories in all three modes")
+
+// Base.app stops normal traversal. Its internal Applications directory is
+// covered only once the user explicitly adds it as another root.
+let base = apps.appendingPathComponent("Base.app")
+let tools = base.appendingPathComponent("Contents/Applications")
+let nestedID = "com.example.NestedTool"
+try app(base, id: "com.example.Base", name: "Base")
+try app(tools.appendingPathComponent("NestedTool.app"), id: nestedID, name: "NestedTool")
+try directory(support.appendingPathComponent(nestedID))
+try manager.createSymbolicLink(at: apps.appendingPathComponent("BaseTools"), withDestinationURL: tools)
+try scanFailure("unresolved application folder link")
+try manager.createSymbolicLink(at: userApps, withDestinationURL: tools)
+let configured = root.appendingPathComponent("Configured")
+try manager.moveItem(at: extra, to: configured)
+try manager.createSymbolicLink(at: extra, withDestinationURL: configured)
+
+// An ordinary file in place of a search directory forces enumeration to
+// fail after finding candidates, without changing filesystem permissions.
+let unreadable = root.appendingPathComponent("Optional")
+try Data("not a directory".utf8).write(to: unreadable)
+try scanFailure("Cannot scan orphan location \(unreadable.path)")
+try manager.removeItem(at: unreadable)
+try directory(unreadable)
+try scanFailure("Cannot scan orphan location \(unreadable.path)", settings: "denied")
+try manager.removeItem(at: unreadable)
+print("PASS linked roots, unvisited nested app directories and candidate scan errors")
 
 try app(extra.appendingPathComponent("Nested/Studio.app"), id: "com.fixture.studio-id", name: "Design Room")
 try app(apps.appendingPathComponent("Arc.app"), id: "a.b", name: "Arc")
@@ -146,7 +197,7 @@ let defaultsOnly = try run(list, settings: "missing")
 check(defaultsOnly.contains("Excluded") && !defaultsOnly.contains("Signal"), defaultsOnly)
 for executable in [direct, link] {
     let paths = [orphan.path, orphanFile.path]
-    let listing = try run(list, via: executable)
+    let listing = try run(list, via: executable, term: "dumb")
     check(listing == paths.joined(separator: "\n") + "\n\nFound 2 orphaned files.\n\n", listing)
     let dry = try run(preview, via: executable)
     check(dry.contains("Dry run:") && dry.contains("4 bytes\t\(paths[0])\n3 bytes\t\(paths[1])\n")

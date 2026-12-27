@@ -1,7 +1,23 @@
-// Maintenance fork regression fixtures. No real defaults, GUI, helper or trash.
+// Modified in the maintenance fork to check GUI startup, settings access and scan errors.
+// No real defaults, GUI, helper or trash.
 import SwiftUI
 
 let home = ProcessInfo.processInfo.environment["ORPHAN_FIXTURE"]!
+
+// Inject a real Cocoa permission error without changing permissions on disk.
+extension ReversePathsSearcher {
+    enum FileManager {
+        static let `default` = FixtureManager()
+    }
+    final class FixtureManager: Foundation.FileManager, @unchecked Sendable {
+        override func contentsOfDirectory(atPath path: String) throws -> [String] {
+            if path == home + "/Optional" && ProcessInfo.processInfo.environment["SETTINGS"] == "denied" {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            return try super.contentsOfDirectory(atPath: path)
+        }
+    }
+}
 
 enum UserDefaults {
     static let standard = MockDefaults()
@@ -11,6 +27,7 @@ enum UserDefaults {
             precondition(URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent ==
                          ProcessInfo.processInfo.environment["INVOKED_AS"])
             switch ProcessInfo.processInfo.environment["SETTINGS"] {
+            case "no-scan", "pass-through": fatalError("Unexpected orphan scan")
             case "empty": return ["settings.folders.apps": [String]()]
             case "invalid": return ["settings.folders.zombie": "broken"]
             case "missing": return nil
@@ -60,6 +77,11 @@ func runSUCommand(_ command: String, skipHelperCheck: Bool) async throws -> (Boo
 
 // Other subcommands and GUI dependencies only need to type-check.
 struct PearcleanerApp: App {
+    static func main() {
+        precondition(ProcessInfo.processInfo.environment["SETTINGS"] == "pass-through",
+                     "Orphan CLI fell through to the GUI")
+        print("Normal launch path")
+    }
     init() { fatalError("GUI initialized") }
     var body: some Scene { WindowGroup { EmptyView() } }
 }

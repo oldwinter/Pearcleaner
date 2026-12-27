@@ -3,7 +3,8 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 3/20/24.
-//  Modified in the maintenance fork: require a complete CLI inventory before matching.
+//  Modified in the maintenance fork: require a complete CLI inventory, verify linked
+//  directories against actual traversal and stop on unreadable search locations.
 //
 
 import Foundation
@@ -36,15 +37,20 @@ struct OrphanInventory {
 
     init(roots: Set<String>, userApplications: String) throws {
         var found: [OrphanAppIdentity] = []
-        let folders = roots.sorted().map { URL(fileURLWithPath: $0, isDirectory: true) }
-        var directories = folders
+        var directories = roots.sorted().map { URL(fileURLWithPath: $0, isDirectory: true) }
+        var scanned = Set<String>()
+        var links: [(source: URL, target: URL)] = []
         while let directory = directories.popLast() {
             do {
-                if directory.pathExtension.lowercased() == "app" {
+                let resolved = directory.resolvingSymlinksInPath()
+                if directory.pathExtension.lowercased() == "app" || resolved.pathExtension.lowercased() == "app" {
                     found.append(try Self.identity(at: directory))
                     continue
                 }
-                for entry in try Self.entries(in: directory, userApplications: userApplications) {
+                guard !scanned.contains(resolved.path),
+                      let entries = try Self.entries(in: resolved, userApplications: userApplications) else { continue }
+                scanned.insert(resolved.path)
+                for entry in entries {
                     if entry.pathExtension.lowercased() == "app" {
                         found.append(try Self.identity(at: entry))
                         continue
@@ -54,7 +60,12 @@ struct OrphanInventory {
                         throw Failure(reason: "cannot inspect \(entry.path)")
                     }
                     if isLink {
-                        try Self.checkLink(entry, in: folders)
+                        let target = entry.resolvingSymlinksInPath()
+                        let type = try target.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        guard type.isSymbolicLink == false, let isFolder = type.isDirectory else {
+                            throw Failure(reason: "broken or cyclic link at \(entry.path)")
+                        }
+                        if isFolder { links.append((entry, target)) }
                     } else if isDirectory {
                         directories.append(entry)
                     }
@@ -65,24 +76,17 @@ struct OrphanInventory {
                 throw Failure(reason: "cannot scan \(directory.path) (\(error.localizedDescription))")
             }
         }
+        // Only an enumerated directory is covered. A root prefix alone misses
+        // directories inside .app bundles, which stop traversal. Check after
+        // all roots so a link can safely point to a later configured folder.
+        for link in links where !scanned.contains(link.target.path) {
+            throw Failure(reason: "unresolved application folder link at \(link.source.path) to \(link.target.path)")
+        }
         guard !found.isEmpty else { throw Failure(reason: "no installed applications found") }
         apps = found
     }
 
-    // A linked folder in another root will be scanned there. Never follow
-    // a cycle or silently skip a link to an unscanned folder.
-    private static func checkLink(_ link: URL, in roots: [URL]) throws {
-        let target = link.resolvingSymlinksInPath()
-        let type = try target.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        let covered = roots.contains {
-            target.pathComponents.starts(with: $0.resolvingSymlinksInPath().pathComponents)
-        }
-        guard type.isSymbolicLink == false, type.isDirectory == false || covered else {
-            throw Failure(reason: "unresolved application folder link at \(link.path)")
-        }
-    }
-
-    private static func entries(in folder: URL, userApplications: String) throws -> [URL] {
+    private static func entries(in folder: URL, userApplications: String) throws -> [URL]? {
         do {
             return try FileManager.default.contentsOfDirectory(
                 at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -91,7 +95,7 @@ struct OrphanInventory {
             guard (try? FileManager.default.destinationOfSymbolicLink(atPath: folder.path)) == nil else {
                 throw Failure(reason: "broken link at \(folder.path)")
             }
-            return []
+            return nil
         }
     }
 
@@ -272,13 +276,24 @@ class ReversePathsSearcher {
         }
     }
 
+    private struct SearchFailure: LocalizedError {
+        let location: String
+        let cause: Error
+        var errorDescription: String? {
+            "Cannot scan orphan location \(location) (\(cause.localizedDescription)). Nothing removed."
+        }
+    }
+
     func reversePathsSearchCLI() throws -> [URL] {
         for location in paths {
             do {
                 try processLocation(location)
-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                // Many of the standard Library subdirectories are optional.
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile &&
+                (try? fileManager.destinationOfSymbolicLink(atPath: location)) == nil {
+                // A missing standard Library subdirectory is optional.
                 continue
+            } catch {
+                throw SearchFailure(location: location, cause: error)
             }
         }
         return collection

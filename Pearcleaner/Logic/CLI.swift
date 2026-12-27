@@ -1,4 +1,4 @@
-// Modified in the maintenance fork: validate orphan scans and add a read-only preview.
+// Modified in the maintenance fork: validate orphan scans and keep preview and help read-only.
 
 import AlinFoundation
 import ArgumentParser
@@ -84,7 +84,7 @@ struct PearCLI: ParsableCommand {
 
     static func runOrphanCommandIfNeeded(_ arguments: [String]) {
         let names = ["list-orphaned", "remove-orphaned"]
-        guard let first = arguments.first, arguments.contains(where: names.contains) else { return }
+        guard arguments.contains(where: names.contains) else { return }
         do {
             var command = try parseAsRoot(arguments)
             if command is ListOrphaned || command is RemoveOrphaned {
@@ -92,8 +92,9 @@ struct PearCLI: ParsableCommand {
                 guard !arguments.contains("--"), arguments.filter({ $0 == "--dry-run" }).count <= 1 else {
                     throw ValidationError("Unexpected or repeated orphan command option.")
                 }
-            } else if !names.contains(first) && first != "help" {
-                // An unrelated command could have an argument named "list-orphaned".
+            } else if type(of: command).configuration.commandName != "help" {
+                // Help flags on either side of a subcommand resolve to "help".
+                // Other commands can take an orphan command name as an argument.
                 return
             }
             try command.run()

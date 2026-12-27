@@ -1,6 +1,6 @@
 # Review orphaned files with pear
 
-The maintenance fork adds a read-only preview. Start with either command.
+The maintenance fork adds a read-only preview and checks that linked folders were scanned. Start with either command.
 
 ```sh
 pear list-orphaned
@@ -11,7 +11,7 @@ The list prints paths and a count. The preview shows the same candidates with es
 
 ```text
 Dry run: would move these items to Trash:
-512 bytes    /Library/Preferences/org.example.OldTool.plist
+512 bytes	/Library/Preferences/org.example.OldTool.plist
 Total: 1 items, approximately 512 bytes. Nothing removed.
 ```
 
@@ -19,7 +19,9 @@ Review every path. Matches are heuristic, especially for shared data or apps ins
 
 **Running `pear remove-orphaned` without the flag rescans and moves all current candidates to Trash without prompting.** Files and settings can change between runs. A preview does not reserve or approve a list.
 
-The CLI reads application bundles directly in `/Applications`, `~/Applications` (if present) and configured folders. A missing required folder, an unreadable or unidentified app, or an empty inventory stops both commands with a nonzero status before cleanup. Check the reported folder or bundle and retry the preview. A directory link outside the scanned roots needs its target added to the application folders.
+The CLI reads application bundles directly in `/Applications`, `~/Applications` (if present) and configured folders. These roots can be symbolic links. If a link inside a root points to a directory the scan never reached, add the target to the application folders. This includes directories inside an app bundle, where traversal normally stops.
+
+A missing required folder, broken application link, unreadable or unidentified app, empty inventory or unreadable search directory stops both commands with a nonzero status before cleanup. Check the reported path and retry the preview. Use `pear remove-orphaned --help` for usage without scanning.
 
 ## Regression check
 
