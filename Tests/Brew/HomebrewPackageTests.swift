@@ -1,4 +1,4 @@
-// Modified in this fork: exercise overlapping single and batch upgrades.
+// Modified in this fork: exercise overlapping upgrades and out-of-order refreshes.
 // Run from the repository root. No Homebrew installation or network needed.
 // tmp=$(mktemp -d) && swiftc Pearcleaner/Logic/Brew/HomebrewPackage.swift Tests/Brew/HomebrewPackageTests.swift -o "$tmp/check" && "$tmp/check"
 
@@ -80,6 +80,56 @@ struct HomebrewPackageTests {
         upgrades.finish(transmission)
         precondition(upgrades.inProgress.isEmpty)
         precondition(HomebrewOutdatedPackage.versionsByID([other])[transmission] == nil)
-        print("Homebrew package identity and upgrade checks passed")
+        checkRefreshOrder(formula: cli, cask: gui, other: alternate)
+        print("Homebrew package identity, upgrade and refresh checks passed")
+    }
+
+    static func checkRefreshOrder(
+        formula: HomebrewOutdatedPackage, cask: HomebrewOutdatedPackage, other: HomebrewOutdatedPackage
+    ) {
+        var refreshes = HomebrewRefreshState()
+        for (updated, peer) in [(formula, cask), (cask, formula)] {
+            var versions = HomebrewOutdatedPackage.versionsByID([updated])
+            let full = refreshes.beginScan()
+            refreshes.beginCheck(full, targets: nil)
+            let single = refreshes.beginScan()
+            refreshes.beginCheck(single, targets: [updated.id])
+            versions = refreshes.merging([], from: single, into: versions)
+            refreshes.finish(single)
+            precondition(versions.isEmpty && refreshes.isLoadingPackages && refreshes.isLoadingOutdated)
+
+            // The full check captured the old version, but also discovered two unrelated updates.
+            versions = refreshes.merging([updated, peer, other], from: full, into: versions)
+            refreshes.finish(full)
+            precondition(versions == HomebrewOutdatedPackage.versionsByID([peer, other]))
+            precondition(!refreshes.isLoadingPackages && !refreshes.isLoadingOutdated)
+        }
+
+        // The reverse case matters too. An older empty response must not erase
+        // a newly discovered update, even if another scan failed in between.
+        let older = refreshes.beginScan()
+        refreshes.beginCheck(older, targets: nil)
+        let recent = refreshes.beginScan()
+        refreshes.beginCheck(recent, targets: [formula.id])
+        let found = refreshes.merging([formula], from: recent, into: [:])
+        refreshes.finish(recent)
+        let failed = refreshes.beginScan()
+        refreshes.finish(failed)
+        let retained = refreshes.merging([], from: older, into: found)
+        precondition(retained[formula.id] == formula.displayVersions)
+        refreshes.finish(older)
+
+        // Even the scan itself may arrive late. Removing one installation must
+        // also invalidate a pending result without discarding its peers.
+        let late = refreshes.beginScan()
+        let newer = refreshes.beginScan()
+        refreshes.beginCheck(newer, targets: [formula.id])
+        refreshes.finish(newer)
+        precondition(refreshes.isLoadingPackages && !refreshes.isLoadingOutdated)
+        refreshes.beginCheck(late, targets: nil)
+        refreshes.invalidate(cask.id)
+        precondition(!refreshes.owns(formula.id, scan: late) && !refreshes.owns(cask.id, scan: late))
+        precondition(refreshes.owns(other.id, scan: late))
+        refreshes.finish(late)
     }
 }

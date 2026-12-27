@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: share update status and active upgrades across rows by package identity.
+// Modified in this fork: share upgrades and guard concurrent scan results by package identity.
 
 import Foundation
 import AlinFoundation
@@ -43,14 +43,15 @@ class HomebrewManager: ObservableObject {
     @Published var installedCasks: [InstalledPackage] = []
     @Published private(set) var outdatedPackagesMap: [HomebrewPackageID: OutdatedVersionInfo] = [:]
     @Published var upgrades = HomebrewUpgradeState()
-    @Published var isLoadingOutdated: Bool = false
+    @Published private var refreshes = HomebrewRefreshState()
+    var isLoadingPackages: Bool { refreshes.isLoadingPackages }
+    var isLoadingOutdated: Bool { refreshes.isLoadingOutdated }
 
     // Organized categories for Browse tab (matches UpdateManager pattern)
     @Published var installedByCategory: [InstalledCategory: [HomebrewSearchResult]] = [:]
     @Published var availableByCategory: [AvailableCategory: [HomebrewSearchResult]] = [:]
 
     @Published var availableTaps: [HomebrewTapInfo] = []
-    @Published var isLoadingPackages: Bool = false
     @Published var isLoadingTaps: Bool = false
     @Published var brewVersion: String = ""
     @Published var latestBrewVersion: String = ""
@@ -85,6 +86,7 @@ class HomebrewManager: ObservableObject {
     }
 
     func clearOutdatedStatus(for id: HomebrewPackageID) {
+        refreshes.invalidate(id)
         outdatedPackagesMap.removeValue(forKey: id)
         installedByCategory[.outdated]?.removeAll { $0.id == id }
     }
@@ -122,52 +124,65 @@ class HomebrewManager: ObservableObject {
     }
 
     func loadInstalledPackages() async {
-        isLoadingPackages = true
-        defer { isLoadingPackages = false }
+        await refreshPackages(targets: nil)
+    }
 
-        // Clear existing arrays
-        installedFormulae.removeAll()
-        installedCasks.removeAll()
+    func refreshSpecificPackages(_ ids: [HomebrewPackageID]) async {
+        guard !ids.isEmpty else { return }
+        await refreshPackages(targets: Set(ids))
+    }
 
+    /// Keep the previous list visible until the requested scans have succeeded.
+    private func refreshPackages(targets: Set<HomebrewPackageID>?) async {
+        let scan = refreshes.beginScan()
+        let needsFormulae = targets?.contains { !$0.isCask } ?? true
+        let needsCasks = targets?.contains { $0.isCask } ?? true
+        let formulae: [InstalledPackage]
+        let casks: [InstalledPackage]
         do {
-            let tempFormulae = try await scanPackages(cask: false)
-            let tempCasks = try await scanPackages(cask: true)
+            formulae = needsFormulae ? try await scanPackages(cask: false) : []
+            casks = needsCasks ? try await scanPackages(cask: true) : []
+        } catch {
+            refreshes.finish(scan)
+            printOS("Error loading packages: \(error)")
+            return
+        }
 
-            // Update @Published properties once with all packages (sorted alphabetically by display name)
-            installedFormulae = tempFormulae.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
-            installedCasks = tempCasks.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
+        refreshes.beginCheck(scan, targets: targets)
+        let currentFormulae = formulae.filter { refreshes.owns($0.id, scan: scan) }
+        let currentCasks = casks.filter { refreshes.owns($0.id, scan: scan) }
+        if needsFormulae {
+            installedFormulae = replacingPackages(in: installedFormulae, with: currentFormulae, scan: scan)
+        }
+        if needsCasks {
+            installedCasks = replacingPackages(in: installedCasks, with: currentCasks, scan: scan)
+        }
 
-            // Mark as loaded for this session
+        if targets == nil {
             hasLoadedInstalledPackages = true
-
-            // Populate installedByCategory immediately with initial data (empty outdated for now)
             updateInstalledCategories()
-
-            // Load outdated packages using hybrid approach (don't block UI)
-            // ~3.5x faster than `brew outdated` for core packages, accurate for tap packages
+            // Keep the initial list responsive while the version check runs.
             Task {
-                await MainActor.run { isLoadingOutdated = true }
-
-                let packages = await HomebrewController.shared.getOutdatedPackagesHybrid(
-                    formulae: tempFormulae,
-                    casks: tempCasks
-                )
-
-                await MainActor.run {
-                    outdatedPackagesMap = HomebrewOutdatedPackage.versionsByID(packages)
-                    isLoadingOutdated = false
-                    // Update categories now that we have outdated info
-                    updateInstalledCategories()
-
-                    // Print debug log report if debug logging is enabled
-                    if UserDefaults.standard.object(forKey: "settings.updater.debugLogging") as? Bool ?? true {
-                        printOS("\n" + UpdaterDebugLogger.shared.generateDebugReport())
-                    }
+                await checkVersions(formulae: currentFormulae, casks: currentCasks, scan: scan)
+                if UserDefaults.standard.object(forKey: "settings.updater.debugLogging") as? Bool ?? true {
+                    printOS("\n" + UpdaterDebugLogger.shared.generateDebugReport())
                 }
             }
-        } catch {
-            printOS("Error loading packages: \(error)")
+        } else {
+            await checkVersions(formulae: currentFormulae, casks: currentCasks, scan: scan)
         }
+    }
+
+    private func replacingPackages(in installed: [InstalledPackage], with refreshed: [InstalledPackage], scan: Int) -> [InstalledPackage] {
+        let retained = installed.filter { !refreshes.owns($0.id, scan: scan) }
+        return (retained + refreshed).sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
+    }
+
+    private func checkVersions(formulae: [InstalledPackage], casks: [InstalledPackage], scan: Int) async {
+        defer { refreshes.finish(scan) }
+        let outdated = await HomebrewController.shared.getOutdatedPackagesHybrid(formulae: formulae, casks: casks)
+        outdatedPackagesMap = refreshes.merging(outdated, from: scan, into: outdatedPackagesMap)
+        updateInstalledCategories()
     }
 
     private func scanPackages(cask: Bool) async throws -> [InstalledPackage] {
@@ -181,44 +196,6 @@ class HomebrewManager: ObservableObject {
             packages[package.id] = package
         }
         return Array(packages.values)
-    }
-
-    /// Scan each requested kind once. Only replace the selected installations,
-    /// including when their names also exist in the other installation directory.
-    func refreshSpecificPackages(_ ids: [HomebrewPackageID]) async {
-        guard !ids.isEmpty else { return }
-        let targets = Set(ids)
-        isLoadingPackages = true
-        defer { isLoadingPackages = false }
-
-        do {
-            if targets.contains(where: { !$0.isCask }) {
-                let refreshed = try await scanPackages(cask: false).filter { targets.contains($0.id) }
-                installedFormulae = (installedFormulae.filter { !targets.contains($0.id) } + refreshed)
-                    .sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
-            }
-            if targets.contains(where: { $0.isCask }) {
-                let refreshed = try await scanPackages(cask: true).filter { targets.contains($0.id) }
-                installedCasks = (installedCasks.filter { !targets.contains($0.id) } + refreshed)
-                    .sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
-            }
-        } catch {
-            printOS("Error refreshing packages: \(error)")
-            return
-        }
-
-        isLoadingOutdated = true
-        defer { isLoadingOutdated = false }
-        let outdated = await HomebrewController.shared.getOutdatedPackagesHybrid(
-            formulae: installedFormulae.filter { targets.contains($0.id) },
-            casks: installedCasks.filter { targets.contains($0.id) }
-        )
-
-        let versions = HomebrewOutdatedPackage.versionsByID(outdated)
-        for id in targets {
-            outdatedPackagesMap[id] = versions[id]
-        }
-        updateInstalledCategories()
     }
 
     // Update the installedByCategory dictionary (matches UpdateManager pattern)

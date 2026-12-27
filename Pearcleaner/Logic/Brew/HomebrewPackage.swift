@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: identify packages and track upgrades by kind, name and tap.
+// Modified in this fork: track package identity, upgrades and refresh order by kind, name and tap.
 
 import Foundation
 
@@ -310,6 +310,65 @@ struct HomebrewOutdatedPackage {
 struct OutdatedVersionInfo: Equatable, Hashable {
     let installed: String
     let available: String
+}
+
+/// Scans can finish in a different order from their requests. A full scan
+/// covers every installation except those with a more recent targeted scan.
+struct HomebrewRefreshState {
+    private enum Phase { case scanning, checking }
+    private var active: [Int: Phase] = [:]
+    private var sequence = 0
+    private var lastFull = 0
+    private var lastTargeted: [HomebrewPackageID: Int] = [:]
+
+    var isLoadingPackages: Bool { !active.isEmpty }
+    var isLoadingOutdated: Bool { active.values.contains(.checking) }
+
+    mutating func beginScan() -> Int {
+        sequence += 1
+        active[sequence] = .scanning
+        return sequence
+    }
+
+    /// Only a successful scan supersedes older results. Keep newer overrides
+    /// even when an earlier full scan is still reading the installation folders.
+    mutating func beginCheck(_ scan: Int, targets: Set<HomebrewPackageID>?) {
+        active[scan] = .checking
+        guard scan > lastFull else { return }
+        if let targets {
+            for id in targets where scan > (lastTargeted[id] ?? 0) {
+                lastTargeted[id] = scan
+            }
+        } else {
+            lastFull = scan
+            lastTargeted = lastTargeted.filter { $0.value > scan }
+        }
+    }
+
+    mutating func invalidate(_ id: HomebrewPackageID) {
+        sequence += 1
+        lastTargeted[id] = sequence
+    }
+
+    mutating func finish(_ scan: Int) {
+        active[scan] = nil
+    }
+
+    func owns(_ id: HomebrewPackageID, scan: Int) -> Bool {
+        (lastTargeted[id] ?? lastFull) == scan
+    }
+
+    func merging(
+        _ outdated: [HomebrewOutdatedPackage], from scan: Int,
+        into existing: [HomebrewPackageID: OutdatedVersionInfo]
+    ) -> [HomebrewPackageID: OutdatedVersionInfo] {
+        // An absent record clears the status only within this scan's scope.
+        var versions = existing.filter { !owns($0.key, scan: scan) }
+        for (id, info) in HomebrewOutdatedPackage.versionsByID(outdated) where owns(id, scan: scan) {
+            versions[id] = info
+        }
+        return versions
+    }
 }
 
 struct HomebrewUpgradeState {
