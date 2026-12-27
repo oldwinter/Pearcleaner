@@ -9,11 +9,11 @@ struct UninstallGuards {
         let target: String
 
         init(_ name: String, _ id: String, _ owned: [String] = [], path: String? = nil,
-             entitlements: [String]? = nil, wrapped: Bool = false, steam: Bool = false) {
+             entitlements: [String]? = nil, webApp: Bool = false, wrapped: Bool = false, steam: Bool = false) {
             target = path ?? "Applications/\(name).app"
             let bundle = wrapped ? target + "/Wrapper/Inner.app" : target
             app = AppInfo(path: fixture.appendingPathComponent(bundle), bundleIdentifier: id, appName: name,
-                          entitlements: entitlements, teamIdentifier: "TEAM123456", wrapped: wrapped, steam: steam)
+                          entitlements: entitlements, teamIdentifier: "TEAM123456", webApp: webApp, wrapped: wrapped, steam: steam)
             self.owned = owned
         }
     }
@@ -40,6 +40,12 @@ struct UninstallGuards {
         let recent = "Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments"
         let verified = "Library/Containers/" + UUID().uuidString
         let unrelated = "Library/Containers/" + UUID().uuidString
+        let webID = "com.apple.Safari.WebApp." + UUID().uuidString
+        let webContainer = "Library/Containers/" + UUID().uuidString
+        let reporter = "Library/Application Support/CrashReporter"
+        let diagnostics = "Library/Logs/DiagnosticReports"
+        let timestamp = "2026-12-27-143022"
+        let reportID = "8A1B2C3D-4E5F-6789-ABCD-EF0123456789"
         let scenarios = [
             Scenario("Pixelmator Pro Creator Studio", "com.apple.pixelmator", [
                 "Library/Preferences/com.apple.pixelmator.plist", "Library/Preferences/com.apple.pixelmator.helper.plist",
@@ -47,7 +53,10 @@ struct UninstallGuards {
                 "Library/Containers/com.apple.pixelmator", "Library/Group Containers/group.com.apple.pixelmator",
                 "Library/Saved Application State/com.apple.pixelmator.savedState", "Library/Caches/com.apple.pixelmator",
                 "Library/Application Support/com.apple.pixelmator", verified,
-                "Library/Application Support/CrashReporter/Pixelmator Pro Creator Studio_1234.plist"
+                "\(reporter)/Pixelmator Pro Creator Studio_\(reportID).plist",
+                "\(diagnostics)/Pixelmator Pro Creator Studio-\(timestamp).ips",
+                "\(diagnostics)/Pixelmator Pro Creator Studio_\(timestamp)_Test-Mac.crash",
+                "\(diagnostics)/com.apple.pixelmator-\(timestamp).ips"
             ], entitlements: ["group.com.apple.pixelmator"]),
             Scenario("OpenSCAD", "org.openscad.OpenSCAD", [
                 "Library/Preferences/org.openscad.OpenSCAD.plist", "Library/Application Support/OpenSCAD",
@@ -58,9 +67,39 @@ struct UninstallGuards {
                 "Library/Containers/com.acme.Editor", "Library/Group Containers/TEAM123456.EditorGroup",
                 "Library/Application Scripts/TEAM123456.com.acme.Editor", "Library/Caches/org.sparkle-project.Sparkle/Editor",
                 "Library/LaunchAgents/com.acme.Editor.plist", "Library/Logs/com.acme.Editor.log",
-                "Cache/com.acme.Editor", "Temp/com.acme.Editor"
+                "Library/PreferencePanes/com.acme.Editor.prefPane", "Library/Services/com.acme.Editor.workflow",
+                "Cache/com.acme.Editor", "Temp/com.acme.Editor", "Library/Caches/Acme/Editor"
             ], entitlements: ["Updater", "Preferences", "TEAM123456.EditorGroup"]),
-            Scenario("Google Chrome", "com.google.Chrome", ["Library/Application Support/Google/Chrome"]),
+            Scenario("Google Chrome", "com.google.Chrome", [
+                "Library/Application Support/Google/Chrome", "Library/Caches/Google/Chrome"
+            ]),
+            Scenario("Slack", webID, [webContainer, "Library/Containers/\(webID)"], webApp: true),
+            Scenario("Notion", "notion.id", [
+                "Library/Application Support/Notion", "Library/Preferences/notion.id.plist",
+                "Library/Containers/notion.id", "Library/Caches/notion.id", "Library/Saved Application State/notion.id.savedState"
+            ]),
+            Scenario("My Editor", "com.acme.my_editor", [
+                "Library/Preferences/com.acme.my_editor.plist", "Library/Containers/com.acme.my_editor",
+                "Library/Caches/com.acme.my_editor", "Library/Saved Application State/com.acme.my_editor.savedState"
+            ]),
+            Scenario("Spotify", "com.spotify.client", [
+                "Library/Caches/com.spotify.client", "Library/Application Support/Spotify/com.spotify.client"
+            ]),
+            Scenario("Figma", "com.figma.Desktop", [
+                "Library/Application Support/com.figma.Desktop", "Library/Application Support/Figma/com.figma.Desktop"
+            ]),
+            Scenario("Link Tester", "org.linkco.tester", ["Library/Preferences/org.linkco.tester.plist"]),
+            Scenario("Steam", "com.acme.steamgame", steam: true),
+            Scenario("MobileSync", "com.thirdparty.mobilesync"),
+            Scenario("CloudDocs", "com.thirdparty.clouddocs"),
+            Scenario("AddressBook", "com.thirdparty.addressbook"),
+            Scenario("Apple", "com.thirdparty.apple"),
+            Scenario("Dock", "com.thirdparty.dock"),
+            Scenario("Knowledge", "com.thirdparty.knowledge"),
+            Scenario("FileProvider", "com.thirdparty.fileprovider"),
+            Scenario("Shared Lists", "com.apple.sharedfilelist"),
+            Scenario("Realm", "com.thirdparty.realm"),
+            Scenario("Analysis", "com.crashreporter.analysis"),
             Scenario("Firefox", "org.mozilla.firefox", ["Library/Application Support/Firefox", "Library/Containers/org.mozilla.firefox"]),
             Scenario("Firefox Nightly", "org.mozilla.firefox.nightly", [
                 "Library/Containers/org.mozilla.firefox.nightly", "Library/Preferences/org.mozilla.firefox.nightly.plist"
@@ -88,6 +127,16 @@ struct UninstallGuards {
         ]
 
         let protectedFiles = [
+            "\(reporter)/Pixelmator Pro Creator Studio_1234.plist", "\(reporter)/Editor_\(timestamp)_Host.crash",
+            "\(reporter)/Editor_8A1B2C3D-4E5F-6789-ABCD-EF012345678X.plist", "\(reporter)/Editor-\(timestamp).ips",
+            "\(reporter)/Analysis.plist", "\(reporter)/Slack_\(reportID).plist",
+            "\(diagnostics)/Editor_\(reportID).plist", "\(diagnostics)/EditorPlus-\(timestamp).ips",
+            "\(diagnostics)/Editor-2026-02-30-143022.ips", "\(diagnostics)/Editor-2026-12-27-246000.ips",
+            "\(diagnostics)/Editor-12026-12-27-143022.ips", "\(diagnostics)/Editor_\(timestamp)_Host_extra.crash",
+            "\(diagnostics)/Editor-\(timestamp)-extra.ips", "\(diagnostics)/Editor_\(timestamp)_.crash",
+            "\(diagnostics)/Editor_\(timestamp).crash", "\(diagnostics)/Editor_\(timestamp)_Host.crash.bak",
+            "\(diagnostics)/Slack-\(timestamp).ips", "Library/Preferences/notion.id.helper.plist",
+            "Library/Preferences/com.acme.myeditor.plist", "Library/Preferences/com.acme.my_editor2.plist",
             "Library/Preferences/com.apple.dock.plist", "Library/Preferences/com.apple.finder.plist",
             "Library/Preferences/ByHost/com.apple.controlcenter.1234.plist", "Library/Preferences/com.apple.pixelmatorOther.plist",
             "Library/Preferences/net.other.Editor.plist", "Library/Preferences/com.acme.EditorPlus.plist",
@@ -108,6 +157,17 @@ struct UninstallGuards {
             "Library/Application Support/Steam/steamapps/appmanifest_999.acf"
         ]
         let protectedDirs = [
+            "Library/Application Support/Slack", "Library/Caches/Slack", "Library/Logs/Slack", ".config/Slack",
+            "Library/Containers/\(webID).helper", "Library/Application Support/Steam",
+            "Library/Application Support/Steam/steamapps/common/OtherGame",
+            "Library/Application Support/MobileSync", "Library/Application Support/MobileSync/Backup",
+            "Library/Application Support/AddressBook", "Library/Application Support/Apple", "Library/Application Support/Dock",
+            "Library/Application Support/Knowledge", "Library/Application Support/FileProvider",
+            "Library/Application Support/com.apple.sharedfilelist", "Library/Caches/Realm", "Library/Caches/Google/Drive",
+            "Library/Caches/Acme/EditorPlus", "Library/Application Support/Spotify", "Library/Application Support/Figma",
+            "Library/Application Support/Spotify/OtherApp", "Library/Application Support/Figma/OtherApp",
+            "Projects/LinkCo/org.linkco.tester",
+            "\(diagnostics)/Editor-\(timestamp).ips",
             "Library/Containers/com.apple.Safari", "Library/Group Containers/group.com.apple.notes",
             "Library/Containers/com.apple.Notes/Pixelmator Pro Creator Studio", "Library/Caches/com.apple.Safari",
             "Library/HTTPStorages/com.apple.Notes", "Library/WebKit/com.apple.Safari", "Library/Containers/com.acme.EditorPlus",
@@ -141,7 +201,7 @@ struct UninstallGuards {
                       at: contents.appendingPathComponent("Info.plist"))
             precondition(Bundle(url: item.app.path)?.bundleIdentifier == item.app.bundleIdentifier)
             for name in item.owned {
-                if ["plist", "sfl3", "ini", "db", "log", "binarycookies", "acf"].contains(url(name).pathExtension) {
+                if ["plist", "sfl3", "ini", "db", "log", "binarycookies", "acf", "ips", "crash"].contains(url(name).pathExtension) {
                     try file(name)
                 } else {
                     try directory(name)
@@ -152,11 +212,12 @@ struct UninstallGuards {
         try Data("steam://run/123".utf8).write(to: url("Applications/Space Game.app/Contents/MacOS/run.sh"))
         try directory("Desktop/Space Game.app/Contents/MacOS")
         try Data("steam://run/123".utf8).write(to: url("Desktop/Space Game.app/Contents/MacOS/run.sh"))
-        for (name, owner) in [(verified, "com.apple.pixelmator"), (unrelated, "com.apple.Notes")] {
+        for (name, owner) in [(verified, "com.apple.pixelmator"), (unrelated, "com.apple.Notes"), (webContainer, webID)] {
             try plist(["MCMMetadataIdentifier": owner], at: url(name + "/.com.apple.containermanagerd.metadata.plist"))
         }
         let link = "Library/Caches/OpenSCAD"
         try fm.createSymbolicLink(at: url(link), withDestinationURL: url("Documents/OpenSCAD"))
+        try fm.createSymbolicLink(at: url("Library/Caches/LinkCo"), withDestinationURL: url("Projects/LinkCo"))
         FolderSettingsManager.shared.fileFolderPathsApps = ["Editor.helper"]
 
         // Construct Locations only after populating the tree. The production helper expands
@@ -191,15 +252,34 @@ struct UninstallGuards {
         }
 
         var failures = 0, comparisons = 0
-        let allPaths = protectedFiles + protectedDirs + scenarios.flatMap { $0.owned + [$0.target] } + [link]
+        let appleApp = scenarios.first { $0.app.appName == "Apple" }!.app
+        let applePolicy = AppFileOwnership(app: appleApp, locations: locations, settings: .shared)
+        for path in ["/Library/Application Support/Apple", "/Users/Shared/Library/Application Support/Apple"] {
+            if applePolicy.allows(URL(fileURLWithPath: path, isDirectory: true), verifiedContainers: []) {
+                print("FAIL selected shared directory \(path)")
+                failures += 1
+            }
+        }
+        for path in ["/Library/Application Support/acme", "/Library/Caches/acme", "/Library/PreferencePanes", "/Library/Services"] {
+            if editorPolicy.directory(at: path) != nil {
+                print("FAIL registered unreachable directory \(path)")
+                failures += 1
+            }
+        }
+        locations.apps.paths = manualPaths
+        let negatives = (protectedFiles + protectedDirs + [link, "Library/Caches/LinkCo/org.linkco.tester"]).map(url)
+        let index = negatives + scenarios.flatMap { $0.owned.map(url) + [url($0.target)] }
+        let independent = Set([verified, webContainer, "Library/Application Support/Code", "Library/Application Support/Arc",
+                               "Library/Containers/com.apple.iphonesimulator.ShareExtension"].map { url($0).path })
         for item in scenarios {
             let app = item.app
             let expected = Set((item.owned + [item.target]).map { url($0).path })
             for level in SearchSensitivityLevel.allCases {
-                for source in ["scan", "index", "combined"] {
+                for source in ["scan", "index", "combined", "injected negatives"] {
                     comparisons += 1
-                    locations.apps.paths = source == "index" ? [] : manualPaths
-                    NSMetadataQuery.hits = source == "scan" ? [] : allPaths.map(url)
+                    FileManager.default.scanEnabled = source != "index"
+                    NSMetadataQuery.hits = source == "index" || source == "combined" ? index : []
+                    NSMetadataQuery.injectedNegatives = source == "injected negatives" ? negatives : []
                     let cli = await _Concurrency.Task.detached {
                         AppPathFinder(appInfo: app, locations: locations, sensitivityOverride: level).findPathsCLI()
                     }.value
@@ -211,20 +291,32 @@ struct UninstallGuards {
                     }
                     let label = "\(app.appName) \(level) \(source)"
                     let paths = Set(cli.map(\.path))
-                    if Set(state.selectedItems.map(\.path)) != paths || Set(state.appInfo!.fileSize.keys.map(\.path)) != paths {
-                        print("FAIL \(label) GUI and CLI differ")
-                        failures += 1
-                    }
-                    // The strict Spotlight query asks only for exact names. Verified containers
-                    // and explicit rule paths can also arrive independently of Spotlight.
-                    let required = source == "index" && level == .strict
-                        ? expected.filter { [app.appName, app.bundleIdentifier].contains(($0 as NSString).lastPathComponent)
-                            || $0 == url(item.target).path || $0 == url(verified).path }
-                        : expected
                     func relative(_ paths: Set<String>) -> [String] {
                         paths.map { String($0.dropFirst(home.count + 1)) }.sorted()
                     }
-                    let extra = relative(paths.subtracting(expected))
+                    let selected = Set(state.selectedItems.map(\.path))
+                    let displayed = Set(state.appInfo!.fileSize.keys.map(\.path))
+                    if selected != paths || displayed != paths {
+                        print("FAIL \(label) GUI selection diff \(relative(selected.symmetricDifference(paths))), list diff \(relative(displayed.symmetricDifference(paths)))")
+                        failures += 1
+                    }
+                    // Web apps skip the directory walk. Only verified containers and exact
+                    // rule paths can arrive independently of the selected discovery source.
+                    let indexed = NSMetadataQuery.returnedPaths
+                    if source == "index" {
+                        precondition(!indexed.contains { !$0.hasPrefix(home + "/Library/") && !$0.hasPrefix(home + "/.config/") })
+                        if app.webApp {
+                            precondition(indexed.contains(url("Library/Application Support/Slack").path))
+                            precondition(indexed.contains(url("Library/Containers/\(webID)").path))
+                        }
+                        if app.appName == "Google Chrome" {
+                            precondition(indexed.contains(url("Library/Caches/Google/Chrome").path) == (level == .deep))
+                        }
+                    }
+                    let required = source == "index" || app.webApp
+                        ? expected.filter { indexed.contains($0) || independent.contains($0) || $0 == url(item.target).path }
+                        : expected
+                    let extra = relative(paths.subtracting(required))
                     let missing = relative(required.subtracting(paths))
                     if !extra.isEmpty || !missing.isEmpty {
                         print("FAIL \(label) extra \(extra), missing \(missing)")
@@ -234,6 +326,6 @@ struct UninstallGuards {
             }
         }
         if failures > 0 { print("\(failures) failed checks"); exit(1) }
-        print("PASS: \(comparisons) GUI and CLI discovery comparisons, \(systemCases.count) system directory policies")
+        print("PASS: \(comparisons) GUI and CLI discovery comparisons, \(systemCases.count) system directory policies, 2 shared roots and 4 unavailable roots")
     }
 }

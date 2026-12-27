@@ -6,11 +6,17 @@ let fixture = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksIn
 let home = fixture.path
 
 #if SYNTHETIC_DISCOVERY
+@propertyWrapper struct AppStorage<Value> {
+    var wrappedValue: Value
+    init(wrappedValue: Value, _ key: String) { self.wrappedValue = wrappedValue }
+}
+
 enum FileManager {
     static let `default` = FixtureFileManager()
 }
 
 final class FixtureFileManager: Foundation.FileManager, @unchecked Sendable {
+    var scanEnabled = true
     override var homeDirectoryForCurrentUser: URL { fixture }
     override func urls(for directory: SearchPathDirectory, in domainMask: SearchPathDomainMask) -> [URL] {
         precondition(directory == .libraryDirectory)
@@ -19,7 +25,8 @@ final class FixtureFileManager: Foundation.FileManager, @unchecked Sendable {
     override func containerURL(forSecurityApplicationGroupIdentifier id: String) -> URL? { nil }
     override func contentsOfDirectory(atPath path: String) throws -> [String] {
         precondition(path == home || path.hasPrefix(home + "/"))
-        return try super.contentsOfDirectory(atPath: path)
+        precondition(path != home + "/Library/Caches/LinkCo", "Followed a vendor alias into Projects")
+        return scanEnabled ? try super.contentsOfDirectory(atPath: path) : []
     }
     override func contentsOfDirectory(at url: URL, includingPropertiesForKeys keys: [URLResourceKey]?,
                                       options mask: DirectoryEnumerationOptions = []) throws -> [URL] {
@@ -28,16 +35,24 @@ final class FixtureFileManager: Foundation.FileManager, @unchecked Sendable {
     }
 }
 
-// Feed synthetic index hits through the real Spotlight callback and post-filter.
+// Evaluate the production query on synthetic filenames and paths before posting results.
 final class NSMetadataQuery: NSObject {
     static var hits: [URL] = []
+    static var returnedPaths: Set<String> = []
+    static var injectedNegatives: [URL] = []
     var predicate: NSPredicate?
     var searchScopes: [Any] = []
-    var results: [Any] { Self.hits.compactMap(NSMetadataItem.init) }
+    private(set) var results: [Any] = []
     func start() {
         let scopes = searchScopes.compactMap { ($0 as? URL)?.path }
         precondition(scopes.contains(home + "/Library/Preferences"))
         precondition(scopes.allSatisfy { $0.hasPrefix(home + "/Library/") || $0 == home + "/.config" })
+        let matches = Self.hits.filter { url in
+            scopes.contains { url.path.hasPrefix($0 + "/") } &&
+                predicate!.evaluate(with: ["kMDItemDisplayName": url.lastPathComponent, "kMDItemPath": url.path])
+        }
+        Self.returnedPaths = Set(matches.map(\.path))
+        results = (matches + Self.injectedNegatives).compactMap(NSMetadataItem.init)
         _ = Timer.scheduledTimer(withTimeInterval: 0.001, repeats: false) { _ in
             NotificationCenter.default.post(name: .NSMetadataQueryDidFinishGathering, object: self)
         }

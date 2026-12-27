@@ -3,7 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 4/15/24.
-//  Modified by oldwinter to retain exact bundle IDs for targeted uninstall rules.
+//  Modified by oldwinter to retain exact bundle IDs and share system folder exclusions.
 //
 
 import Foundation
@@ -216,6 +216,13 @@ let skipConditions: [SkipCondition] = [
     )
 ]
 
+
+// Shared by Application Support enumeration and the targeted uninstall policy.
+let appSupportExclusions: Set<String> = [
+    "MobileSync", ".DS_Store", "Xcode", "SyncServices", "networkserviceproxy", "DiskImages",
+    "CallHistoryTransactions", "App Store", "CloudDocs", "icdd", "iCloud", "Instruments",
+    "AddressBook", "FaceTime", "AskPermission", "CallHistoryDB",
+]
 
 // Library subdirectories that should be excluded from deep (depth=2) search
 // These are macOS system directories that never contain third-party app files

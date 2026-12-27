@@ -15,7 +15,7 @@ import AlinFoundation
 // Spotlight hit, or a helper name from AppInfo is not evidence of ownership.
 struct AppFileOwnership {
     enum Directory {
-        case domain(Set<String>), byHost, container, group, data, vendor, report
+        case domain(Set<String>), byHost, container, group, data, vendor, crashReporter, diagnostics
         case steamShortcut, steamGame, steamManifest
     }
 
@@ -26,13 +26,17 @@ struct AppFileOwnership {
     private let excludedNames: [String]
     private let excludedPaths: [String]
     private let protectedFolders: [String]
+    private let protectedRoots: Set<String>
     private let domain: String
     private let names: Set<String>
+    private let dataNames: Set<String>
     private let groups: Set<String>
     private let vendor: String?
     private let product: String?
-    private let domainComponents: Int
+    private let allowsHelpers: Bool
     private let directories: [String: Directory]
+    private static let systemNames = Set(appSupportExclusions.union(skipDeepSearch)
+        .union(["Dock", "FileProvider", "Knowledge"]).map { $0.lowercased() })
 
     init(app: AppInfo, locations: Locations, settings: FolderSettingsManager) {
         let parent = app.path.deletingLastPathComponent()
@@ -46,20 +50,25 @@ struct AppFileOwnership {
             URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path.lowercased()
         }
         excludedPaths = settings.fileFolderPathsApps.map { $0.pearFormat() }
-        let names = Set([app.appName, target.deletingPathExtension().lastPathComponent]
+        // A web app's title may be identical to an unrelated native application.
+        let names: Set<String> = app.webApp ? [] : Set([app.appName, target.deletingPathExtension().lastPathComponent]
             .map { $0.lowercased() }.filter { $0.filter(\.isLetter).count >= 3 })
         self.names = names
 
         let id = app.bundleIdentifier.lowercased()
         let components = id.components(separatedBy: ".")
         // Two components may just identify a vendor. Require corroboration for
-        // shorter IDs such as io.mpv and never infer ownership of arbitrary suffixes.
-        let qualified = components.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" } }
-        let valid = qualified && (components.count >= 3 || (components.count == 2 && names.contains(components[1])))
+        // shorter IDs such as io.mpv and notion.id, without extending their namespace.
+        let qualified = components.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" } }
+        let valid = qualified && (components.count >= 3 || (components.count == 2 && !names.isDisjoint(with: components)))
         domain = valid ? id : ""
-        domainComponents = components.count
+        allowsHelpers = !app.webApp && components.count >= 3
         vendor = valid && components.count >= 3 ? components[1] : nil
         product = valid && components.count == 3 ? components[2] : nil
+        // Only a complete product name corroborated by the identifier can own
+        // a name-only data path. A vendor name or a renamed bundle is insufficient.
+        let products = components.count == 2 ? components : Array(components.suffix(1))
+        dataNames = valid && !app.steam ? names.intersection(products) : []
 
         // AppInfo combines group identifiers with executable and helper names.
         // Accept exact qualified group IDs only in group-specific directories.
@@ -75,7 +84,7 @@ struct AppFileOwnership {
 
         // Conditions.include also contains shared vendor and product-family
         // keywords. Only explicit paths for this exact app may add candidates.
-        let rules = valid ? conditions.filter { $0.exactBundleIdentifier == id } : []
+        let rules = valid && !app.webApp ? conditions.filter { $0.exactBundleIdentifier == id } : []
         func paths(_ urls: [URL]) -> Set<String> {
             Set(urls.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path })
         }
@@ -83,10 +92,24 @@ struct AppFileOwnership {
         excluded = Set(paths(rules.flatMap { $0.excludeForce ?? [] }).map { $0.lowercased() })
         excludedNames = rules.flatMap(\.exclude)
 
+        let available = Set(locations.apps.paths.filter { $0.hasPrefix("/") }.map { $0.lowercased() })
+        let support = (home + "/Library/Application Support").lowercased()
+        // Locations expands third-party support names as search hints. Other
+        // configured search roots and all their ancestors are never candidates.
+        var boundaries = Set<String>()
+        for path in available {
+            var parent = (path as NSString).deletingLastPathComponent
+            if parent != support { boundaries.insert(path) }
+            while !parent.isEmpty && parent != "/" && boundaries.insert(parent).inserted {
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+        }
+        protectedRoots = boundaries
+
         var roots: [String: Directory] = [:]
         var scopes: [URL] = []
         func add(_ path: String, _ kind: Directory) {
-            guard path.hasPrefix("/") else { return }
+            guard available.contains(path.lowercased()) else { return }
             let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
             guard root.path != "/", root.path != home else { return }
             roots[root.path.lowercased()] = kind
@@ -103,7 +126,7 @@ struct AppFileOwnership {
                 "Preferences": .domain(["plist"]), "Preferences/ByHost": .byHost,
                 "Containers": .container, "Group Containers": .group, "Application Scripts": .group,
                 "Application Support": .data, "Caches": .data, "Logs": .data,
-                "Application Support/CrashReporter": .report, "Logs/DiagnosticReports": .report,
+                "Application Support/CrashReporter": .crashReporter, "Logs/DiagnosticReports": .diagnostics,
                 "Caches/org.sparkle-project.Sparkle": .data,
                 "Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments":
                     .domain(["sfl", "sfl2", "sfl3"]),
@@ -116,9 +139,16 @@ struct AppFileOwnership {
             for (folder, kind) in folders where !skipDeepSearch.contains(String(folder.prefix { $0 != "/" })) {
                 add(library + "/" + folder, kind)
             }
-            if let vendor, vendor != product {
-                add(library + "/Application Support/" + vendor, .vendor)
-                add(library + "/Caches/" + vendor, .vendor)
+        }
+        if !app.webApp, !app.steam, let vendor, vendor != product, !Self.systemNames.contains(vendor) {
+            let cache = (home + "/Library/Caches").lowercased()
+            let vendorSupport = support + "/" + vendor
+            if roots[vendorSupport] == nil && !boundaries.contains(vendorSupport) {
+                add(vendorSupport, .vendor)
+            }
+            let vendorCache = cache + "/" + vendor
+            if roots[cache] != nil && !boundaries.contains(vendorCache) {
+                roots[vendorCache] = .vendor
             }
         }
         add("/Users/Shared/Library/Application Support", .data)
@@ -143,9 +173,40 @@ struct AppFileOwnership {
         guard !domain.isEmpty else { return false }
         if name == domain { return true }
         // A sibling channel can also start with the full ID and a dot.
-        guard domainComponents >= 3, name.hasPrefix(domain + ".") else { return false }
+        guard allowsHelpers, name.hasPrefix(domain + ".") else { return false }
         let suffix = name.dropFirst(domain.count + 1)
         return ["helper", "agent", "daemon", "service", "xpc", "launcher", "updater"].contains(suffix)
+    }
+
+    private static let reportDate: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(secondsFromGMT: 0)
+        format.dateFormat = "yyyy-MM-dd-HHmmss"
+        return format
+    }()
+
+    private func matchesReport(_ stem: String, ext: String) -> Bool {
+        guard !domain.isEmpty else { return false }
+        let identifiers = names.subtracting(Self.systemNames).union([domain])
+        let separator = ext == "ips" ? "-" : "_"
+        for id in identifiers where stem.hasPrefix(id + separator) {
+            let suffix = String(stem.dropFirst(id.count + 1))
+            if ext == "plist" {
+                if suffix.count == 36 && UUID(uuidString: suffix) != nil { return true }
+                continue
+            }
+            let parts = suffix.components(separatedBy: "_")
+            if ext == "crash" {
+                guard parts.count == 2, let first = parts[1].first, first.isLetter || first.isNumber,
+                      parts[1].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "." }) else { continue }
+            } else if parts.count != 1 { continue }
+            if parts[0].count == 17, let date = Self.reportDate.date(from: parts[0]),
+               Self.reportDate.string(from: date) == parts[0] {
+                return true
+            }
+        }
+        return false
     }
 
     private func matches(_ url: URL, in directory: Directory, verifiedContainers: [URL]) -> Bool {
@@ -165,19 +226,20 @@ struct AppFileOwnership {
         case .group:
             return groups.contains(name)
         case .data, .vendor:
+            guard !Self.systemNames.contains(name) else { return false }
             if forced.contains(url.path) { return true }
             let dataExtensions = ["ini", "db", "sqlite", "sqlite3", "json", "plist", "cache", "conf", "log"]
             let base = !url.hasDirectoryPath && dataExtensions.contains(ext) ? stem : name
             if matchesDomain(name) || matchesDomain(base) { return true }
+            guard url.path.hasPrefix(home + "/") else { return false }
             if case .vendor = directory, let vendor, base == product, names.contains(vendor + " " + base) {
                 return true
             }
-            return names.contains(base) && (base != vendor || base == product)
-        case .report:
-            guard ["plist", "ips", "crash"].contains(ext) else { return false }
-            let parts = stem.split(separator: "_", omittingEmptySubsequences: false)
-            return parts.count == 2 && !parts[1].isEmpty && parts[1].allSatisfy(\.isNumber) &&
-                (names.contains(String(parts[0])) || matchesDomain(String(parts[0])))
+            return dataNames.contains(base) && (base != vendor || base == product)
+        case .crashReporter:
+            return !url.hasDirectoryPath && ext == "plist" && matchesReport(stem, ext: ext)
+        case .diagnostics:
+            return !url.hasDirectoryPath && (ext == "ips" || ext == "crash") && matchesReport(stem, ext: ext)
         case .steamGame:
             return names.contains(name)
         case .steamShortcut:
@@ -206,7 +268,7 @@ struct AppFileOwnership {
         if url.path == target.path { return !target.pathComponents.contains(".Trash") }
 
         guard let folder = directory(at: url.deletingLastPathComponent().standardizedFileURL.path),
-              directory(at: path) == nil,
+              directory(at: path) == nil, !protectedRoots.contains(path),
               !excluded.contains(path), !protectedFolders.contains(where: { $0 == path || $0.hasPrefix(path + "/") }),
               !path.contains(".app/") else { return false }
         if url.pathExtension.lowercased() == "app" {
@@ -333,6 +395,12 @@ class AppPathFinder {
               let entries = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
         let found = entries.compactMap { entry -> URL? in
             let url = root.appendingPathComponent(entry)
+            // Locations expands user support folders but not vendor caches.
+            // Follow only the one approved child using its on-disk spelling.
+            if root.path == home + "/Library/Caches", case .vendor? = ownership.directory(at: url.path) {
+                processLocation(url.path)
+                return nil
+            }
             return ownership.allows(url, verifiedContainers: containerCollection) ? url : nil
         }
         collectionAccessQueue.sync { collectionSet.formUnion(found) }
@@ -479,12 +547,11 @@ class AppPathFinder {
 
         query.start()
 
-        // Timeout after 5 seconds
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-            CFRunLoopStop(currentRunLoop)
+        // Bound this query's wait. A deferred stop can interrupt a later search
+        // when the worker thread and its run loop are reused.
+        if CFRunLoopRunInMode(.defaultMode, 5, false) == .timedOut {
+            query.stop()
         }
-
-        CFRunLoopRun()
 
         // Limit results to prevent excessive post-processing delays
         if results.count > 500 {
