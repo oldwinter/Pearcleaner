@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 10/31/23.
+//  Modified in the maintenance fork: route orphan commands before GUI and helper initialization.
 //
 
 import SwiftUI
@@ -10,6 +11,16 @@ import AppKit
 import AlinFoundation
 
 @main
+enum PearcleanerMain {
+    @MainActor
+    static func main() {
+        // Parse the original arguments even without a terminal. GUI launch filtering
+        // must never discard an invalid argument or consume --dry-run as its value.
+        PearCLI.runOrphanCommandIfNeeded(Array(CommandLine.arguments.dropFirst()))
+        PearcleanerApp.main()
+    }
+}
+
 struct PearcleanerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     //MARK: ObservedObjects
