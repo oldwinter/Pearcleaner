@@ -3,7 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 2/6/25.
-//  Modified by oldwinter to protect user documents and shared app data during uninstall.
+//  Modified by oldwinter to verify ownership of app data, groups and reports during uninstall.
 //
 
 import Foundation
@@ -30,6 +30,7 @@ struct AppFileOwnership {
     private let domain: String
     private let names: Set<String>
     private let dataNames: Set<String>
+    private let reportIdentifiers: Set<String>
     private let groups: Set<String>
     private let vendor: String?
     private let product: String?
@@ -57,22 +58,40 @@ struct AppFileOwnership {
 
         let id = app.bundleIdentifier.lowercased()
         let components = id.components(separatedBy: ".")
-        // Two components may just identify a vendor. Require corroboration for
-        // shorter IDs such as io.mpv and notion.id, without extending their namespace.
+        // Accept the product in reverse-domain IDs (io.mpv, md.obsidian) or
+        // before a two-letter suffix (notion.id). A generic prefix is not a product.
+        let label = app.appName.lowercased()
+        let genericLabels = ["com", "org", "net", "edu", "gov", "mil", "int", "biz", "info", "app", "dev"]
+        let shortID = components.count == 2 && names.contains(label) && !genericLabels.contains(label) &&
+            (components[1] == label || (components[0] == label && components[1].count == 2 && components[1].allSatisfy(\.isLetter)))
         let qualified = components.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" } }
-        let valid = qualified && (components.count >= 3 || (components.count == 2 && !names.isDisjoint(with: components)))
+        let valid = qualified && (components.count >= 3 || shortID)
         domain = valid ? id : ""
         allowsHelpers = !app.webApp && components.count >= 3
         vendor = valid && components.count >= 3 ? components[1] : nil
         product = valid && components.count == 3 ? components[2] : nil
-        // Only a complete product name corroborated by the identifier can own
-        // a name-only data path. A vendor name or a renamed bundle is insufficient.
-        let products = components.count == 2 ? components : Array(components.suffix(1))
-        dataNames = valid && !app.steam ? names.intersection(products) : []
+        // A two-part ID can identify a file by its full domain, but cannot
+        // distinguish a product folder from an entire vendor's data tree.
+        dataNames = valid && !shortID && !app.steam ? names.intersection(components.suffix(1)) : []
 
-        // AppInfo combines group identifiers with executable and helper names.
-        // Accept exact qualified group IDs only in group-specific directories.
-        var groups = Set((app.entitlements ?? []).map { $0.lowercased() }.filter { $0.contains(".") })
+        // Both metadata and localized display names can fall back to the filename.
+        // Corroborate a report label with the product ID or the bundle's own metadata.
+        var reports: Set<String> = valid ? [id] : []
+        if valid, names.contains(label), !Self.systemNames.contains(label) {
+            let bundle = Bundle(url: app.path)
+            let declared = ["CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"].contains { key in
+                (bundle?.infoDictionary?[key] as? String)?.lowercased() == label
+            }
+            if dataNames.contains(label) || (bundle?.bundleIdentifier?.lowercased() == id && declared) {
+                reports.insert(label)
+            }
+        }
+        reportIdentifiers = reports
+
+        // Web apps can inherit the browser's shared groups. Only derive their
+        // candidates from the full web app ID, even if a host group is signed.
+        let entitlements = app.webApp ? [] : (app.entitlements ?? [])
+        var groups = Set(entitlements.map { $0.lowercased() }.filter { $0.contains(".") })
         if valid {
             groups.insert(id)
             groups.insert("group." + id)
@@ -187,10 +206,8 @@ struct AppFileOwnership {
     }()
 
     private func matchesReport(_ stem: String, ext: String) -> Bool {
-        guard !domain.isEmpty else { return false }
-        let identifiers = names.subtracting(Self.systemNames).union([domain])
         let separator = ext == "ips" ? "-" : "_"
-        for id in identifiers where stem.hasPrefix(id + separator) {
+        for id in reportIdentifiers where stem.hasPrefix(id + separator) {
             let suffix = String(stem.dropFirst(id.count + 1))
             if ext == "plist" {
                 if suffix.count == 36 && UUID(uuidString: suffix) != nil { return true }

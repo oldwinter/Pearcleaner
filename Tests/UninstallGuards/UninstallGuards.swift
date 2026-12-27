@@ -7,10 +7,13 @@ struct UninstallGuards {
         let app: AppInfo
         let owned: [String]
         let target: String
+        let bundleName: String
 
         init(_ name: String, _ id: String, _ owned: [String] = [], path: String? = nil,
-             entitlements: [String]? = nil, webApp: Bool = false, wrapped: Bool = false, steam: Bool = false) {
+             bundleName: String? = nil, entitlements: [String]? = nil, webApp: Bool = false,
+             wrapped: Bool = false, steam: Bool = false) {
             target = path ?? "Applications/\(name).app"
+            self.bundleName = bundleName ?? name
             let bundle = wrapped ? target + "/Wrapper/Inner.app" : target
             app = AppInfo(path: fixture.appendingPathComponent(bundle), bundleIdentifier: id, appName: name,
                           entitlements: entitlements, teamIdentifier: "TEAM123456", webApp: webApp, wrapped: wrapped, steam: steam)
@@ -42,6 +45,10 @@ struct UninstallGuards {
         let unrelated = "Library/Containers/" + UUID().uuidString
         let webID = "com.apple.Safari.WebApp." + UUID().uuidString
         let webContainer = "Library/Containers/" + UUID().uuidString
+        let safariID = "com.apple.Safari.WebApp." + UUID().uuidString
+        let chromeID = "com.google.Chrome.app.Profile1-abc"
+        let safariHost = "group.com.apple.Safari"
+        let chromeHost = "EQHXZ8M8AV.com.google.Chrome"
         let reporter = "Library/Application Support/CrashReporter"
         let diagnostics = "Library/Logs/DiagnosticReports"
         let timestamp = "2026-12-27-143022"
@@ -62,20 +69,36 @@ struct UninstallGuards {
                 "Library/Preferences/org.openscad.OpenSCAD.plist", "Library/Application Support/OpenSCAD",
                 "Library/Application Support/OpenSCAD.ini", "Library/Caches/OpenSCAD.db", ".config/OpenSCAD"
             ], path: "Documents/Tools/OpenSCAD.app"),
+            // The Finder name can differ from the bundle name, or be used as
+            // the display name when app metadata falls back to the filename.
             Scenario("Editor", "com.acme.Editor", [
                 "Library/Preferences/com.acme.Editor.plist", "Library/Application Support/Acme/Editor",
                 "Library/Containers/com.acme.Editor", "Library/Group Containers/TEAM123456.EditorGroup",
                 "Library/Application Scripts/TEAM123456.com.acme.Editor", "Library/Caches/org.sparkle-project.Sparkle/Editor",
                 "Library/LaunchAgents/com.acme.Editor.plist", "Library/Logs/com.acme.Editor.log",
                 "Library/PreferencePanes/com.acme.Editor.prefPane", "Library/Services/com.acme.Editor.workflow",
-                "Cache/com.acme.Editor", "Temp/com.acme.Editor", "Library/Caches/Acme/Editor"
-            ], entitlements: ["Updater", "Preferences", "TEAM123456.EditorGroup"]),
+                "Cache/com.acme.Editor", "Temp/com.acme.Editor", "Library/Caches/Acme/Editor",
+                "\(reporter)/Editor_\(reportID).plist", "\(diagnostics)/Editor_\(timestamp)_Test-Mac.crash"
+            ], path: "Applications/Renamed/Slack.app", entitlements: ["Updater", "Preferences", "TEAM123456.EditorGroup"]),
+            Scenario("Slack", "com.acme.Writer", ["\(diagnostics)/com.acme.Writer-\(timestamp).ips"],
+                     path: "Applications/Work/Slack.app", bundleName: "Writer"),
             Scenario("Google Chrome", "com.google.Chrome", [
                 "Library/Application Support/Google/Chrome", "Library/Caches/Google/Chrome"
             ]),
             Scenario("Slack", webID, [webContainer, "Library/Containers/\(webID)"], webApp: true),
+            Scenario("Safari", safariID, ["Library/Group Containers/\(safariID)", "Library/Group Containers/group.\(safariID)"],
+                     entitlements: [safariHost], webApp: true),
+            Scenario("Google", chromeID, ["Library/Group Containers/TEAM123456.\(chromeID)", "Library/Application Scripts/group.\(chromeID)"],
+                     path: "Applications/Web/Google.app", entitlements: [chromeHost], webApp: true),
+            Scenario("Com", "com.apple"),
+            Scenario("Org", "org.vendor"),
+            Scenario("Net", "net.io"),
+            Scenario("Google", "com.google"),
+            Scenario("Obsidian", "md.obsidian", [
+                "Library/Preferences/md.obsidian.plist", "Library/Containers/md.obsidian", "Library/Group Containers/group.md.obsidian"
+            ]),
             Scenario("Notion", "notion.id", [
-                "Library/Application Support/Notion", "Library/Preferences/notion.id.plist",
+                "Library/Application Support/notion.id", "Library/Preferences/notion.id.plist",
                 "Library/Containers/notion.id", "Library/Caches/notion.id", "Library/Saved Application State/notion.id.savedState"
             ]),
             Scenario("My Editor", "com.acme.my_editor", [
@@ -135,7 +158,9 @@ struct UninstallGuards {
             "\(diagnostics)/Editor-12026-12-27-143022.ips", "\(diagnostics)/Editor_\(timestamp)_Host_extra.crash",
             "\(diagnostics)/Editor-\(timestamp)-extra.ips", "\(diagnostics)/Editor_\(timestamp)_.crash",
             "\(diagnostics)/Editor_\(timestamp).crash", "\(diagnostics)/Editor_\(timestamp)_Host.crash.bak",
-            "\(diagnostics)/Slack-\(timestamp).ips", "Library/Preferences/notion.id.helper.plist",
+            "\(diagnostics)/Slack-\(timestamp).ips", "\(diagnostics)/Slack_\(timestamp)_Test-Mac.crash",
+            "Library/Preferences/com.apple.plist", "Library/Preferences/org.vendor.plist", "Library/Preferences/net.io.plist",
+            "Library/Preferences/notion.id.helper.plist", "Library/Preferences/md.obsidian.helper.plist",
             "Library/Preferences/com.acme.myeditor.plist", "Library/Preferences/com.acme.my_editor2.plist",
             "Library/Preferences/com.apple.dock.plist", "Library/Preferences/com.apple.finder.plist",
             "Library/Preferences/ByHost/com.apple.controlcenter.1234.plist", "Library/Preferences/com.apple.pixelmatorOther.plist",
@@ -157,6 +182,10 @@ struct UninstallGuards {
             "Library/Application Support/Steam/steamapps/appmanifest_999.acf"
         ]
         let protectedDirs = [
+            "Library/Group Containers/\(safariHost)", "Library/Group Containers/\(chromeHost)",
+            "Library/Application Scripts/\(safariHost)", "Library/Application Scripts/\(chromeHost)",
+            "Library/Group Containers/com.apple", "Library/Application Support/Com", "Library/Caches/Google",
+            "Library/Application Support/Notion", "Library/Application Support/Obsidian", "Library/Caches/mpv",
             "Library/Application Support/Slack", "Library/Caches/Slack", "Library/Logs/Slack", ".config/Slack",
             "Library/Containers/\(webID).helper", "Library/Application Support/Steam",
             "Library/Application Support/Steam/steamapps/common/OtherGame",
@@ -197,7 +226,7 @@ struct UninstallGuards {
         for item in scenarios {
             let contents = item.app.path.appendingPathComponent("Contents")
             try fm.createDirectory(at: contents, withIntermediateDirectories: true)
-            try plist(["CFBundleIdentifier": item.app.bundleIdentifier, "CFBundlePackageType": "APPL"],
+            try plist(["CFBundleIdentifier": item.app.bundleIdentifier, "CFBundlePackageType": "APPL", "CFBundleName": item.bundleName],
                       at: contents.appendingPathComponent("Info.plist"))
             precondition(Bundle(url: item.app.path)?.bundleIdentifier == item.app.bundleIdentifier)
             for name in item.owned {
@@ -289,7 +318,7 @@ struct UninstallGuards {
                             done.resume()
                         }.findPaths()
                     }
-                    let label = "\(app.appName) \(level) \(source)"
+                    let label = "\(app.appName) (\(app.bundleIdentifier)) \(level) \(source)"
                     let paths = Set(cli.map(\.path))
                     func relative(_ paths: Set<String>) -> [String] {
                         paths.map { String($0.dropFirst(home.count + 1)) }.sorted()
@@ -305,9 +334,16 @@ struct UninstallGuards {
                     let indexed = NSMetadataQuery.returnedPaths
                     if source == "index" {
                         precondition(!indexed.contains { !$0.hasPrefix(home + "/Library/") && !$0.hasPrefix(home + "/.config/") })
-                        if app.webApp {
+                        if app.bundleIdentifier == webID {
                             precondition(indexed.contains(url("Library/Application Support/Slack").path))
                             precondition(indexed.contains(url("Library/Containers/\(webID)").path))
+                        }
+                        if app.bundleIdentifier == chromeID || app.bundleIdentifier == safariID {
+                            let host = app.bundleIdentifier == chromeID ? chromeHost : safariHost
+                            precondition(indexed.contains(url("Library/Group Containers/\(host)").path) == (level != .strict))
+                            if level != .strict {
+                                precondition(item.owned.allSatisfy { indexed.contains(url($0).path) })
+                            }
                         }
                         if app.appName == "Google Chrome" {
                             precondition(indexed.contains(url("Library/Caches/Google/Chrome").path) == (level == .deep))
