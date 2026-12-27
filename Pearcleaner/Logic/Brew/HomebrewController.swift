@@ -5,6 +5,8 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
+// Modified in this fork: preserve package identity during discovery, version checks and upgrades.
+
 import Foundation
 import AlinFoundation
 
@@ -130,44 +132,6 @@ func parseFormulaConflict(from error: String, package: String) -> HomebrewError?
     // Extract conflicts - usually in the error message after "installed."
     // Simplified: just return the full conflict message
     return .formulaConflict(package: package, conflicts: "other installed formulae")
-}
-
-extension String {
-    /// Strip all Homebrew revision suffixes and metadata from version string
-    /// Used for both directory scan and API comparison to ensure consistent version matching
-    /// Handles all common patterns: underscores, hyphens, commas, plus signs
-    ///
-    /// Keeps only alphanumeric characters and periods - strips from first suffix marker onward
-    /// Then trims trailing non-alphanumeric characters (periods, etc.)
-    ///
-    /// Valid characters: digits (0-9), letters (a-z, A-Z), periods (.)
-    /// Suffix markers: anything else (comma, plus, underscore, hyphen, etc.)
-    ///
-    /// Examples:
-    ///   - "0.14.1,fc796f5b" → "0.14.1"
-    ///   - "4.1.0+8404-main" → "4.1.0"
-    ///   - "2.14.1_1" → "2.14.1"
-    ///   - "8.27.2-4" → "8.27.2"
-    ///   - "141.0.7390.122-1.1" → "141.0.7390.122"
-    ///   - "1.0b5" → "1.0b5" (letters preserved)
-    ///   - "1.2.3a" → "1.2.3a" (pre-release preserved)
-    ///   - "v1.2.3" → "v1.2.3" (prefix preserved)
-    ///   - "1.2." → "1.2" (trailing period removed)
-    func stripBrewRevisionSuffix() -> String {
-        var result = self
-
-        // Find first character that's not alphanumeric or period (suffix marker)
-        if let firstSuffixIndex = result.firstIndex(where: { !$0.isLetter && !$0.isNumber && $0 != "." }) {
-            result = String(result[..<firstSuffixIndex])
-        }
-
-        // Trim any trailing periods or other non-alphanumeric characters
-        while let last = result.last, !last.isLetter && !last.isNumber {
-            result.removeLast()
-        }
-
-        return result
-    }
 }
 
 /// Homebrew-style package version combining version + revision
@@ -309,7 +273,7 @@ class HomebrewController: ObservableObject {
         return ("", "Max retries reached")
     }
 
-    func runBrewCommand(_ arguments: [String]) async throws -> (output: String, error: String) {
+    func runBrewCommand(_ arguments: [String], requireSuccess: Bool = false) async throws -> (output: String, error: String) {
         // Mark operation as running - explicitly trigger SwiftUI update
         await MainActor.run {
             objectWillChange.send()
@@ -379,6 +343,10 @@ class HomebrewController: ObservableObject {
         let output = String(data: outputData, encoding: .utf8) ?? ""
         let error = String(data: errorData, encoding: .utf8) ?? ""
 
+        if requireSuccess && process.terminationStatus != 0 {
+            let reason = error.isEmpty ? "Exit status \(process.terminationStatus)" : error
+            throw HomebrewError.commandFailed("brew \(arguments.joined(separator: " ")): \(reason)")
+        }
         return (output, error)
     }
 
@@ -585,16 +553,11 @@ class HomebrewController: ObservableObject {
         let pinPath = "\(brewPrefix)/var/homebrew/pinned/\(name)"
         let isPinned = FileManager.default.fileExists(atPath: pinPath)
 
-        // Read INSTALL_RECEIPT.json for installed_on_request field only
+        // Use the receipt for tap identity and installation flags.
         // For version: ALWAYS use directory name (includes revision suffix like "2.14.1_1")
         // INSTALL_RECEIPT stores base version without revision, so it's unreliable for revision tracking
         let receiptPath = "\(cellarPath)/\(latestVersion)/INSTALL_RECEIPT.json"
-        var installedOnRequest = false  // Default to false if field missing
-
-        if let receiptData = try? Data(contentsOf: URL(fileURLWithPath: receiptPath)),
-           let receipt = try? JSONSerialization.jsonObject(with: receiptData) as? [String: Any] {
-            installedOnRequest = receipt["installed_on_request"] as? Bool ?? false
-        }
+        let receipt = try? HomebrewReceipt(data: Data(contentsOf: URL(fileURLWithPath: receiptPath)))
 
         // Use directory name as version (already includes revision if present)
         let cleanedVersion = latestVersion
@@ -610,14 +573,7 @@ class HomebrewController: ObservableObject {
             }
         }
 
-        // Don't load tap info during scan - will be lazy loaded during outdated check if needed
-        let tap: String? = nil
-        let tapRbPath: String? = nil
-
-        // Formulae don't have separate display names
-        let displayName: String? = nil
-
-        return (name, displayName, desc, cleanedVersion, isPinned, tap, tapRbPath, installedOnRequest)
+        return (name, nil, desc, cleanedVersion, isPinned, receipt?.tap, receipt?.path, receipt?.installedOnRequest ?? false)
     }
 
     /// Get runtime dependencies for a formula from INSTALL_RECEIPT.json
@@ -708,24 +664,8 @@ class HomebrewController: ObservableObject {
 
         // Read tap info from INSTALL_RECEIPT.json
         let receiptPath = "\(caskroomPath)/.metadata/INSTALL_RECEIPT.json"
-        var tap: String? = nil
-        var tapRbPath: String? = nil
-
-        if let receiptData = try? Data(contentsOf: URL(fileURLWithPath: receiptPath)),
-           let receipt = try? JSONSerialization.jsonObject(with: receiptData) as? [String: Any] {
-
-            // Try new format first (source.tap and source.path)
-            if let source = receipt["source"] as? [String: Any] {
-                tap = source["tap"] as? String
-                tapRbPath = source["path"] as? String
-            }
-            // Fall back to old format (top-level tap field)
-            else if let topLevelTap = receipt["tap"] as? String {
-                tap = topLevelTap
-            }
-        }
-
-        return (name, displayName, desc, cleanedVersion, isPinned, tap, tapRbPath)
+        let receipt = try? HomebrewReceipt(data: Data(contentsOf: URL(fileURLWithPath: receiptPath)))
+        return (name, displayName, desc, cleanedVersion, isPinned, receipt?.tap, receipt?.path)
     }
 
     // MARK: - Search
@@ -1108,17 +1048,18 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    func uninstallPackage(name: String, ignoreDependencies: Bool = false) async throws {
+    func uninstallPackage(_ package: HomebrewPackageID, ignoreDependencies: Bool = false) async throws {
+        let name = package.fullName
         logger.log(.homebrew, "🗑️ Uninstalling package: \(name)")
 
         // Check if pinned and unpin automatically (user is choosing to uninstall, pin doesn't matter)
-        let pinPath = "\(brewPrefix)/var/homebrew/pinned/\(name)"
-        if FileManager.default.fileExists(atPath: pinPath) {
+        let pinPath = "\(brewPrefix)/var/homebrew/pinned/\(package.name)"
+        if !package.isCask && FileManager.default.fileExists(atPath: pinPath) {
             logger.log(.homebrew, "📌 Package is pinned, unpinning before uninstall...")
             try await unpinPackage(name: name)
         }
 
-        var arguments = ["uninstall", name]
+        var arguments = ["uninstall", package.kindFlag, name]
         if ignoreDependencies {
             arguments.append("--ignore-dependencies")
         }
@@ -1163,22 +1104,16 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    func upgradePackage(name: String) async throws {
-        logger.log(.homebrew, "⬆️ Upgrading package: \(name)")
-
-        let arguments = ["upgrade", name]
+    func upgradePackage(_ package: HomebrewPackageID) async throws {
+        let arguments = package.upgradeArguments
+        let command = "brew " + arguments.joined(separator: " ")
+        logger.log(.homebrew, "⬆️ Running \(command)")
 
         do {
-            let result = try await runBrewCommand(arguments)
-
-            if result.error.contains("Error") {
-                logger.log(.homebrew, "❌ Upgrade failed for \(name): \(result.error)")
-                throw HomebrewError.commandFailed(result.error)
-            }
-
-            logger.log(.homebrew, "✓ Upgraded \(name) successfully")
+            _ = try await runBrewCommand(arguments, requireSuccess: true)
+            logger.log(.homebrew, "✓ Completed \(command)")
         } catch {
-            logger.log(.homebrew, "❌ Upgrade failed for \(name): \(error.localizedDescription)")
+            logger.log(.homebrew, "❌ \(command) failed: \(error.localizedDescription)")
             throw error
         }
     }
@@ -1192,44 +1127,35 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    /// Outdated package information with versions
-    struct HomebrewOutdatedPackage {
-        let name: String
-        let installedVersion: String
-        let availableVersion: String
-        let isPinned: Bool
-        let isCask: Bool
-    }
-
     /// Get outdated packages using hybrid approach: API for core packages, .rb file reading for tap packages
     /// Much faster than `brew outdated` (~3.5x speedup) for core packages, accurate for tap packages
     /// Returns only packages that have updates available
     func getOutdatedPackagesHybrid(formulae: [InstalledPackage], casks: [InstalledPackage]) async -> [HomebrewOutdatedPackage] {
-        let allPackages = formulae + casks
+        var seen = Set<HomebrewPackageID>()
+        let allPackages = (formulae + casks).filter { seen.insert($0.id).inserted }
         logger.log(.homebrew, "Starting Homebrew update check for \(allPackages.count) packages (\(formulae.count) formulae, \(casks.count) casks)")
 
         await MainActor.run {
             GlobalConsoleManager.shared.appendOutput("Checking for outdated packages (\(allPackages.count) total)...\n", source: CurrentPage.homebrew.title)
         }
 
-        // Step 1: Try to check ALL packages via API first (fast path)
-        // Assume packages with tap == nil are core packages (most common case)
+        // The public API serves only the default taps. Never substitute a same-name core package.
         logger.log(.homebrew, "Step 1: Checking packages via public API (fast path)")
         await MainActor.run {
             GlobalConsoleManager.shared.appendOutput("Checking packages via API...\n", source: CurrentPage.homebrew.title)
         }
-        let (coreOutdated, apiFailedPackages) = await checkCorePackagesViaAPI(allPackages)
+        let (coreOutdated, apiFailedPackages) = await checkCorePackagesViaAPI(allPackages.filter { $0.id.tap == nil })
+        let manualPackages = allPackages.filter { $0.id.tap != nil } + apiFailedPackages
 
-        logger.log(.homebrew, "  API check complete: \(coreOutdated.count) outdated, \(apiFailedPackages.count) API failures (likely tap packages)")
+        logger.log(.homebrew, "  API check complete: \(coreOutdated.count) outdated, \(apiFailedPackages.count) API failures")
 
-        // Step 2: For packages where API failed, lazy-load tap info and check manually
-        // This handles tap packages that don't exist in public API (typically 0-3 packages)
-        if !apiFailedPackages.isEmpty {
-            logger.log(.homebrew, "Step 2: Checking \(apiFailedPackages.count) tap packages manually")
+        // Use the receipt path for third-party taps and failed API lookups.
+        if !manualPackages.isEmpty {
+            logger.log(.homebrew, "Step 2: Checking \(manualPackages.count) tap packages manually")
             await MainActor.run {
-                GlobalConsoleManager.shared.appendOutput("Checking \(apiFailedPackages.count) tap packages...\n", source: CurrentPage.homebrew.title)
+                GlobalConsoleManager.shared.appendOutput("Checking \(manualPackages.count) tap packages...\n", source: CurrentPage.homebrew.title)
             }
-            let tapOutdated = await checkTapPackagesManually(apiFailedPackages)
+            let tapOutdated = await checkTapPackagesManually(manualPackages)
             logger.log(.homebrew, "  Manual tap check complete: \(tapOutdated.count) outdated")
 
             let totalOutdated = coreOutdated.count + tapOutdated.count
@@ -1241,7 +1167,7 @@ class HomebrewController: ObservableObject {
 
             // Filter out Pearcleaner (has dedicated UI banner in Updater view)
             let allOutdated = coreOutdated + tapOutdated
-            return allOutdated.filter { $0.name != "pearcleaner" }
+            return allOutdated.filter { $0.id.name != "pearcleaner" }
         }
 
         logger.log(.homebrew, "Found \(coreOutdated.count) Homebrew updates available")
@@ -1251,23 +1177,24 @@ class HomebrewController: ObservableObject {
         }
 
         // Filter out Pearcleaner (has dedicated UI banner in Updater view)
-        return coreOutdated.filter { $0.name != "pearcleaner" }
+        return coreOutdated.filter { $0.id.name != "pearcleaner" }
     }
 
     /// Check core Homebrew packages using public API (fast)
     /// Returns tuple: (outdatedPackages, apiFailedPackages)
     private func checkCorePackagesViaAPI(_ packages: [InstalledPackage]) async -> (outdated: [HomebrewOutdatedPackage], apiFailed: [InstalledPackage]) {
         // Fetch latest versions from API using parallel requests
-        let latestVersions = await withTaskGroup(of: (String, String?, String?, Int?, Bool).self, returning: [String: (String, String?, Int?, Bool)].self) { group in
+        let latestVersions = await withTaskGroup(of: (HomebrewPackageID, String?, String?).self) { group in
             for package in packages {
+                let id = package.id
                 group.addTask {
                     // Construct API URL based on package type
-                    let urlString = package.isCask
-                        ? "https://formulae.brew.sh/api/cask/\(package.name).json"
-                        : "https://formulae.brew.sh/api/formula/\(package.name).json"
+                    let urlString = id.isCask
+                        ? "https://formulae.brew.sh/api/cask/\(id.name).json"
+                        : "https://formulae.brew.sh/api/formula/\(id.name).json"
 
                     guard let url = URL(string: urlString) else {
-                        return (package.name, nil, nil, nil, package.isCask)
+                        return (id, nil, nil)
                     }
 
                     // Use cache policy to bypass HTTP cache (prevents stale API data after upgrades)
@@ -1276,10 +1203,10 @@ class HomebrewController: ObservableObject {
 
                     guard let (data, _) = try? await URLSession.shared.data(for: request),
                           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                        return (package.name, nil, nil, nil, package.isCask)
+                        return (id, nil, nil)
                     }
 
-                    if package.isCask {
+                    if id.isCask {
                         // Casks: Extract version and bundle version
                         let rawVersion = json["version"] as? String
                         let bundleVersion = json["bundle_version"] as? String
@@ -1302,7 +1229,7 @@ class HomebrewController: ObservableObject {
                         // Strip revision suffix for casks (handles Sparkle updates)
                         let version = versionToUse?.stripBrewRevisionSuffix()
 
-                        return (package.name, version, bundleVersion, nil, true)
+                        return (id, version, bundleVersion)
                     } else {
                         // Formulae: Extract version and revision separately
                         let rawVersion = (json["versions"] as? [String: Any])?["stable"] as? String
@@ -1316,16 +1243,15 @@ class HomebrewController: ObservableObject {
                             version = nil
                         }
 
-                        return (package.name, version, nil, revision, false)
+                        return (id, version, nil)
                     }
                 }
             }
 
-            // Collect results into dictionary (version, bundleVersion, revision, isCask)
-            var results: [String: (String, String?, Int?, Bool)] = [:]
-            for await (name, version, bundleVersion, revision, isCask) in group {
+            var results: [HomebrewPackageID: (String, String?)] = [:]
+            for await (id, version, bundleVersion) in group {
                 if let version = version {
-                    results[name] = (version, bundleVersion, revision, isCask)
+                    results[id] = (version, bundleVersion)
                 }
             }
             return results
@@ -1348,7 +1274,8 @@ class HomebrewController: ObservableObject {
             if package.isCask {
                 // Find matching app in sortedApps by cask name (must access on MainActor)
                 let appInfo = await MainActor.run {
-                    AppState.shared.sortedApps.first(where: { $0.cask == package.name })
+                    let id = package.id
+                    return AppState.shared.sortedApps.first(where: { id.matchesCask($0.cask) })
                 }
 
                 if let appInfo = appInfo {
@@ -1376,7 +1303,7 @@ class HomebrewController: ObservableObject {
                 installedBundleVersion = nil
             }
 
-            if let (latestVersion, apiBundleVersion, _, _) = latestVersions[package.name] {
+            if let (latestVersion, apiBundleVersion) = latestVersions[package.id] {
                 // API call succeeded - package exists in public API
 
                 // Determine if update is available
@@ -1424,11 +1351,9 @@ class HomebrewController: ObservableObject {
                 if isOutdated {
                     logger.log(.homebrew, "  📦 UPDATE AVAILABLE: \(package.name) - \(actualVersion) → \(latestVersion) (\(package.isCask ? "cask" : "formula"))")
                     outdatedPackages.append(HomebrewOutdatedPackage(
-                        name: package.name,
-                        installedVersion: actualVersion,  // Use actual version for display
-                        availableVersion: latestVersion,
-                        isPinned: package.isPinned,
-                        isCask: package.isCask
+                        id: package.id,
+                        installedVersion: actualVersion,
+                        availableVersion: latestVersion
                     ))
                 } else {
                     logger.log(.homebrew, "  ✓ Up to date: \(package.name) (actual: \(actualVersion), available: \(latestVersion))")
@@ -1461,10 +1386,10 @@ class HomebrewController: ObservableObject {
                 // Read INSTALL_RECEIPT.json to get tap .rb file path
                 let receiptPath: String
                 if package.isCask {
-                    receiptPath = "\(brewPrefix)/Caskroom/\(package.name)/.metadata/INSTALL_RECEIPT.json"
+                    receiptPath = "\(brewPrefix)/Caskroom/\(package.id.name)/.metadata/INSTALL_RECEIPT.json"
                 } else {
                     // For formulae, need to find the version directory
-                    let cellarPath = "\(brewPrefix)/Cellar/\(package.name)"
+                    let cellarPath = "\(brewPrefix)/Cellar/\(package.id.name)"
                     guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarPath)
                             .filter({ !$0.hasPrefix(".") }),
                           let latestVersion = versions.sorted().last else {
@@ -1545,11 +1470,9 @@ class HomebrewController: ObservableObject {
 
             logger.log(.homebrew, "    📦 UPDATE AVAILABLE: \(installedVersion) → \(availableVersion)")
             outdatedPackages.append(HomebrewOutdatedPackage(
-                name: package.name,
+                id: package.id,
                 installedVersion: installedVersion,
-                availableVersion: availableVersion,
-                isPinned: package.isPinned,
-                isCask: package.isCask
+                availableVersion: availableVersion
             ))
         }
 
@@ -2300,6 +2223,7 @@ class HomebrewController: ObservableObject {
 
         return HomebrewSearchResult(
             name: name,
+            isCask: cask,
             displayName: nil,  // Not loaded for tap packages
             description: desc,
             homepage: homepage,

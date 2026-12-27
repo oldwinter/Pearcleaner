@@ -5,6 +5,8 @@
 //  Created by Alin Lupascu on 10/13/25.
 //
 
+// Modified in this fork: carry the installed Homebrew target through the update queue.
+
 import Foundation
 import SwiftUI
 import Sparkle
@@ -84,6 +86,8 @@ struct UpdateableApp: Identifiable, Hashable {
 
     // Cached Sparkle appcast item (for consistent version selection between check and install)
     let appcastItem: SUAppcastItem?
+
+    var homebrewPackageID: HomebrewPackageID?
 
     var canUpdate: Bool {
         source == .homebrew || source == .appStore

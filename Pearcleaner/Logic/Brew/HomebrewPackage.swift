@@ -5,13 +5,60 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
+// Modified in this fork: distinguish Homebrew packages by kind, name and tap.
+
 import Foundation
+
+/// Core packages can be written with or without the default tap. Other taps
+/// must stay qualified, even when they share a token with a core package.
+struct HomebrewPackageID: Hashable {
+    let name: String
+    let isCask: Bool
+    let tap: String?
+
+    init(name: String, isCask: Bool, tap: String? = nil) {
+        let parts = name.contains("/") ? name.split(separator: "/") : []
+        self.name = parts.count == 3 ? String(parts[2]) : name
+        self.isCask = isCask
+        let source = parts.count == 3 ? parts.prefix(2).joined(separator: "/") : tap
+        let defaultTap = isCask ? "homebrew/cask" : "homebrew/core"
+        self.tap = source == defaultTap || source == "" ? nil : source
+    }
+
+    /// App bundles usually record just a cask token. Respect an explicit tap
+    /// when present, otherwise use the source from the installation receipt.
+    func matchesCask(_ token: String?) -> Bool {
+        guard isCask, let token else { return false }
+        if token == name { return true }
+        return token.contains("/") && HomebrewPackageID(name: token, isCask: true) == self
+    }
+
+    var fullName: String { tap.map { "\($0)/\(name)" } ?? name }
+    var kindFlag: String { isCask ? "--cask" : "--formula" }
+    var upgradeArguments: [String] { ["upgrade", kindFlag, fullName] }
+}
+
+/// Receipt fields shared by Cellar formulae and Caskroom casks.
+struct HomebrewReceipt {
+    let tap: String?
+    let path: String?
+    let installedOnRequest: Bool
+
+    init(data: Data) throws {
+        let receipt = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let source = receipt?["source"] as? [String: Any]
+        tap = source?["tap"] as? String ?? receipt?["tap"] as? String
+        path = source?["path"] as? String
+        installedOnRequest = receipt?["installed_on_request"] as? Bool ?? false
+    }
+}
 
 // MARK: - Legacy Model (for search/list views)
 
 struct HomebrewSearchResult: Identifiable, Hashable {
-    let id = UUID()
+    var id: HomebrewPackageID { HomebrewPackageID(name: name, isCask: isCask, tap: tap) }
     let name: String
+    let isCask: Bool
     let displayName: String?  // Human-readable app name (e.g., "FreeMacSoft AppCleaner" instead of "appcleaner")
     let description: String?
     let homepage: String?
@@ -204,14 +251,77 @@ struct HomebrewAnalytics {
     let install365d: Int?
 }
 
-// Lightweight model for installed packages list (only name + description + version displayed)
+extension String {
+    /// Strip all Homebrew revision suffixes and metadata from version string
+    /// Used for both directory scan and API comparison to ensure consistent version matching
+    /// Handles all common patterns: underscores, hyphens, commas, plus signs
+    ///
+    /// Keeps only alphanumeric characters and periods - strips from first suffix marker onward
+    /// Then trims trailing non-alphanumeric characters (periods, etc.)
+    ///
+    /// Valid characters: digits (0-9), letters (a-z, A-Z), periods (.)
+    /// Suffix markers: anything else (comma, plus, underscore, hyphen, etc.)
+    ///
+    /// Examples:
+    ///   - "0.14.1,fc796f5b" → "0.14.1"
+    ///   - "4.1.0+8404-main" → "4.1.0"
+    ///   - "2.14.1_1" → "2.14.1"
+    ///   - "8.27.2-4" → "8.27.2"
+    ///   - "141.0.7390.122-1.1" → "141.0.7390.122"
+    ///   - "1.0b5" → "1.0b5" (letters preserved)
+    ///   - "1.2.3a" → "1.2.3a" (pre-release preserved)
+    ///   - "v1.2.3" → "v1.2.3" (prefix preserved)
+    ///   - "1.2." → "1.2" (trailing period removed)
+    func stripBrewRevisionSuffix() -> String {
+        var result = self
+
+        // Find first character that's not alphanumeric or period (suffix marker)
+        if let firstSuffixIndex = result.firstIndex(where: { !$0.isLetter && !$0.isNumber && $0 != "." }) {
+            result = String(result[..<firstSuffixIndex])
+        }
+
+        // Trim any trailing periods or other non-alphanumeric characters
+        while let last = result.last, !last.isLetter && !last.isNumber {
+            result.removeLast()
+        }
+
+        return result
+    }
+}
+
+struct HomebrewOutdatedPackage {
+    let id: HomebrewPackageID
+    let installedVersion: String
+    let availableVersion: String
+
+    var displayVersions: OutdatedVersionInfo {
+        OutdatedVersionInfo(
+            installed: id.isCask ? installedVersion.stripBrewRevisionSuffix() : installedVersion,
+            available: id.isCask ? availableVersion.stripBrewRevisionSuffix() : availableVersion
+        )
+    }
+
+    static func versionsByID(_ packages: [Self]) -> [HomebrewPackageID: OutdatedVersionInfo] {
+        // Repeated observations of one installation replace only that exact key.
+        packages.reduce(into: [:]) { $0[$1.id] = $1.displayVersions }
+    }
+}
+
 struct OutdatedVersionInfo: Equatable, Hashable {
     let installed: String
     let available: String
 }
 
+extension Dictionary where Key == HomebrewPackageID, Value == OutdatedVersionInfo {
+    /// Keep the visible selection order, skipping stale or repeated rows.
+    func upgradeTargets(for selection: [HomebrewPackageID]) -> [HomebrewPackageID] {
+        var seen = Set<HomebrewPackageID>()
+        return selection.filter { self[$0] != nil && seen.insert($0).inserted }
+    }
+}
+
 struct InstalledPackage: Identifiable, Equatable, Hashable {
-    let id = UUID()
+    var id: HomebrewPackageID { HomebrewPackageID(name: name, isCask: isCask, tap: tap) }
     let name: String
     let displayName: String?  // Human-readable app name from Ruby file (e.g., "Battery Toolkit" for casks, nil for formulae)
     let description: String?
@@ -225,12 +335,11 @@ struct InstalledPackage: Identifiable, Equatable, Hashable {
     var sizeBytes: Int64?   // Size in bytes for sorting - calculated lazily
 
     static func == (lhs: InstalledPackage, rhs: InstalledPackage) -> Bool {
-        return lhs.name == rhs.name && lhs.isCask == rhs.isCask
+        return lhs.id == rhs.id
     }
 
     func hash(into hasher: inout Hasher) {
-        hasher.combine(name)
-        hasher.combine(isCask)
+        hasher.combine(id)
     }
 }
 

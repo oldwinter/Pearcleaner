@@ -5,6 +5,8 @@
 //  Created by Alin Lupascu on 10/13/25.
 //
 
+// Modified in this fork: use the selected Homebrew target for single and queued upgrades.
+
 import Foundation
 import SwiftUI
 import AlinFoundation
@@ -696,8 +698,8 @@ class UpdateManager: ObservableObject {
     func updateApp(_ app: UpdateableApp) async {
         switch app.source {
         case .homebrew:
-            if let cask = app.appInfo.cask {
-                GlobalConsoleManager.shared.appendOutput("Starting Homebrew update for \(app.appInfo.appName) (\(cask))...\n", source: CurrentPage.updater.title)
+            if let package = app.homebrewPackageID {
+                GlobalConsoleManager.shared.appendOutput("Starting Homebrew update for \(app.appInfo.appName) (\(package.kindFlag) \(package.fullName))...\n", source: CurrentPage.updater.title)
 
                 // Update the app status
                 if var apps = updatesBySource[.homebrew],
@@ -708,15 +710,16 @@ class UpdateManager: ObservableObject {
 
                 // Perform upgrade
                 do {
-                    try await HomebrewController.shared.upgradePackage(name: cask)
+                    try await HomebrewController.shared.upgradePackage(package)
 
                     GlobalConsoleManager.shared.appendOutput("✓ Successfully updated \(app.appInfo.appName) to version \(app.availableVersion ?? "unknown")\n", source: CurrentPage.updater.title)
 
                     // Only remove from list if upgrade succeeded
                     updatesBySource[.homebrew]?.removeAll { $0.id == app.id }
 
-                    // Refresh apps (only flush updated app's bundle for performance)
-                    await refreshApps(updatedApp: app.appInfo)
+                    if package.isCask {
+                        await refreshApps(updatedApp: app.appInfo)
+                    }
                 } catch {
                     GlobalConsoleManager.shared.appendOutput("✗ Failed to update \(app.appInfo.appName): \(error.localizedDescription)\n", source: CurrentPage.updater.title)
 
@@ -727,7 +730,7 @@ class UpdateManager: ObservableObject {
                         apps[index].progress = 0.0  // Reset progress indicator
                         updatesBySource[.homebrew] = apps
                     }
-                    printOS("Error updating Homebrew package \(cask): \(error)")
+                    printOS("Error updating Homebrew package \(package.fullName): \(error)")
                 }
             }
 
