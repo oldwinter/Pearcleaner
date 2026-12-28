@@ -1,6 +1,7 @@
 // Modified in this fork to test overlapping commands, uninstall confirmations and installation lifetimes.
 // Modified by oldwinter to test cask pins alongside same-name formulae.
 // Modified by oldwinter to test batch feedback and capability recovery after Refresh.
+// Modified by oldwinter to cover Stop, stale maintenance checks and offline refresh feedback.
 // Run from the repository root on macOS. The temporary module supplies only Combine.
 // tmp=$(mktemp -d)
 // echo '@_exported import Combine' | swiftc -j 1 -emit-module -module-name AlinFoundation -emit-module-path "$tmp/AlinFoundation.swiftmodule" -
@@ -129,6 +130,19 @@ struct HomebrewManagerTests {
         let successful = await manager.startBatchUpgrade(ids)!.value
         precondition(successful == nil && brew.attempts == [formula] + ids + ids)
         precondition(manager.outdatedPackagesMap.isEmpty)
+
+        brew.available = "4"
+        await manager.refreshSpecificPackages(ids)
+        brew.attempts = []
+        brew.stopNextUpgrade = true
+        let stopped = await manager.startBatchUpgrade(ids)!.value
+        precondition(stopped == nil && brew.attempts == [formula], "Stop started the next upgrade")
+        precondition(manager.outdatedPackagesMap.count == 2 && ids.allSatisfy { !manager.upgrades.isBusy($0) })
+        brew.attempts = []
+        let cancelled = manager.startBatchUpgrade(ids)!
+        cancelled.cancel()
+        _ = await cancelled.value
+        precondition(brew.attempts.isEmpty && ids.allSatisfy { !manager.upgrades.isBusy($0) })
     }
 
     static func checkVersionRefresh() async {
@@ -139,12 +153,27 @@ struct HomebrewManagerTests {
         await manager.loadAvailablePackages(appState: .shared)
         precondition(brew.versionReads == 1 && brew.browseUpdates == 0)
         brew.version = "5.1.12"
-        await manager.loadAvailablePackages(appState: .shared, forceRefresh: true)
+        let old = Task { await manager.checkForUpdate() }
+        await wait { brew.checkGate != nil }
+        let success = await manager.loadAvailablePackages(appState: .shared, forceRefresh: true)
+        brew.checkGate?.resume()
+        await old.value
+        precondition(success == nil && manager.allAvailableCasks.count == 1)
         precondition(manager.pinSupport == .typed && brew.versionReads == 2 && brew.browseUpdates == 1)
+        brew.version = nil
+        brew.rejectMetadata = true
+        let offline = await manager.loadAvailablePackages(appState: .shared, forceRefresh: true)
+        precondition(offline?.contains("version") == true && offline?.contains("package list") == true)
+        precondition(manager.brewVersion == "5.1.12" && manager.pinSupport == .unknown)
+        precondition(manager.allAvailableCasks.count == 1 && !manager.isLoadingAvailablePackages)
         brew.version = "5.1.11"
         brew.rejectUpdate = true
-        await manager.loadAvailablePackages(appState: .shared, forceRefresh: true)
-        precondition(manager.pinSupport == .formulaOnly && brew.versionReads == 3 && brew.browseUpdates == 2)
+        let failed = await manager.loadAvailablePackages(appState: .shared, forceRefresh: true)
+        precondition(failed?.contains("package list") == true && failed?.contains("version") == false)
+        precondition(manager.pinSupport == .formulaOnly && brew.versionReads == 4 && brew.browseUpdates == 3)
+        brew.version = "5.1.12"
+        await manager.checkForUpdate(refreshVersionOnFailure: true)
+        precondition(manager.pinSupport == .typed && brew.versionReads == 5)
     }
 
     static func checkUninstall(_ formula: HomebrewPackageID, _ cask: HomebrewPackageID) async throws {
@@ -445,10 +474,17 @@ enum FixtureError: LocalizedError {
     var versionReads = 0
     var browseUpdates = 0
     var rejectUpdate = false
+    var rejectMetadata = false
+    var stopNextUpgrade = false
+    var checkGate: CheckedContinuation<Void, Never>?
 
     func upgradePackage(_ id: HomebrewPackageID) async throws {
         guard !isPinned(id) else { throw FixtureError.pinned }
         attempts.append(id)
+        if stopNextUpgrade {
+            stopNextUpgrade = false
+            throw CancellationError()
+        }
         if holdUpgrade {
             holdUpgrade = false
             await withCheckedContinuation { upgradeGate = $0 }
@@ -511,11 +547,18 @@ enum FixtureError: LocalizedError {
         browseUpdates += 1
         if rejectUpdate { throw FixtureError.rejected }
     }
-    func loadMinimalPackageMetadata(cask: Bool) async throws -> [(String, String?, String?, String?, String?)] { [] }
+    func loadMinimalPackageMetadata(cask: Bool) async throws -> [(String, String?, String?, String?, String?)] {
+        if rejectMetadata { throw FixtureError.rejected }
+        return [("sample", nil, nil, "1", nil)]
+    }
 
     // Other manager dependencies must never run in the fixture.
     func loadTaps() async throws -> [HomebrewTapInfo] { fatalError() }
-    func checkForBrewUpdate() async throws -> (current: String, latest: String, updateAvailable: Bool) { fatalError() }
+    func checkForBrewUpdate() async throws -> (current: String, latest: String, updateAvailable: Bool) {
+        if rejectUpdate { throw FixtureError.rejected }
+        await withCheckedContinuation { checkGate = $0 }
+        return ("5.1.11", "5.1.12", true)
+    }
     func calculateCacheSize() async -> (bytes: Int64, text: String) { fatalError() }
     func getAnalyticsStatus() async throws -> Bool { fatalError() }
 }

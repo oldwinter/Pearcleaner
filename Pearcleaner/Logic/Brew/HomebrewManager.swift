@@ -8,6 +8,7 @@
 // Modified in this fork: coordinate scans and package operations, including confirmed uninstall attempts.
 // Modified by oldwinter to share cask pin state and protect pinned packages during updates.
 // Modified by oldwinter to reconcile external pins, summarize batch failures and reload pin support on Refresh.
+// Modified by oldwinter to synchronize app offers, stop queued upgrades and report incomplete refreshes.
 
 import Foundation
 import AlinFoundation
@@ -58,7 +59,7 @@ class HomebrewManager: ObservableObject {
     @Published var brewVersion: String = "" {
         didSet { pinSupport = HomebrewPinSupport(brewVersion) }
     }
-    private(set) var pinSupport = HomebrewPinSupport.unknown
+    @Published private(set) var pinSupport = HomebrewPinSupport.unknown
     @Published var latestBrewVersion: String = ""
     @Published var updateAvailable: Bool = false
     @Published var cacheSize: Int64 = 0 // Swift-calculated cache size (instant)
@@ -127,7 +128,9 @@ class HomebrewManager: ObservableObject {
         let list = id.isCask ? \HomebrewManager.installedCasks : \HomebrewManager.installedFormulae
         guard let index = self[keyPath: list].firstIndex(where: { $0.id == id }) else { throw CancellationError() }
         refreshes.recordPin(pinned, for: id)
+        let changed = self[keyPath: list][index].isPinned != pinned
         self[keyPath: list][index].isPinned = pinned
+        if changed { NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil) }
     }
 
     func canUpgradeInBatch(_ id: HomebrewPackageID) -> Bool {
@@ -148,6 +151,7 @@ class HomebrewManager: ObservableObject {
             var updated: [HomebrewPackageID] = []
             var failures: [String] = []
             for id in targets {
+                guard !Task.isCancelled else { break }
                 let name = "\(id.kindFlag) \(id.fullName)"
                 do {
                     try await upgradePackage(id)
@@ -156,7 +160,10 @@ class HomebrewManager: ObservableObject {
                     if installedPackage(for: id)?.isPinned == true {
                         let reason = error is CancellationError ? String(localized: "Unpin version") : homebrewErrorDetail(error)
                         failures.append(String(localized: "(Skipped \(name))") + "\n" + reason)
-                    } else if !(error is CancellationError) {
+                    } else if error is CancellationError {
+                        // Stop cancels the active process, not the enclosing Swift task.
+                        break
+                    } else {
                         failures.append(String(localized: "Operation failed: \(name)") + "\n" + homebrewErrorDetail(error))
                     }
                 }
@@ -335,11 +342,15 @@ class HomebrewManager: ObservableObject {
             .map { refreshes.applyingPin(to: $0, scan: scan) }
         let currentCasks = casks.filter { refreshes.owns($0.id, scan: scan) }
             .map { refreshes.applyingPin(to: $0, scan: scan) }
+        let previousPins = Set(allPackages.filter(\.isPinned).map(\.id))
         if needsFormulae {
             installedFormulae = replacingPackages(in: installedFormulae, with: currentFormulae, scan: scan)
         }
         if needsCasks {
             installedCasks = replacingPackages(in: installedCasks, with: currentCasks, scan: scan)
+        }
+        if hasLoadedInstalledPackages && previousPins != Set(allPackages.filter(\.isPinned).map(\.id)) {
+            NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil)
         }
 
         // Publish the accepted disk snapshot before the network check can suspend.
@@ -490,28 +501,37 @@ class HomebrewManager: ObservableObject {
 
     private var versionRead = 0
 
-    func loadBrewVersion() async {
+    func loadBrewVersion(keepLastKnown: Bool = false) async {
         versionRead += 1
         let request = versionRead
         do {
             let version = try await HomebrewController.shared.getBrewVersion()
             guard request == versionRead else { return }
-            brewVersion = version
+            if keepLastKnown && HomebrewPinSupport(version) == .unknown {
+                pinSupport = .unknown
+            } else {
+                brewVersion = version
+            }
         } catch {
             guard request == versionRead else { return }
-            brewVersion = ""
-            printOS("Error loading brew version: \(error)")
+            if keepLastKnown { pinSupport = .unknown } else { brewVersion = "" }
+            printOS("Error loading brew version: \(homebrewErrorDetail(error))")
         }
     }
 
-    func checkForUpdate() async {
+    func checkForUpdate(refreshVersionOnFailure: Bool = false) async {
+        let request = versionRead
         do {
             let result = try await HomebrewController.shared.checkForBrewUpdate()
-            brewVersion = result.current
+            if request == versionRead { brewVersion = result.current }
+            guard brewVersion == result.current else { return }
             latestBrewVersion = result.latest
             updateAvailable = result.updateAvailable
         } catch {
-            printOS("Error checking for brew update: \(error)")
+            if refreshVersionOnFailure, request == versionRead, !Task.isCancelled, !(error is CancellationError) {
+                await loadBrewVersion(keepLastKnown: true)
+            }
+            printOS("Error checking for brew update: \(homebrewErrorDetail(error))")
         }
     }
 
@@ -531,27 +551,31 @@ class HomebrewManager: ObservableObject {
         }
     }
 
-    func loadAvailablePackages(appState: AppState, forceRefresh: Bool = false) async {
+    @discardableResult
+    func loadAvailablePackages(appState: AppState, forceRefresh: Bool = false) async -> String? {
         guard forceRefresh || (allAvailableFormulae.isEmpty && allAvailableCasks.isEmpty) else {
             hasLoadedAvailablePackages = true
-            return
+            return nil
         }
 
         isLoadingAvailablePackages = true
         defer { isLoadingAvailablePackages = false }
+        var failures: [String] = []
 
         do {
             // Update Homebrew first to ensure JWS files are up to date
             if forceRefresh {
                 // The local version can still be read if the metadata update failed.
-                do {
-                    try await HomebrewController.shared.updateBrew()
-                } catch {
-                    if !(error is CancellationError) && !Task.isCancelled { await loadBrewVersion() }
-                    throw error
+                var updateError: Error?
+                do { try await HomebrewController.shared.updateBrew() }
+                catch is CancellationError { return nil }
+                catch { updateError = error }
+                guard !Task.isCancelled else { return nil }
+                await loadBrewVersion(keepLastKnown: true)
+                if pinSupport == .unknown {
+                    failures.append(String(localized: "Could not verify the Homebrew version. Pin controls are unavailable."))
                 }
-                try Task.checkCancellation()
-                await loadBrewVersion()
+                if let updateError { throw updateError }
             }
 
             // Load both JWS files in parallel (~0.63s total from earlier test)
@@ -645,8 +669,12 @@ class HomebrewManager: ObservableObject {
             availableByCategory[.casks] = allAvailableCasks
 
             hasLoadedAvailablePackages = true
+        } catch is CancellationError {
+            return nil
         } catch {
-            printOS("Error loading package metadata: \(error)")
+            printOS("Error loading package metadata: \(homebrewErrorDetail(error))")
+            if forceRefresh { failures.append(String(localized: "Could not refresh the Homebrew package list.")) }
         }
+        return failures.isEmpty ? nil : failures.joined(separator: "\n")
     }
 }

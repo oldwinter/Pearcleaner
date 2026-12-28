@@ -7,6 +7,7 @@
 //
 
 // Modified in this fork: use the selected Homebrew target for single and queued upgrades.
+// Modified by oldwinter to retire pinned offers across app update lists and queues.
 
 import Foundation
 import SwiftUI
@@ -79,6 +80,9 @@ class UpdateManager: ObservableObject {
             name: NSNotification.Name("AllAppsFullyLoaded"),
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(homebrewPinsChanged), name: .homebrewPinsChanged, object: nil
+        )
     }
 
     /// Migrate old individual settings to new consolidated structs (one-time migration)
@@ -147,7 +151,10 @@ class UpdateManager: ObservableObject {
         }
 
         // Otherwise, only scan if no data exists yet
-        guard lastScanDate == nil else { return }
+        guard lastScanDate == nil else {
+            removePinnedUpdates()
+            return
+        }
         await scanForUpdates()
     }
 
@@ -297,6 +304,7 @@ class UpdateManager: ObservableObject {
         }) else {
             return nil // App no longer exists
         }
+        guard !isPinned(app) else { return nil }
 
         // Call appropriate source-specific checker based on app.source
         switch app.source {
@@ -633,8 +641,9 @@ class UpdateManager: ObservableObject {
     }
 
     private func processSourceResults(source: UpdateSource, apps: [UpdateableApp]) async {
-        // Sort alphabetically
-        let sortedApps = apps.sorted { $0.appInfo.appName.sortKey < $1.appInfo.appName.sortKey }
+        // A pinned cask is neither an upgrade offer nor evidence the app is current.
+        // The same installation can also be returned by another update source.
+        let sortedApps = apps.filter { !isPinned($0) }.sorted { $0.appInfo.appName.sortKey < $1.appInfo.appName.sortKey }
 
         // Filter ignored and version-skipped apps
         let ignored = ignoredApps
@@ -701,11 +710,40 @@ class UpdateManager: ObservableObject {
         updatesBySource[source] = apps
     }
 
+    private func isPinned(_ app: UpdateableApp) -> Bool {
+        if let package = app.homebrewPackageID { return HomebrewController.shared.isPinned(package) }
+        guard let cask = app.appInfo.cask, !cask.isEmpty else { return false }
+        return HomebrewController.shared.isPinned(HomebrewPackageID(name: cask, isCask: true))
+    }
+
+    @objc private func homebrewPinsChanged() {
+        removePinnedUpdates()
+        // Rebuild offers on the next visit, including those unpinned in Browse.
+        lastScanDate = nil
+    }
+
+    func removePinnedUpdates() {
+        for (source, apps) in updatesBySource {
+            let remaining = apps.filter { !isPinned($0) }
+            if remaining.count != apps.count { updatesBySource[source] = remaining }
+        }
+    }
+
     func updateApp(_ app: UpdateableApp) async {
+        try? await runUpdate(app)
+    }
+
+    private func runUpdate(_ app: UpdateableApp) async throws {
+        try Task.checkCancellation()
         guard !isSelfUpdate(app.appInfo) else { return }
+        guard !isPinned(app) else {
+            removePinnedUpdates()
+            return
+        }
         switch app.source {
         case .homebrew:
             if let package = app.homebrewPackageID {
+                guard updatesBySource[.homebrew]?.contains(where: { $0.id == app.id && $0.status == .idle }) == true else { return }
                 GlobalConsoleManager.shared.appendOutput("Starting Homebrew update for \(app.appInfo.appName) (\(package.kindFlag) \(package.fullName))...\n", source: CurrentPage.updater.title)
 
                 // Update the app status
@@ -728,6 +766,15 @@ class UpdateManager: ObservableObject {
                         await refreshApps(updatedApp: app.appInfo)
                     }
                 } catch {
+                    // The controller also checks the marker at the command boundary.
+                    if isPinned(app) {
+                        removePinnedUpdates()
+                        return
+                    }
+                    if error is CancellationError {
+                        updateStatus(for: app, status: .idle, progress: 0)
+                        throw error
+                    }
                     GlobalConsoleManager.shared.appendOutput("✗ Failed to update \(app.appInfo.appName): \(error.localizedDescription)\n", source: CurrentPage.updater.title)
 
                     // Update status to failed on error
@@ -873,6 +920,10 @@ class UpdateManager: ObservableObject {
 
     /// Update an iOS app from the App Store
     func updateIOSApp(_ app: UpdateableApp) async {
+        guard !isPinned(app) else {
+            removePinnedUpdates()
+            return
+        }
         guard app.isIOSApp, let adamID = app.adamID else {
             printOS("❌ Not an iOS app or missing adamID")
             GlobalConsoleManager.shared.appendOutput("✗ Not an iOS app or missing adamID for \(app.appInfo.appName)\n", source: CurrentPage.updater.title)
@@ -938,6 +989,7 @@ class UpdateManager: ObservableObject {
     }
 
     func updateAll(source: UpdateSource) async {
+        removePinnedUpdates()
         guard let apps = updatesBySource[source] else { return }
 
         // Only update apps that are selected for update
@@ -946,7 +998,7 @@ class UpdateManager: ObservableObject {
         GlobalConsoleManager.shared.appendOutput("Starting batch update for \(selectedApps.count) app(s) from \(source.rawValue)...\n", source: CurrentPage.updater.title)
 
         for app in selectedApps {
-            await updateApp(app)
+            do { try await runUpdate(app) } catch { return }
         }
 
         GlobalConsoleManager.shared.appendOutput("Batch update completed for \(source.rawValue)\n", source: CurrentPage.updater.title)
@@ -954,6 +1006,8 @@ class UpdateManager: ObservableObject {
 
     /// Update all selected apps across all sources (concurrent per-source)
     func updateSelectedApps() async {
+        guard !isUpdatingAll else { return }
+        removePinnedUpdates()
         // Count total selected apps across updateable sources only (exclude .current and .unsupported)
         let totalSelected = updatesBySource
             .filter { $0.key != .unsupported && $0.key != .current }
@@ -961,6 +1015,7 @@ class UpdateManager: ObservableObject {
             .flatMap { $0 }
             .filter { $0.isSelectedForUpdate }
             .count
+        guard totalSelected > 0 else { return }
         totalAppsToUpdate = totalSelected
         isUpdatingAll = true
 
@@ -973,14 +1028,14 @@ class UpdateManager: ObservableObject {
 
         await withTaskGroup(of: Void.self) { group in
             // Process each source's updates concurrently in separate Tasks
-            for source in UpdateSource.allCases {
+            for source in UpdateSource.allCases where source != .current && source != .unsupported {
                 if let apps = updatesBySource[source] {
                     let selectedApps = apps.filter { $0.isSelectedForUpdate }
                     if !selectedApps.isEmpty {
                         group.addTask {
                             // Within each source, process apps sequentially
                             for app in selectedApps {
-                                await self.updateApp(app)
+                                do { try await self.runUpdate(app) } catch { return }
                             }
                         }
                     }

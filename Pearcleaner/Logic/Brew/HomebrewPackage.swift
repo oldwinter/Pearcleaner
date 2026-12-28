@@ -8,13 +8,19 @@
 // Modified in this fork: coordinate scans, pin changes, upgrades and uninstall confirmations by installation.
 // Modified by oldwinter to distinguish typed cask pins from legacy formula pins.
 // Modified by oldwinter to limit private details in Homebrew error messages.
+// Modified by oldwinter to signal pin changes and preserve package names in diagnostics.
 
 import Foundation
+
+extension Notification.Name {
+    static let homebrewPinsChanged = Notification.Name("HomebrewPinsChanged")
+}
 
 /// Keep the native diagnostic, without copying home paths, download URLs or credentials into alerts.
 func homebrewErrorDetail(_ error: Error) -> String {
     let message = error.localizedDescription
-        .replacingOccurrences(of: #"(?im)\b(?:authorization|bearer|[\w-]*(?:token|password|secret|api[_-]?key))\s*[:= ]\s*.*$"#,
+        // A package argument and Homebrew's "Invalid cask token:" are not credential fields.
+        .replacingOccurrences(of: #"(?im)\b(?<! --cask )(?<! --formula )(?<!Invalid cask )(?:authorization|bearer|[\w-]*(?:token|password|secret|api[_-]?key))\s*[:= ]\s*.*$"#,
                               with: "…", options: .regularExpression)
         .replacingOccurrences(of: #"(?i)\b[a-z][a-z0-9+.-]*://\S+|[\w.+-]+@[\w.-]+\.\w+|(?<![\w.-])/[^\r\n]*"#,
                               with: "…", options: .regularExpression)

@@ -1,4 +1,5 @@
 //  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
+//  Modified by oldwinter to keep Update All aligned with the available update count.
 //
 //  AppsUpdaterView.swift
 //  Pearcleaner
@@ -205,7 +206,7 @@ struct AppsUpdaterView: View {
                     }
                 }
                 .help(updateManager.isUpdatingAll ? "Updating apps..." : "Update all available apps")
-                .disabled(allUpdateableApps.isEmpty || !updateManager.scanningSources.isEmpty || updateManager.isUpdatingAll)
+                .disabled(updateManager.totalUpdateCount == 0 || !updateManager.scanningSources.isEmpty || updateManager.isUpdatingAll)
 
                 if updateManager.isScanning {
                     // Show stop button during scan
@@ -260,9 +261,10 @@ struct AppsUpdaterView: View {
     }
 
     private func selectAllApps() {
+        updateManager.removePinnedUpdates()
         // Select all apps across all sources (skip unsupported - they can't be updated)
         for (source, apps) in updateManager.updatesBySource {
-            guard source != .unsupported || source != .current else { continue }
+            guard source != .unsupported && source != .current else { continue }
             var updatedApps = apps
             for index in updatedApps.indices {
                 updatedApps[index].isSelectedForUpdate = true
@@ -284,10 +286,10 @@ struct AppsUpdaterView: View {
 //    }
 
     private func updateSelectedApps() {
+        guard selectedAppsCount > 0 else { return }
         GlobalConsoleManager.shared.appendOutput("Starting update of \(selectedAppsCount) selected app(s)...\n", source: CurrentPage.updater.title)
         Task {
             await updateManager.updateSelectedApps()
-            GlobalConsoleManager.shared.appendOutput("✓ Completed update operation\n", source: CurrentPage.updater.title)
         }
     }
 }

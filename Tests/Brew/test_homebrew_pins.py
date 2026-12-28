@@ -1,5 +1,6 @@
 """Added in this fork. Run with /usr/bin/python3 -I Tests/Brew/test_homebrew_pins.py on macOS."""
 # Modified by oldwinter to include the formula scan's version dependencies.
+# Modified by oldwinter to exercise the app update queue and native zap arguments offline.
 
 import os
 from pathlib import Path
@@ -15,6 +16,34 @@ brew = logic / "Brew"
 def section(source, begin, end):
     start = source.index(begin)
     return source[start:source.index(end, start)]
+
+
+def updater_sources():
+    # Keep the app model, checker, categorization, badge and both queues. Omit
+    # preferences, network services and the unrelated store/Sparkle installers.
+    updater = logic / "AppsUpdater"
+    model = (updater / "Models.swift").read_text()
+    manager = (updater / "UpdateManager.swift").read_text()
+    app = (logic / "AppState.swift").read_text()
+    removal = (brew / "HomebrewUninstaller.swift").read_text()
+    return (
+        section(app, "struct AppInfo:", "    var totalSize:") + "}\n"
+        + section(model, "enum UpdateSource:", "// Conform to FuzzySearchable")
+        + "struct NativeRemoval {\n"
+        + '    func zap(_ id: HomebrewPackageID) async throws { try await uninstallViaBrewCommand(name: id.fullName, cask: true) }\n'
+        + section(removal, "    private func uninstallViaBrewCommand", "    // MARK: - INSTALL_RECEIPT")
+        + "}\n"
+        + "extension UpdateManager {\n"
+        + "    func publish(_ source: UpdateSource, _ apps: [UpdateableApp]) async { await processSourceResults(source: source, apps: apps) }\n"
+        + section(manager, "    var totalUpdateCount:", "    /// Computed property for easy access")
+        + section(manager, "    private func isSelfUpdate(", "    /// Rescan a single app")
+        + section(manager, "    private func processSourceResults(", "    /// Cancel the current scan")
+        + section(manager, "    func removePreReleaseApps(", "        case .appStore:")
+        + '        default: fatalError("Unexpected installer")\n        }\n    }\n'
+        + section(manager, "    func updateAll(source:", "    /// Update the status and progress")
+        + section(manager, "    private func updateStatus(", "    // REMOVED: refreshSparkleAppWithURL")
+        + "}\n"
+    )
 
 
 def sources():
@@ -37,7 +66,8 @@ def sources():
         raise ValueError("Unexpected Brew path")
     manager = (brew / "HomebrewManager.swift").read_text()
     return (controller + section(manager, "enum InstalledCategory", "    func refreshAll()")
-            + section(manager, "    func loadInstalledPackages()", "    func loadTaps()") + "}\n")
+            + section(manager, "    func loadInstalledPackages()", "    func loadTaps()") + "}\n"
+            + updater_sources())
 
 
 with tempfile.TemporaryDirectory(prefix="brew-pins-", dir="/tmp") as directory:
@@ -50,6 +80,7 @@ with tempfile.TemporaryDirectory(prefix="brew-pins-", dir="/tmp") as directory:
     args = ["/usr/bin/swiftc", "-j", "1", "-swift-version", "5", "-enable-bare-slash-regex",
             "-target", f"{os.uname().machine}-apple-macosx13.0", "-whole-module-optimization",
             "Sources.swift", logic / "ProcessEnv.swift", logic / "AppsUpdater/VersionComparison.swift",
+            logic / "AppsUpdater/HomebrewUpdateChecker.swift",
             brew / "HomebrewPackage.swift",
             brew / "HomebrewTap.swift", tests / "HomebrewPinTests.swift", "-o", binary]
     with subprocess.Popen(args, cwd=work, env=env, start_new_session=True) as build:

@@ -8,6 +8,7 @@
 // Modified in this fork: share uninstall, pin and upgrade state across rows for each installation.
 // Modified by oldwinter to display cask pins and reserve pinned updates for explicit actions.
 // Modified by oldwinter to announce pin actions and report batch and uninstall retry failures.
+// Modified by oldwinter to retain the user's pin choice across update confirmation.
 
 import SwiftUI
 import AlinFoundation
@@ -400,6 +401,7 @@ struct SearchResultRowView: View {
     @State private var pendingUninstall: HomebrewUninstallRequest?
     @State private var showInstallAlert: Bool = false
     @State private var showUpdateAlert: Bool = false
+    @State private var pendingUpdateWasPinned = false
     @State private var showUninstallAlert: Bool = false
 
     private var installedPackage: InstalledPackage? {
@@ -517,9 +519,10 @@ struct SearchResultRowView: View {
             HStack(spacing: 8) {
                 Button(isPinned ? "Update (Pinned)" : "Update") {
                     if confirmAlert {
+                        pendingUpdateWasPinned = isPinned
                         showUpdateAlert = true
                     } else {
-                        performUpdate()
+                        performUpdate(allowUnpin: isPinned)
                     }
                 }
                 .buttonStyle(.plain)
@@ -752,7 +755,7 @@ struct SearchResultRowView: View {
         }
         .alert("Update \(result.displayName ?? result.name)?", isPresented: $showUpdateAlert) {
             Button("Cancel", role: .cancel) { }
-            Button("Update") { performUpdate() }
+            Button("Update") { performUpdate(allowUnpin: pendingUpdateWasPinned) }
         } message: {
             Text("This will upgrade \(result.displayName ?? result.name) to the latest version using Homebrew. This may take several minutes.")
         }
@@ -794,9 +797,12 @@ struct SearchResultRowView: View {
         showCustomAlert(title: String(localized: "Error"), message: homebrewErrorDetail(error), style: .critical)
     }
 
-    private func performUpdate() {
+    private func performUpdate(allowUnpin: Bool) {
         let id = result.id
-        let allowUnpin = isPinned
+        if isPinned && !allowUnpin {
+            showPackageError(HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(id.fullName)"))
+            return
+        }
         guard !brewManager.upgrades.begin([id], outdated: brewManager.outdatedPackagesMap).isEmpty else { return }
 
         Task { @MainActor in

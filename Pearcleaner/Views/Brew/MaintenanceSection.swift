@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 10/01/25.
+//  Modified by oldwinter to recover local pin support after a manual Homebrew update.
 //
 
 import SwiftUI
@@ -83,7 +84,7 @@ struct MaintenanceSection: View {
                                     isUpdatingBrew = true
                                     do {
                                         try await HomebrewController.shared.updateBrew()
-                                        await brewManager.checkForUpdate()
+                                        await brewManager.checkForUpdate(refreshVersionOnFailure: true)
                                     } catch {
                                         printOS("Error updating Homebrew: \(error)")
                                     }

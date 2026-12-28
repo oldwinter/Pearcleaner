@@ -6,6 +6,7 @@
 //
 
 // Modified in this fork: retain same-name casks and formulae as independent updates.
+// Modified by oldwinter to exclude pinned installations from app update offers.
 
 import Foundation
 
@@ -36,7 +37,7 @@ class HomebrewUpdateChecker {
         // Scan casks (always needed)
         try? await HomebrewController.shared.streamInstalledPackages(cask: true) { name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest in
             // Check for cancellation during streaming
-            if Task.isCancelled {
+            if Task.isCancelled || isPinned {
                 return
             }
             installedCasks.append(InstalledPackage(
@@ -61,7 +62,7 @@ class HomebrewUpdateChecker {
         if includeFormulae {
             try? await HomebrewController.shared.streamInstalledPackages(cask: false) { name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest in
                 // Check for cancellation during streaming
-                if Task.isCancelled {
+                if Task.isCancelled || isPinned {
                     return
                 }
                 installedFormulae.append(InstalledPackage(
@@ -89,7 +90,7 @@ class HomebrewUpdateChecker {
         let outdatedPackages = await HomebrewController.shared.getOutdatedPackagesHybrid(
             formulae: installedFormulae,
             casks: installedCasks
-        )
+        ).filter { !HomebrewController.shared.isPinned($0.id) }
 
         guard !outdatedPackages.isEmpty else {
             await GlobalConsoleManager.shared.appendOutput("All Homebrew packages are up to date\n", source: CurrentPage.updater.title)

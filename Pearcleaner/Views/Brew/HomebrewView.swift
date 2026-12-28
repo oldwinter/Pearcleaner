@@ -4,6 +4,7 @@
 //
 //  Created by Alin Lupascu on 10/01/25.
 //  Modified in this fork: show a waiting state after the last Stop request.
+//  Modified by oldwinter to report incomplete manual Browse refreshes once.
 //
 
 import SwiftUI
@@ -41,6 +42,14 @@ struct HomebrewView: View {
     @State private var selectedPackage: HomebrewSearchResult?
     @State private var selectedPackageIsCask: Bool = false
     @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
+
+    @MainActor
+    private func refreshBrowse() async {
+        await brewManager.loadInstalledPackages()
+        if let message = await brewManager.loadAvailablePackages(appState: appState, forceRefresh: true) {
+            showCustomAlert(title: String(localized: "Refresh"), message: message, style: .warning)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -176,8 +185,7 @@ struct HomebrewView: View {
             Task {
                 switch selectedSection {
                 case .browse:
-                    await brewManager.loadInstalledPackages()
-                    await brewManager.loadAvailablePackages(appState: appState, forceRefresh: true)
+                    await refreshBrowse()
                 case .taps:
                     await brewManager.loadTaps()
                 case .autoUpdate:
@@ -232,8 +240,7 @@ struct HomebrewView: View {
                         Task {
                             switch selectedSection {
                             case .browse:
-                                await brewManager.loadInstalledPackages()
-                                await brewManager.loadAvailablePackages(appState: appState, forceRefresh: true)
+                                await refreshBrowse()
                                 // Refresh sortedApps to pick up newly installed casks with proper size
                                 let folderPaths = await MainActor.run { FolderSettingsManager.shared.folderPaths }
                                 await loadAppsAsync(folderPaths: folderPaths, useStreaming: false)

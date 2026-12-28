@@ -10,6 +10,7 @@
 // Modified in this fork: preserve package identity and check exit status for upgrades, pins and uninstalls.
 // Modified by oldwinter to read and verify separate cask and formula pins.
 // Modified by oldwinter to preserve pins across failed, explicitly confirmed dependency retries.
+// Modified by oldwinter to reject destructive zap of a pinned cask before launching brew.
 
 import Foundation
 import AlinFoundation
@@ -1211,6 +1212,11 @@ class HomebrewController: ObservableObject {
     // Both uninstall paths must reject silent nonzero exits while still letting
     // the user decide whether to retry a dependency conflict.
     func runUninstallCommand(_ arguments: [String], package: String) async throws -> (output: String, error: String) {
+        // Forced zap can remove the link before removal succeeds or Stop is pressed.
+        if arguments.contains("--cask"), arguments.contains("--zap"),
+           isPinned(HomebrewPackageID(name: package, isCask: true)) {
+            throw HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(package)")
+        }
         do {
             return try await runBrewCommand(arguments, requireSuccess: true)
         } catch HomebrewError.commandFailed(let message) {
@@ -1277,7 +1283,7 @@ class HomebrewController: ObservableObject {
         guard let arguments = support.arguments(pinned, for: package) else { throw CancellationError() }
         let result = try await runBrewCommand(arguments, requireSuccess: true)
         // Homebrew can warn and return zero without creating a pin.
-        guard !result.error.contains("Error"), isPinned(package) == pinned else {
+        guard !result.error.contains("Error:"), isPinned(package) == pinned else {
             throw HomebrewError.commandFailed("brew \(arguments.joined(separator: " "))\n\(result.error)")
         }
     }
