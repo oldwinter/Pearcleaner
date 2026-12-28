@@ -2,6 +2,7 @@
 # Modified by oldwinter to include the formula scan's version dependencies.
 # Modified by oldwinter to exercise the app update queue and native zap arguments offline.
 # Modified by oldwinter to replay cached visits and unhide through the original entry points.
+# Modified by oldwinter to exercise queue ownership, button conditions and a stopped version probe.
 
 import os
 from pathlib import Path
@@ -26,6 +27,9 @@ def updater_sources():
     model = (updater / "Models.swift").read_text()
     manager = (updater / "UpdateManager.swift").read_text()
     view = (logic.parent / "Views/AppsUpdaterView/AppsUpdaterView.swift").read_text()
+    detail = (logic.parent / "Views/AppsUpdaterView/UpdateDetailView.swift").read_text()
+    toolbar = section(view, ".help(updateManager.isUpdatingAll", "                if updateManager.isScanning")
+    primary = section(detail, "// Apps with updates: Update (primary)", "                action: {")
     app = (logic / "AppState.swift").read_text()
     removal = (brew / "HomebrewUninstaller.swift").read_text()
     return (
@@ -35,7 +39,13 @@ def updater_sources():
         + '    func zap(_ id: HomebrewPackageID) async throws { try await uninstallViaBrewCommand(name: id.fullName, cask: true) }\n'
         + section(removal, "    private func uninstallViaBrewCommand", "    // MARK: - INSTALL_RECEIPT")
         + "}\n"
-        + "extension UpdateManager {\n"
+        + "@MainActor final class UpdateManager: UpdaterFixture {\n"
+        + section(manager, "    // Batch update tracking", "    // Consolidated settings")
+        + "    private var updateManager: UpdateManager { self }\n"
+        + "    func toolbarDisabled() -> Bool { "
+        + section(toolbar, ".disabled(", ")\n")[len(".disabled("):] + " }\n"
+        + "    func detailDisabled(_ app: UpdateableApp) -> Bool { "
+        + section(primary, "isDisabled: ", ",\n")[len("isDisabled: "):] + " }\n"
         + "    func observePins() {\n"
         + section(manager, "        NotificationCenter.default.addObserver(\n            self, selector: #selector(homebrewPinsChanged)", "    }\n")
         + "    }\n"
@@ -45,6 +55,7 @@ def updater_sources():
         + section(manager, "    private func isSelfUpdate(", "    /// Toggle selection state")
         + section(manager, "    private func processSourceResults(", "    /// Cancel the current scan")
         + section(manager, "    func removePreReleaseApps(", "        case .appStore:")
+        + '        case .sparkle: observeOtherSource?(totalAppsToUpdate, completedAppsCount, updateAllProgress)\n'
         + '        default: fatalError("Unexpected installer")\n        }\n    }\n'
         + section(manager, "    func updateAll(source:", "    /// Update the status and progress")
         + section(manager, "    private func updateStatus(", "    // REMOVED: refreshSparkleAppWithURL")
@@ -67,6 +78,8 @@ def sources():
         + section(source, "    /// Extract name, displayName", "    // MARK: - Search")
         + section(source, "    func checkPackageTarget", "    func installPackage")
         + section(source, "    func runUninstallCommand", "    func upgradeAllPackages")
+        + section(source, "    func getBrewVersion()", "    func getLatestBrewVersionFromGitHub()")
+        + section(source, "    func updateBrew()", "    func runDoctor()")
         + "}\n"
     )
     for prefix in ("/opt/homebrew", "/usr/local"):
@@ -75,7 +88,9 @@ def sources():
         raise ValueError("Unexpected Brew path")
     manager = (brew / "HomebrewManager.swift").read_text()
     return (controller + section(manager, "enum InstalledCategory", "    func refreshAll()")
-            + section(manager, "    func loadInstalledPackages()", "    func loadTaps()") + "}\n"
+            + section(manager, "    func loadInstalledPackages()", "    func loadTaps()")
+            + section(manager, "    private var versionRead", "    func checkForUpdate(")
+            + manager[manager.index("    func loadAvailablePackages("):]
             + updater_sources())
 
 

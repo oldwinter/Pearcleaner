@@ -10,6 +10,7 @@
 // Modified by oldwinter to reconcile external pins, summarize batch failures and reload pin support on Refresh.
 // Modified by oldwinter to synchronize app offers, stop queued upgrades and report incomplete refreshes.
 // Modified by oldwinter to announce initial pins and separate stale queue entries from active cancellation.
+// Modified by oldwinter to stop a cancelled Browse refresh without discarding pin support.
 
 import Foundation
 import AlinFoundation
@@ -515,17 +516,26 @@ class HomebrewManager: ObservableObject {
     private var versionRead = 0
 
     func loadBrewVersion(keepLastKnown: Bool = false) async {
+        try? await readBrewVersion(keepLastKnown: keepLastKnown)
+    }
+
+    private func readBrewVersion(keepLastKnown: Bool) async throws {
         versionRead += 1
         let request = versionRead
         do {
             let version = try await HomebrewController.shared.getBrewVersion()
+            try Task.checkCancellation()
             guard request == versionRead else { return }
             if keepLastKnown && HomebrewPinSupport(version) == .unknown {
                 pinSupport = .unknown
             } else {
                 brewVersion = version
             }
+        } catch is CancellationError {
+            // Stop cancels the active command independently of the enclosing refresh task.
+            throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             guard request == versionRead else { return }
             if keepLastKnown { pinSupport = .unknown } else { brewVersion = "" }
             printOS("Error loading brew version: \(homebrewErrorDetail(error))")
@@ -584,7 +594,7 @@ class HomebrewManager: ObservableObject {
                 catch is CancellationError { return nil }
                 catch { updateError = error }
                 guard !Task.isCancelled else { return nil }
-                await loadBrewVersion(keepLastKnown: true)
+                try await readBrewVersion(keepLastKnown: true)
                 if pinSupport == .unknown {
                     failures.append(String(localized: "Could not verify the Homebrew version. Pin controls are unavailable."))
                 }

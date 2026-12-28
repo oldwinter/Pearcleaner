@@ -6,6 +6,7 @@
 //
 
 // Modified by oldwinter to allow retrying a failed Homebrew command.
+// Modified by oldwinter to reflect Homebrew queue ownership on update and confirmation buttons.
 
 import SwiftUI
 import AlinFoundation
@@ -85,6 +86,7 @@ struct UpdateDetailView: View {
                 Button("Update Anyway", role: .destructive) {
                     Task { await updateManager.updateApp(app) }
                 }
+                .disabled(!updateManager.canStartUpdate(app))
                 if let availableVersion = app.availableVersion {
                     let displayVersion = app.source == .homebrew ?
                     availableVersion.stripBrewRevisionSuffix() : availableVersion
@@ -432,8 +434,8 @@ struct UpdateDetailView: View {
         .background(Color.green)
         .foregroundStyle(.white)
         .clipShape(Capsule())
-        .disabled(!app.canStartUpdate)
-        .opacity(app.canStartUpdate ? 1.0 : 0.5)
+        .disabled(!updateManager.canStartUpdate(app))
+        .opacity(updateManager.canStartUpdate(app) ? 1.0 : 0.5)
     }
 
     private func buildExpandableActionButton(for app: UpdateableApp) -> ExpandableActionButton {
@@ -501,7 +503,7 @@ struct UpdateDetailView: View {
                 title: app.isIOSApp || isNonPrimaryRegion ? "Update in App Store" : "Update",
                 foregroundColor: .white,
                 backgroundColor: .green,
-                isDisabled: !app.canStartUpdate,
+                isDisabled: !updateManager.canStartUpdate(app),
                 action: {
                     if app.isIOSApp, let appStoreURL = app.appStoreURL {
                         openInAppStore(urlString: appStoreURL)

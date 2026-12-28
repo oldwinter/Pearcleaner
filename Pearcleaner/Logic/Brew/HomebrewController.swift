@@ -11,6 +11,7 @@
 // Modified by oldwinter to read and verify separate cask and formula pins.
 // Modified by oldwinter to preserve pins across failed, explicitly confirmed dependency retries.
 // Modified by oldwinter to reject destructive zap of a pinned cask before launching brew.
+// Modified by oldwinter to distinguish warnings from errors on a confirmed uninstall retry.
 
 import Foundation
 import AlinFoundation
@@ -1250,7 +1251,7 @@ class HomebrewController: ObservableObject {
             }
             let result = try await runUninstallCommand(arguments, package: name)
 
-            if result.error.contains("Error") || result.error.contains("because it is required by") {
+            if result.error.contains("Error:") || result.error.contains("because it is required by") {
                 // Parse specific errors
                 if let depError = parseDependencyConflict(from: result.error, package: name) {
                     throw depError

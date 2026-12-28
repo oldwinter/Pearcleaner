@@ -1,6 +1,7 @@
 //  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
 //  Modified by oldwinter to keep Update All aligned with the available update count.
 //  Modified by oldwinter to revalidate pins when returning to cached results.
+//  Modified by oldwinter to use the queue's eligible count and avoid empty batch announcements.
 //
 //  AppsUpdaterView.swift
 //  Pearcleaner
@@ -43,17 +44,6 @@ struct AppsUpdaterView: View {
             displayData = newValue.encode()
         }
     }
-
-    // Collect all apps across all sources (exclude unsupported and current apps - they can't/don't need updates)
-    private var allApps: [UpdateableApp] {
-        updateManager.updatesBySource.values.flatMap { $0 }.filter { $0.source != .unsupported && $0.source != .current }
-    }
-
-    // Count selected apps across all sources
-    private var selectedAppsCount: Int {
-        allApps.filter { $0.isSelectedForUpdate }.count
-    }
-
 
     // Sidebar categories
     private var sidebarCategories: [(String, (UpdateableApp) -> Bool, Bool, Bool)] {
@@ -191,7 +181,7 @@ struct AppsUpdaterView: View {
 
                 Button {
                     selectAllApps()
-                    updateSelectedApps()
+                    Task { await updateManager.updateSelectedApps() }
                 } label: {
                     if updateManager.isUpdatingAll {
                         // Show circular progress with count during batch update
@@ -268,7 +258,7 @@ struct AppsUpdaterView: View {
         for (source, apps) in updateManager.updatesBySource {
             guard source != .unsupported && source != .current else { continue }
             var updatedApps = apps
-            for index in updatedApps.indices {
+            for index in updatedApps.indices where source != .homebrew || updateManager.canStartUpdate(updatedApps[index]) {
                 updatedApps[index].isSelectedForUpdate = true
             }
             updateManager.updatesBySource[source] = updatedApps
@@ -287,12 +277,5 @@ struct AppsUpdaterView: View {
 //        }
 //    }
 
-    private func updateSelectedApps() {
-        guard selectedAppsCount > 0 else { return }
-        GlobalConsoleManager.shared.appendOutput("Starting update of \(selectedAppsCount) selected app(s)...\n", source: CurrentPage.updater.title)
-        Task {
-            await updateManager.updateSelectedApps()
-        }
-    }
 }
 

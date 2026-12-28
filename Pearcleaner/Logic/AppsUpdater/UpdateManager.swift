@@ -9,6 +9,7 @@
 // Modified in this fork: use the selected Homebrew target for single and queued upgrades.
 // Modified by oldwinter to retire pinned offers across app update lists and queues.
 // Modified by oldwinter to retry failed commands, honor Stop and recheck adopted apps.
+// Modified by oldwinter to reserve the Homebrew queue and count only the batch's own rows.
 
 import Foundation
 import SwiftUI
@@ -26,9 +27,10 @@ class UpdateManager: ObservableObject {
     @Published var currentScanTask: Task<Void, Never>?
 
     // Batch update tracking
-    @Published var isUpdatingAll: Bool = false
-    private var updatingHomebrewSource = false
-    @Published var totalAppsToUpdate: Int = 0
+    @Published private var batchIDs: [UpdateSource: Set<UUID>] = [:]
+    @Published private var updatingHomebrewSource = false
+    var isUpdatingAll: Bool { !batchIDs.isEmpty }
+    var totalAppsToUpdate: Int { batchIDs.values.reduce(0) { $0 + $1.count } }
 
     // Consolidated settings (2 Data properties total)
     @AppStorage("settings.updater.sources") private var sourcesData: Data = UpdaterSourcesSettings.defaultEncoded()
@@ -165,34 +167,35 @@ class UpdateManager: ObservableObject {
     }
 
     var totalUpdateCount: Int {
-        updatesBySource
-            .filter { $0.key != .unsupported && $0.key != .current }
-            .values
-            .reduce(0) { $0 + $1.count }
+        availableUpdates.values.reduce(0) { $0 + $1.count }
+    }
+
+    func canStartUpdate(_ app: UpdateableApp) -> Bool {
+        guard app.source == .homebrew else { return app.canStartUpdate }
+        return !updatingHomebrewSource && batchIDs[.homebrew] == nil &&
+            app.homebrewPackageID != nil && app.canStartUpdate
+    }
+
+    // A single Brew command owns its source. Other sources can still form a batch.
+    private var availableUpdates: [UpdateSource: [UpdateableApp]] {
+        var available = updatesBySource.filter { $0.key != .unsupported && $0.key != .current }
+        available[.homebrew] = available[.homebrew]?.filter(canStartUpdate)
+        return available
     }
 
     /// Progress of batch update (0.0 to 1.0)
     var updateAllProgress: Double {
         guard totalAppsToUpdate > 0 else { return 0 }
-        let remaining = updatesBySource
-            .filter { $0.key != .unsupported && $0.key != .current }
-            .values
-            .flatMap { $0 }
-            .filter { $0.isSelectedForUpdate }
-            .count
-        return Double(totalAppsToUpdate - remaining) / Double(totalAppsToUpdate)
+        return Double(completedAppsCount) / Double(totalAppsToUpdate)
     }
 
     /// Number of completed apps in batch update
     var completedAppsCount: Int {
         guard totalAppsToUpdate > 0 else { return 0 }
-        let remaining = updatesBySource
-            .filter { $0.key != .unsupported && $0.key != .current }
-            .values
-            .flatMap { $0 }
-            .filter { $0.isSelectedForUpdate }
-            .count
-        return totalAppsToUpdate - remaining
+        return batchIDs.reduce(0) { count, batch in
+            let remaining = updatesBySource[batch.key, default: []].filter { batch.value.contains($0.id) }
+            return count + batch.value.count - remaining.count
+        }
     }
 
     /// Computed property for easy access to hidden apps mapping (bundleID -> source)
@@ -752,7 +755,11 @@ class UpdateManager: ObservableObject {
     }
 
     func updateApp(_ app: UpdateableApp) async {
-        guard app.source != .homebrew || (!isUpdatingAll && !updatingHomebrewSource) else { return }
+        if app.source == .homebrew {
+            guard canStartUpdate(app) else { return }
+            updatingHomebrewSource = true
+        }
+        defer { if app.source == .homebrew { updatingHomebrewSource = false } }
         try? await runUpdate(app)
     }
 
@@ -1007,9 +1014,8 @@ class UpdateManager: ObservableObject {
     }
 
     func updateAll(source: UpdateSource) async {
-        guard source != .homebrew || (!isUpdatingAll && !updatingHomebrewSource) else { return }
         removePinnedUpdates()
-        guard let apps = updatesBySource[source] else { return }
+        guard let apps = availableUpdates[source] else { return }
 
         // Only update apps that are selected for update
         let selectedApps = apps.filter(\.isEligibleForBatchUpdate)
@@ -1028,38 +1034,22 @@ class UpdateManager: ObservableObject {
 
     /// Update all selected apps across all sources (concurrent per-source)
     func updateSelectedApps() async {
-        guard !isUpdatingAll, !updatingHomebrewSource else { return }
+        guard !isUpdatingAll else { return }
         removePinnedUpdates()
-        // Count total selected apps across updateable sources only (exclude .current and .unsupported)
-        let totalSelected = updatesBySource
-            .filter { $0.key != .unsupported && $0.key != .current }
-            .values
-            .flatMap { $0 }
-            .filter { $0.isSelectedForUpdate }
-            .count
-        guard totalSelected > 0 else { return }
-        totalAppsToUpdate = totalSelected
-        isUpdatingAll = true
+        let queues = availableUpdates.mapValues { $0.filter(\.isEligibleForBatchUpdate) }
+            .filter { !$0.value.isEmpty }
+        guard !queues.isEmpty else { return }
+        batchIDs = queues.mapValues { Set($0.map(\.id)) }
+        defer { batchIDs = [:] }
 
-        defer {
-            isUpdatingAll = false
-            totalAppsToUpdate = 0
-        }
-
-        GlobalConsoleManager.shared.appendOutput("Starting updates for \(totalSelected) selected app(s) across all sources...\n", source: CurrentPage.updater.title)
+        GlobalConsoleManager.shared.appendOutput("Starting updates for \(totalAppsToUpdate) selected app(s) across all sources...\n", source: CurrentPage.updater.title)
 
         await withTaskGroup(of: Void.self) { group in
-            // Process each source's updates concurrently in separate Tasks
-            for source in UpdateSource.allCases where source != .current && source != .unsupported {
-                if let apps = updatesBySource[source] {
-                    let selectedApps = apps.filter(\.isEligibleForBatchUpdate)
-                    if !selectedApps.isEmpty {
-                        group.addTask {
-                            // Within each source, process apps sequentially
-                            for app in selectedApps {
-                                do { try await self.runUpdate(app) } catch { return }
-                            }
-                        }
+            for selectedApps in queues.values {
+                group.addTask {
+                    // Within each source, process apps sequentially
+                    for app in selectedApps {
+                        do { try await self.runUpdate(app) } catch { return }
                     }
                 }
             }
