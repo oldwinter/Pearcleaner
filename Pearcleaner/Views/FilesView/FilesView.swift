@@ -590,7 +590,7 @@ struct FileDetailsItem: View {
                 EmptyView()
             }
             .buttonStyle(CircleCheckboxButtonStyle(isSelected: isSelected))
-            .disabled(!isSelected && FileReview.isInTrash(path))
+            .fileReviewCheckbox(path: path, isSelected: $isSelected)
 
             FileReviewDetails(icon: iconImage) {
                 VStack(alignment: .leading, spacing: 5) {

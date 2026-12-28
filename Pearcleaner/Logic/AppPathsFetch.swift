@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 2/6/25.
+//  Modified by oldwinter to exclude Trash directories from GUI defaults.
 //  Modified by oldwinter to verify ownership of app data, groups and reports during uninstall.
 //
 
@@ -670,10 +671,7 @@ class AppPathFinder {
         }
         group.wait()
         let arch = checkAppBundleArchitecture(at: self.appInfo.path.path)
-        var updatedCollection = tempCollection
-        if updatedCollection.count == 1, let firstURL = updatedCollection.first, firstURL.path.contains(".Trash") {
-            updatedCollection.removeAll()
-        }
+        let defaultSelection = FileReview.defaultSelection(tempCollection)
 
         DispatchQueue.main.async {
             self.appInfo.fileSize = fileSize
@@ -681,14 +679,14 @@ class AppPathFinder {
             self.appInfo.arch = arch
             self.appState?.appInfo = self.appInfo
             if !self.undo {
-                self.appState?.selectedItems = Set(updatedCollection)
+                self.appState?.selectedItems = defaultSelection
             }
             self.appState?.progressStep = 0
             self.appState?.showProgress = false
 
             let totalSize = fileSize.values.reduce(0, +)
             let sizeString = ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file)
-            GlobalConsoleManager.shared.appendOutput("✓ Found \(updatedCollection.count) items (\(sizeString))\n", source: CurrentPage.applications.title)
+            GlobalConsoleManager.shared.appendOutput("✓ Found \(fileSize.count) items (\(sizeString))\n", source: CurrentPage.applications.title)
 
             self.completion?()
         }

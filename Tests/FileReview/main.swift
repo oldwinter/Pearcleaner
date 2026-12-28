@@ -79,8 +79,14 @@ let trash = URL(fileURLWithPath: home + "/.Trash", isDirectory: true)
 let trashedApp = trash.appendingPathComponent("Demo.app", isDirectory: true)
 let volumeItem = URL(fileURLWithPath: "/Volumes/Fixture/.Trashes/501/App", isDirectory: true)
 let available: Set<URL> = [preference, nearName, log]
-let protected: Set<URL> = [trash, trashedApp, volumeItem]
+let lowerTrash = URL(fileURLWithPath: home + "/.trash/Demo.app", isDirectory: true)
+let upperVolume = URL(fileURLWithPath: "/Volumes/Fixture/.TRasHeS/501/Test", isDirectory: false)
+let protected: Set<URL> = [trash, trashedApp, volumeItem, lowerTrash, upperVolume]
 let mixture = available.union(protected)
+precondition(FileReview.defaultSelection([preference]) == [preference])
+precondition(FileReview.defaultSelection([nearName]) == [nearName])
+precondition(FileReview.defaultSelection(Array(mixture)) == available)
+precondition(FileReview.defaultSelection(Array(protected)).isEmpty)
 func mixedReview(_ checked: Set<URL>, search: String = "") -> FileReview {
     FileReview(files: Array(mixture), sizes: Dictionary(uniqueKeysWithValues: mixture.map { ($0, 1) }),
                selected: checked, filter: .init(search: search), home: home)
@@ -90,7 +96,7 @@ precondition(automatic.allSelected && automatic.reviewedSelection == nil)
 precondition(automatic.togglingMatches().isEmpty)
 precondition(automatic.togglingMatches(in: [preference]) == mixture.subtracting([preference]))
 precondition(automatic.togglingMatches(in: Array(protected)) == available)
-precondition(mixedReview(mixture, search: "~/.Trash").togglingMatches() == available.union([volumeItem]))
+precondition(mixedReview(mixture, search: "~/.Trash").togglingMatches() == available.union([volumeItem, upperVolume]))
 precondition(mixedReview([], search: "~/.Trash").canToggle == false)
 precondition(mixedReview([]).togglingMatches() == available)
 precondition(mixedReview(available).reviewedSelection == available)

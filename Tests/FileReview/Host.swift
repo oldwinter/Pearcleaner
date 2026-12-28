@@ -98,6 +98,33 @@ func runHost() {
     precondition(visible.rootView.review.reviewedSelection == selection)
     visible.rootView.toggleMatches()
     precondition(selection.isEmpty)
+    // In Selected Only, relaxing a filter reveals just the newly matched selection.
+    // The other category was manually collapsed while visible.
+    selection = [cache, log]
+    for sizeFilter in [false, true] {
+        filter = FileReviewFilter(search: sizeFilter ? "" : "~/Library/Logs",
+                                  minimumSize: sizeFilter ? .oneMB : .any, selectedOnly: true)
+        var folded: Set<URL> = [cache, log]
+        func controls() -> FileReviewHeader {
+            FileReviewHeader(filter: binding, review: review(selection, filter), lastRefresh: nil,
+                             showMinimumSize: sizeFilter, toggleMatches: {},
+                             expand: { folded.subtract($0) })
+        }
+        let host = NSHostingView(rootView: controls())
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+        precondition(host.rootView.review.matches == [log] && host.rootView.review.reviewedSelection == nil)
+        filter.search = ""
+        filter.minimumSize = .any
+        host.rootView = controls()
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+        precondition(folded == [log] && Set(host.rootView.review.matches).subtracting(folded) == [cache])
+        precondition(filter.selectedOnly && host.rootView.review.reviewedSelection == [cache, log])
+        precondition(selection == [cache, log])
+    }
+    selection.removeAll()
     window.contentView = NSHostingView(rootView: FileReviewEmptyView(filter: binding, selectionEmpty: true))
     window.contentView?.layoutSubtreeIfNeeded()
     precondition(!window.isVisible && filter.selectedOnly)

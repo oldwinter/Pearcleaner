@@ -42,17 +42,17 @@ struct FileReviewHeader: View {
         VStack(spacing: 6) {
             ViewThatFits(in: .horizontal) {
                 HStack {
-                    searchField.frame(idealWidth: showMinimumSize ? 245 : 155)
+                    searchField().frame(idealWidth: 245)
                     filterControls
                 }
                 if showMinimumSize {
                     VStack(alignment: .leading, spacing: 4) {
-                        searchField
+                        searchField()
                         HStack { filterControls }
                     }
                 } else {
                     HStack {
-                        searchField
+                        searchField(compact: true)
                         Toggle(isOn: selectedOnlyBinding) {
                             Image(systemName: "checkmark.circle")
                         }
@@ -109,20 +109,29 @@ struct FileReviewHeader: View {
                 }
                 .padding(6)
                 .background(.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
-            } else if !review.selected.isEmpty && review.reviewedSelection == nil {
+            } else if review.reviewedSelection == nil && review.selected.contains(where: FileReview.isInTrash) {
                 Label("Deselect items in the Trash to continue.", systemImage: "exclamationmark.triangle.fill")
                     .font(.callout.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                    .background(.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
             }
         }
         .padding(.top, 5)
         .padding(.bottom, 6)
         .layoutPriority(1)
+        .onChange(of: review.matches) { [previous = review.matches] matches in
+            guard filter.selectedOnly else { return }
+            // Preserve manual folds for selections that were already in scope.
+            let revealed = Set(matches).subtracting(previous)
+            if !revealed.isEmpty { expand(revealed) }
+        }
     }
 
-    private var searchField: some View {
+    private func searchField(compact: Bool = false) -> some View {
         HStack {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search name or path", text: $filter.search)
+            TextField("Search name or path", text: $filter.search, prompt: compact ? Text("Search") : nil)
                 .textFieldStyle(.plain)
                 .accessibilityIdentifier("fileReview.search")
             if !filter.search.isEmpty {
@@ -163,7 +172,7 @@ struct FileReviewHeader: View {
             .accessibilityIdentifier("fileReview.selectedOnly")
     }
 
-    // Only expand on entry. A later manual collapse does not change the filter.
+    // Entering Selected Only reveals all currently matching selections.
     var selectedOnlyBinding: Binding<Bool> {
         Binding(get: { filter.selectedOnly }, set: { enabled in
             guard enabled != filter.selectedOnly else { return }

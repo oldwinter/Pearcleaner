@@ -21,6 +21,10 @@ struct AppCommands: Commands {
             appState.selectedItems.isSubset(of: appState.appInfo.fileSize.keys)
     }
 
+    private var canExportAppFiles: Bool {
+        canUseAppFiles && !appState.appInfo.bundleIdentifier.isEmpty
+    }
+
     let appState: AppState
     let locations: Locations
     let fsm: FolderSettingsManager
@@ -284,25 +288,25 @@ struct AppCommands: Commands {
 
             Button
             {
-                if canUseAppFiles, !appState.appInfo.bundleIdentifier.isEmpty {
+                if canExportAppFiles {
                     saveURLsToFile(appState: appState)
                 }
             } label: {
                 Label("Export File Paths...", systemImage: "square.and.arrow.up")
             }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(!canUseAppFiles)
+            .disabled(!canExportAppFiles)
 
             Button
             {
-                if canUseAppFiles, !appState.appInfo.bundleIdentifier.isEmpty {
+                if canExportAppFiles {
                     saveURLsToFile(appState: appState, copy: true)
                 }
             } label: {
                 Label("Copy File Paths", systemImage: "square.and.arrow.up")
             }
             .keyboardShortcut("c", modifiers: [.command, .option])
-            .disabled(!canUseAppFiles)
+            .disabled(!canExportAppFiles)
 
         }
 

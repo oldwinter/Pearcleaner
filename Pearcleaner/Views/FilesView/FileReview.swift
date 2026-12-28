@@ -33,7 +33,15 @@ struct FileReview {
 
     // Match the Trash directory itself or a descendant, never a name like com.jibapps.TrashMe.
     static func isInTrash(_ file: URL) -> Bool {
-        file.pathComponents.contains { $0 == ".Trash" || $0 == ".Trashes" }
+        file.pathComponents.contains { component in
+            guard component.hasPrefix(".") else { return false }
+            let name = component.lowercased()
+            return name == ".trash" || name == ".trashes"
+        }
+    }
+
+    static func defaultSelection(_ files: [URL]) -> Set<URL> {
+        Set(files.filter { !isInTrash($0) })
     }
 
     init(files: [URL], sizes: [URL: Int64], selected: Set<URL>, filter: FileReviewFilter,

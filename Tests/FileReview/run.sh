@@ -1,5 +1,6 @@
 #!/bin/sh
 # Added by oldwinter. Run with --host for the offscreen SwiftUI check.
+# With CLT missing SwiftUI macros, use full Xcode or set SDKROOT to a compatible installed SDK.
 set -eu
 cd "$(dirname "$0")/../.."
 build=$(mktemp -d /tmp/pear-review-test.XXXXXXXX)

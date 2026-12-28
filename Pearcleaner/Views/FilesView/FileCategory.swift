@@ -248,7 +248,11 @@ struct FileCategoryView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!group.canToggle)
-                .help(group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
+                .opacity(group.canToggle ? 1 : 0.45)
+                .accessibilityLabel(Text(verbatim: group.category.rawValue))
+                .accessibilityAddTraits(group.allSelected ? .isSelected : [])
+                .help(!group.canToggle ? "Disabled" :
+                      group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
 
                 // Category name
                 Text(group.category.rawValue)
@@ -334,7 +338,11 @@ struct ZombieFileCategoryView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!group.canToggle)
-                .help(group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
+                .opacity(group.canToggle ? 1 : 0.45)
+                .accessibilityLabel(Text(verbatim: group.category.rawValue))
+                .accessibilityAddTraits(group.allSelected ? .isSelected : [])
+                .help(!group.canToggle ? "Disabled" :
+                      group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
 
                 // Category name
                 Text(group.category.rawValue)
@@ -384,5 +392,23 @@ struct ZombieFileCategoryView: View {
                 }
             }
         }
+    }
+}
+
+extension View {
+    // The visual checkbox is a custom button. Expose the native checkbox role and state to VoiceOver.
+    func fileReviewCheckbox(path: URL, isSelected: Binding<Bool>) -> some View {
+        let disabled = !isSelected.wrappedValue && FileReview.isInTrash(path)
+        let hint = Text(verbatim: disabled ? String(localized: "Disabled") + " · " + path.path : path.path)
+        return self
+            .disabled(disabled)
+            .opacity(disabled ? 0.45 : 1)
+            .help(hint)
+            .accessibilityRepresentation {
+                Toggle(isOn: isSelected) { Text(verbatim: path.lastPathComponent) }
+                    .toggleStyle(.checkbox)
+                    .disabled(disabled)
+                    .accessibilityHint(hint)
+            }
     }
 }
