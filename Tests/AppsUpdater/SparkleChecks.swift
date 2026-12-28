@@ -32,7 +32,7 @@ struct SUUpdatePermissionResponse {
 struct SPUDownloadData {}
 struct SUStandardVersionComparator {
     static let `default` = Self()
-    // All synthetic CFBundleVersion values here are decimal integers.
+    // The fixture only needs numeric ordering. Production validates build syntax.
     func compareVersion(_ lhs: String, toVersion rhs: String) -> ComparisonResult {
         lhs.compare(rhs, options: .numeric)
     }
@@ -62,8 +62,9 @@ final class SUAppcastItem {
     var isInformationOnlyUpdate = false
     var deltaUpdates: [String: SUAppcastItem]?
 
-    init(_ display: String, _ build: String, channel: String? = nil, minimum: String? = nil, major: Bool = false) {
-        displayVersionString = display
+    init(_ display: String?, _ build: String, channel: String? = nil, minimum: String? = nil, major: Bool = false) {
+        // Sparkle 2.8.0 copies versionString when shortVersionString is absent.
+        displayVersionString = display ?? build
         versionString = build
         self.channel = channel
         minimumSystemVersion = minimum
@@ -115,21 +116,23 @@ struct SparkleChecks {
         let plist = path.appendingPathComponent("Contents/Info.plist")
         try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: path) }
-        func writeInstalled(_ display: String, _ build: String) throws {
-            let info = ["CFBundleIdentifier": "org.example.fixture", "CFBundlePackageType": "APPL",
-                        "CFBundleShortVersionString": display, "CFBundleVersion": build]
+        func writeInstalled(_ display: String?, _ build: String?) throws {
+            var info = ["CFBundleIdentifier": "org.example.fixture", "CFBundlePackageType": "APPL"]
+            info["CFBundleShortVersionString"] = display
+            info["CFBundleVersion"] = build
             try PropertyListEncoder().encode(info).write(to: plist, options: .atomic)
         }
         try writeInstalled("1.0", "100")
-        func installDriver(_ item: SUAppcastItem?, prereleases: Bool = false,
+        let sample = AppInfo(path: path, appVersion: "1.0", appBuildNumber: "100")
+        func installDriver(_ item: SUAppcastItem?, app: AppInfo? = nil, prereleases: Bool = false,
                            completion: @escaping (Bool, Error?) -> Void = { _, _ in }) -> SparkleUpdateDriver {
-            SparkleUpdateDriver(appInfo: AppInfo(path: path, appVersion: "1.0", appBuildNumber: "100"),
+            SparkleUpdateDriver(appInfo: app ?? sample,
                                 includePreReleases: prereleases, cachedAppcastItem: item,
                                 progressCallback: { _, _ in }, completionCallback: completion)
         }
-        func checker(_ installed: String = "1.0", prereleases: Bool = false,
+        func checker(_ app: AppInfo? = nil, prereleases: Bool = false,
                      completion: @escaping (UpdateableApp?) -> Void = { _ in }) -> SparkleCheckerOperation {
-            SparkleCheckerOperation(appInfo: AppInfo(path: path, appVersion: installed, appBuildNumber: "100"),
+            SparkleCheckerOperation(appInfo: app ?? sample,
                                     bundle: .main, feedURL: URL(string: "https://example.invalid/feed")!,
                                     includePreReleases: prereleases,
                                     currentMacOSVersion: SparkleUpdateChecker.currentMacOSVersion, completion: completion)
@@ -196,15 +199,20 @@ struct SparkleChecks {
         // A resume bypasses selection entirely. A normal install supplies the
         // freshly filtered parent, which may advertise different deltas.
         func checkCallback(_ cached: SUAppcastItem?, _ item: SUAppcastItem, live: SUAppcastItem? = nil,
-                           prereleases: Bool = false, install: Bool = false, _ label: String) {
+                           app: AppInfo? = nil, prereleases: Bool = false, install: Bool = false, _ label: String) {
             var choices: [SPUUserUpdateChoice] = []
             var completions: [Bool] = []
-            let driver = installDriver(cached, prereleases: prereleases) { success, error in
+            let driver = installDriver(cached, app: app, prereleases: prereleases) { success, error in
                 check(success == (error == nil), "\(label) completion error")
                 completions.append(success)
             }
-            if let live {
+            if let live, app == nil {
                 check(select([live], using: driver.bestValidUpdate) === live, "\(label) selection")
+            } else if let live {
+                // Force the callback even for stale or malformed builds that
+                // the SDK might reject after asking for a selection.
+                let selection = driver.bestValidUpdate(in: SUAppcast(items: [live]), for: updater)
+                check(selection === live, "\(label) selection")
             }
             driver.showUpdateFound(with: item, state: SPUUserUpdateState()) { choices.append($0) }
             check(choices == [install ? .install : .dismiss], "\(label) choice")
@@ -256,6 +264,55 @@ struct SparkleChecks {
         checkCallback(major, major, "older build despite newer display")
         try writeInstalled("3.0", "100")
         checkCallback(major, major, "older display despite newer build")
+
+        // Keep the inventory's empty release separate from the SDK's display
+        // fallback. Exercise both callbacks even if the checker rejects the item.
+        func checkVersion(_ short: String?, _ build: String?, _ item: SUAppcastItem, install: Bool,
+                          _ label: String) throws {
+            try writeInstalled(short, build)
+            let expected = short?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            #if HAS_BUNDLE_VERSION
+            let info = try PropertyListDecoder().decode([String: String].self, from: Data(contentsOf: plist))
+            let fields = bundleVersion(info)
+            check(fields.version == expected && fields.build == build, "\(label) inventory fields")
+            let app = AppInfo(path: path, appVersion: fields.version, appBuildNumber: fields.build)
+            #else
+            let app = AppInfo(path: path, appVersion: expected, appBuildNumber: build)
+            #endif
+            var offer: UpdateableApp?
+            let operation = checker(app) { offer = $0 }
+            let choice = operation.bestValidUpdate(in: SUAppcast(items: [item]), for: updater)
+            check(choice === (install ? item : empty), "\(label) selection")
+            if choice === item {
+                operation.showUpdateFound(with: item, state: SPUUserUpdateState()) { _ in }
+            }
+            check(offer?.appcastItem === (install ? item : nil), "\(label) offer")
+            let cached = offer?.appcastItem ?? item
+            checkCallback(cached, item, live: item, app: app, install: install, "\(label) normal")
+            checkCallback(cached, item, app: app, install: install, "\(label) resume")
+        }
+        let nextBuild = SUAppcastItem(nil, "1025")
+        for short: String? in [nil, "", " \t\n"] {
+            try checkVersion(short, "1024", nextBuild, install: true, "build-only \(String(describing: short))")
+        }
+        try checkVersion(nil, "1024", SUAppcastItem("", "1025"), install: true, "empty remote short version")
+        for build in ["", "1024", "1023", "1025..1", "1025x"] {
+            try checkVersion(nil, "1024", SUAppcastItem(nil, build), install: false, "ineligible build \(build)")
+        }
+        try checkVersion(nil, nil, nextBuild, install: false, "missing installed build")
+        try checkVersion(nil, "10..24", nextBuild, install: false, "invalid installed build")
+        try checkVersion("Unknown", "1024", nextBuild, install: false, "unknown release")
+        try checkVersion(nil, "1024", SUAppcastItem("2026.1", "500"), install: false, "lower separate build")
+        try checkVersion(nil, "1024", SUAppcastItem("2026.1", "1025"), install: false, "ambiguous release")
+        let buildOnly = AppInfo(path: path, appVersion: "", appBuildNumber: "1024")
+        let newest = SUAppcastItem(nil, "1026")
+        let versions = SUAppcast(items: [nextBuild, SUAppcastItem("2026.1", "3000"), newest])
+        check(checker(buildOnly).bestValidUpdate(in: versions, for: updater) === newest, "rank comparable builds only")
+        checkOffer([SUAppcastItem("1.2", "100"), minor], expected: minor, "unchanged build must not hide an upgrade")
+        for display in ["1.0", "1.1", "0.9"] {
+            try checkVersion("1.0", "1024", SUAppcastItem(display, "1025"), install: display != "0.9",
+                             "normal release \(display)")
+        }
         try writeInstalled("1.0", "100")
 
         // Sparkle can ask again with other filters, including major upgrades.
@@ -277,7 +334,8 @@ struct SparkleChecks {
         check(stable.bestValidUpdate(in: SUAppcast(items: rejected + [rebuild]), for: updater) === rebuild,
               "build, channel, prerelease or downgrade")
         check(stable.offer(beta) == nil && stable.offer(preview) == nil, "rejected callback")
-        check(checker("Unknown").bestValidUpdate(in: mixed, for: updater) === empty, "unknown installed release")
+        let unknown = AppInfo(path: path, appVersion: "Unknown", appBuildNumber: "100")
+        check(checker(unknown).bestValidUpdate(in: mixed, for: updater) === empty, "unknown installed release")
         let tooOld = SUAppcastItem("4.0", "400")
         tooOld.maximumOperatingSystemVersionIsOK = false
         let tooNew = SUAppcastItem("5.0", "500", minimum: "14")

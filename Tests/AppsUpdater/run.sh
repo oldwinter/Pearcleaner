@@ -39,6 +39,12 @@ controller="$logic/Brew/HomebrewController.swift"
 # No updater, user defaults, network or installation backend is linked.
 updater="$logic/AppsUpdater"
 {
+    # When the inventory helper is present, use its actual plist conversion.
+    if grep -q '^private func bundleVersion(' "$logic/AppInfoFetch.swift"; then
+        sed -n '/^private func nonEmptyString(/,/^}$/p
+                /^private func bundleVersion(/,/^}$/p' "$logic/AppInfoFetch.swift"
+        compiler+=(-D HAS_BUNDLE_VERSION)
+    fi
     sed -n '/^enum UpdateSource:/,/^}$/p
             /^enum UpdateStatus:/,/^}$/p
             /^struct UpdateableApp:/,/^}$/p' "$updater/Models.swift"

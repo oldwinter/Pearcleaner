@@ -1,4 +1,4 @@
-// Modified by oldwinter to revalidate resumed installs and finish the queued operation once.
+// Modified by oldwinter to revalidate selected releases and builds and finish the queued operation once.
 //
 //  SparkleUpdateDriver.swift
 //  Pearcleaner
@@ -120,13 +120,10 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
         // The target may have been updated while this operation was queued.
         // Read the bundle on disk instead of relying on cached AppInfo.
         guard let info = CFBundleCopyInfoDictionaryForURL(appBundle.bundleURL as CFURL) as? [String: Any],
-              let build = info["CFBundleVersion"] as? String, !build.isEmpty else { return false }
-        let display = info["CFBundleShortVersionString"] as? String ?? ""
-        let installed = Version(versionNumber: display.isEmpty ? build : display, buildNumber: build)
-        let offered = Version(versionNumber: release.displayVersionString, buildNumber: release.versionString)
-        guard offered > installed,
-              SUStandardVersionComparator.default.compareVersion(release.versionString, toVersion: build) == .orderedDescending
-        else { return false }
+              let build = (info["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !build.isEmpty else { return false }
+        let installed = Version(versionNumber: info["CFBundleShortVersionString"] as? String, buildNumber: build)
+        guard release.upgradeVersion(from: installed) != nil else { return false }
 
         if !item.isDeltaUpdate { return release.matchesOffer(item) }
         return release.versionString == item.versionString &&

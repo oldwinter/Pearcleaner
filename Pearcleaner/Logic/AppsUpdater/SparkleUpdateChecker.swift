@@ -1,4 +1,4 @@
-// Modified by oldwinter to validate feeds and share OS checks across update and install callbacks.
+// Modified by oldwinter to share Sparkle version and OS checks across update and install callbacks.
 //
 //  SparkleUpdateChecker.swift
 //  Pearcleaner
@@ -12,6 +12,25 @@ import Foundation
 import Sparkle
 
 extension SUAppcastItem {
+    /// With no local release, compare numeric builds only. Sparkle 2.8
+    /// displays the build itself when the appcast omits its short version.
+    func upgradeVersion(from installed: Version) -> Version? {
+        let display = displayVersionString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = versionString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let buildOnly = (installed.versionNumber ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if buildOnly && !display.isEmpty && display != build { return nil }
+
+        let candidate = Version(versionNumber: buildOnly ? nil : display, buildNumber: build)
+        guard candidate > installed else { return nil }
+        // Sparkle also requires a newer bundle build. Check before ranking
+        // so an ineligible item cannot hide another update in this pass.
+        if let current = installed.buildNumber?.trimmingCharacters(in: .whitespacesAndNewlines), !current.isEmpty,
+           SUStandardVersionComparator.default.compareVersion(build, toVersion: current) != .orderedDescending {
+            return nil
+        }
+        return candidate
+    }
+
     /// Sparkle still decides which OS versions to include in diagnostic passes.
     var hasValidDownload: Bool {
         guard isMacOsUpdate, !isInformationOnlyUpdate, fileURL != nil else { return false }
@@ -480,12 +499,13 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
         // SPUUpdaterDelegate 2.8.0 can supply different filters on each
         // invocation. Sparkle controls when major upgrades are eligible.
         var best: SUAppcastItem?
-        var bestVersion = Version(versionNumber: appInfo.appVersion, buildNumber: appInfo.appBuildNumber)
+        let installed = Version(versionNumber: appInfo.appVersion, buildNumber: appInfo.appBuildNumber)
+        var bestVersion: Version?
         for item in appcast.items {
             guard !item.isDeltaUpdate, item.hasValidDownload,
-                  includePreReleases || !item.isPreRelease else { continue }
-            let candidate = Version(versionNumber: item.displayVersionString, buildNumber: item.versionString)
-            guard candidate > bestVersion else { continue }
+                  includePreReleases || !item.isPreRelease,
+                  let candidate = item.upgradeVersion(from: installed) else { continue }
+            if let bestVersion, !(candidate > bestVersion) { continue }
 
             bestVersion = candidate
             best = item
