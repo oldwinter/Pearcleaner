@@ -238,6 +238,9 @@ class HomebrewController: ObservableObject {
     // Must be accessed/modified on main thread for SwiftUI observation
     @MainActor @Published var isOperationRunning: Bool = false
     @MainActor private var runningCommands: [BrewCommand] = []
+    @MainActor var canCancelOperation: Bool {
+        runningCommands.contains { !$0.cancelled }
+    }
 
     // Console enabled flag (keep for backward compatibility)
     @MainActor @Published var consoleEnabled: Bool = false
@@ -272,7 +275,12 @@ class HomebrewController: ObservableObject {
         private var process: Process?
         private var readers: [DispatchIO] = []
         private nonisolated let cancellation = OSAllocatedUnfairLock(initialState: false)
-        private var cancelled: Bool { cancellation.withLock { $0 } }
+        private let onCancellation: @MainActor () -> Void
+        var cancelled: Bool { cancellation.withLock { $0 } }
+
+        init(onCancellation: @escaping @MainActor () -> Void) {
+            self.onCancellation = onCancellation
+        }
 
         // Task cancellation can come from any executor. Claim this command before
         // hopping to the main actor so an immediate Stop can select the next one.
@@ -285,6 +293,7 @@ class HomebrewController: ObservableObject {
             }
             guard firstRequest else { return false }
             Task { @MainActor in
+                onCancellation()
                 if let process, process.isRunning {
                     process.terminate()
                 } else {
@@ -299,7 +308,9 @@ class HomebrewController: ObservableObject {
             readers.removeAll()
         }
 
-        func run(_ process: Process, stream: Bool) async throws -> (Data, Data) {
+        enum Purpose { case loginShell, brew }
+
+        func run(_ process: Process, purpose: Purpose) async throws -> (Data, Data) {
             guard !cancelled else { throw CancellationError() }
             try Task.checkCancellation()
             self.process = process
@@ -310,12 +321,18 @@ class HomebrewController: ObservableObject {
             }
 
             let output = Pipe()
-            let errors = Pipe()
             process.standardOutput = output
-            process.standardError = errors
+            // A background job from a shell startup file can inherit stderr long
+            // after the environment dump is complete. Only Brew needs that pipe.
+            let errors = purpose == .brew ? Pipe() : nil
+            if let errors {
+                process.standardError = errors
+            } else {
+                process.standardError = FileHandle.nullDevice
+            }
             let outputChunks = chunks(from: output.fileHandleForReading)
-            let errorChunks = chunks(from: errors.fileHandleForReading)
-            async let stdout = Self.read(outputChunks, stream: stream)
+            let errorChunks = errors.map { chunks(from: $0.fileHandleForReading) }
+            async let stdout = Self.read(outputChunks, stream: purpose == .brew)
             async let stderr = Self.read(errorChunks, stream: false)
 
             // Register before launch, even for commands that exit immediately.
@@ -326,9 +343,9 @@ class HomebrewController: ObservableObject {
                     try process.run()
                 } catch {
                     process.terminationHandler = nil
-                    // No child will close the writers. Let both readers reach EOF.
-                    output.fileHandleForWriting.closeFile()
-                    errors.fileHandleForWriting.closeFile()
+                    // No child will close the writers. Let the readers reach EOF.
+                    try? output.fileHandleForWriting.close()
+                    try? errors?.fileHandleForWriting.close()
                     done.resume(throwing: error)
                 }
             }
@@ -364,8 +381,9 @@ class HomebrewController: ObservableObject {
         }
 
         nonisolated private static func read(
-            _ chunks: AsyncThrowingStream<Data, Error>, stream: Bool
+            _ chunks: AsyncThrowingStream<Data, Error>?, stream: Bool
         ) async throws -> Data {
+            guard let chunks else { return Data() }
             var data = Data()
             var printed = 0
             var iterator = chunks.makeAsyncIterator()
@@ -394,6 +412,18 @@ class HomebrewController: ObservableObject {
     }
 
     @MainActor
+    private func beginCommand() throws -> BrewCommand {
+        try Task.checkCancellation()
+        let command = BrewCommand { [weak self] in
+            // A cancellation changes the toolbar even if the command stays active.
+            self?.objectWillChange.send()
+        }
+        runningCommands.append(command)
+        isOperationRunning = true
+        return command
+    }
+
+    @MainActor
     private func execute(_ process: Process, command: BrewCommand) async throws -> (Data, Data) {
         defer {
             runningCommands.removeAll { $0 === command }
@@ -413,11 +443,12 @@ class HomebrewController: ObservableObject {
 
             var environment = info.environment
             do {
-                let (data, _) = try await command.run(shell, stream: false)
+                let (data, _) = try await command.run(shell, purpose: .loginShell)
                 if shell.terminationStatus == 0 && !data.contains(0) {
-                    let parsed = info.parseEnvOutput(data)
-                    // A login banner or partial dump alone is not a usable environment.
-                    if parsed["HOME"]?.isEmpty == false, parsed["PATH"]?.isEmpty == false, parsed[""] == nil {
+                    var parsed = info.parseEnvOutput(data)
+                    // Banners and multiline values can have lines starting with "=".
+                    parsed.removeValue(forKey: "")
+                    if parsed["HOME"]?.isEmpty == false, parsed["PATH"]?.isEmpty == false {
                         environment = parsed
                     }
                 }
@@ -428,7 +459,7 @@ class HomebrewController: ObservableObject {
             }
             environment["SUDO_ASKPASS"] = "\(Bundle.main.bundlePath)/Contents/Resources/askpass.sh"
             process.environment = environment
-            return try await command.run(process, stream: true)
+            return try await command.run(process, purpose: .brew)
         } onCancel: {
             command.cancel()
         }
@@ -480,13 +511,7 @@ class HomebrewController: ObservableObject {
 
     func runBrewCommand(_ arguments: [String]) async throws -> (output: String, error: String) {
         // Mark operation as running - explicitly trigger SwiftUI update
-        let command = try await MainActor.run {
-            try Task.checkCancellation()
-            let command = BrewCommand()
-            runningCommands.append(command)
-            isOperationRunning = true
-            return command
-        }
+        let command = try await beginCommand()
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: brewPath)

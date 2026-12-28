@@ -13,25 +13,26 @@ cases = ("quick", "early-eof", "stdout", "stderr", "shell", "unicode", "nonzero"
          "missing", "fallback", "overlap", "pre-cancel", "task-cancel", "shell-cancel",
          "shell-empty", "shell-nonzero", "shell-invalid", "shell-partial",
          "stop-twice", "task-then-stop", "cancel-older", "cancel-newer", "held-pipes", "held-shell",
-         "live-parent", "late-output")
+         "live-parent", "late-output", "shell-stderr", "shell-banner", "shell-multiline",
+         "waiting-stop", "waiting-task")
 deadline = time.monotonic() + 180
 
 
-def run(args, cwd, env, timeout):
-    # Only the compiler gets a private group for its frontend. Fake descendants
-    # watch the driver PID and have independent alarms, even across reparenting.
-    with subprocess.Popen(args, cwd=cwd, env=env, start_new_session=True) as proc:
-        try:
-            return proc.wait(timeout=min(timeout, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            return "timeout"
-        finally:
-            if proc.returncode is None:
-                if args[0] == "/usr/bin/swiftc" and os.getpgid(proc.pid) == proc.pid:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-                proc.wait(timeout=3)
+def run(args, cwd, env, timeout, *, interrupt=signal.SIGTERM):
+    # swift-driver forwards SIGINT to its jobs, even when the frontend has its
+    # own process group. Signal only the direct child we own and wait for it.
+    proc = subprocess.Popen(args, cwd=cwd, env=env, start_new_session=True)
+    try:
+        return proc.wait(timeout=min(timeout, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(interrupt)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                raise SystemExit("The test child did not exit after the shutdown request.") from None
 
 
 def controller():
@@ -53,12 +54,12 @@ with tempfile.TemporaryDirectory(prefix="brew-process-", dir="/tmp") as director
     work = Path(directory)
     binary = work / "fixture"
     (work / "Controller.swift").write_text(controller())
-    build = ["/usr/bin/swiftc", "-j", "1", "-whole-module-optimization", "-swift-version", "5",
-             "-target", f"{os.uname().machine}-apple-macosx13.0", "-module-cache-path", work / "modules",
+    build = ["/usr/bin/swiftc", "-j", "1", "-Onone", "-swift-version", "5",
+             "-target", f"{os.uname().machine}-apple-macosx13.0",
              "Controller.swift", logic / "ProcessEnv.swift", tests / "HomebrewProcessTests.swift",
              "-o", binary]
     result = run(build, work, dict(HOME=directory, TMPDIR=directory, CFFIXED_USER_HOME=directory,
-                                   PATH="/usr/bin:/bin"), 120)
+                                   PATH="/usr/bin:/bin"), 120, interrupt=signal.SIGINT)
     if result != 0:
         raise SystemExit(f"Compilation failed ({result})")
 

@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 10/01/25.
+//  Modified in this fork: show a waiting state after the last Stop request.
 //
 
 import SwiftUI
@@ -215,13 +216,17 @@ struct HomebrewView: View {
                 }
                 .help("Toggle console output")
 
-                if brewController.isOperationRunning {
+                if brewController.canCancelOperation {
                     Button {
                         brewController.cancelOperation()
                     } label: {
                         Label("Stop", systemImage: "stop.circle")
                     }
                     .help("Cancel running Homebrew operation")
+                } else if brewController.isOperationRunning {
+                    Label("Waiting for Homebrew to stop", systemImage: "hourglass")
+                        .accessibilityLabel("Waiting for Homebrew to stop")
+                        .help("Waiting for Homebrew to stop")
                 } else {
                     Button {
                         Task {
