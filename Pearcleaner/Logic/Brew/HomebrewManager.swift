@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: share upgrades and guard concurrent scan results by package identity.
+// Modified in this fork: share upgrades, pin state and refresh ordering by package identity.
 
 import Foundation
 import AlinFoundation
@@ -83,6 +83,45 @@ class HomebrewManager: ObservableObject {
     func installedPackage(for id: HomebrewPackageID) -> InstalledPackage? {
         let packages = id.isCask ? installedCasks : installedFormulae
         return packages.first { $0.id == id }
+    }
+
+    func setPinned(_ pinned: Bool, for id: HomebrewPackageID) async throws {
+        guard !id.isCask, installedPackage(for: id) != nil else { return }
+        if pinned {
+            try await HomebrewController.shared.pinPackage(name: id.fullName)
+        } else {
+            try await HomebrewController.shared.unpinPackage(name: id.fullName)
+        }
+
+        // The list can be reordered or the formula removed while brew runs.
+        if let index = installedFormulae.firstIndex(where: { $0.id == id }) {
+            installedFormulae[index].isPinned = pinned
+        }
+    }
+
+    func upgradePackage(_ id: HomebrewPackageID, temporarilyUnpin: Bool = false) async throws {
+        let wasPinned = temporarilyUnpin && !id.isCask && installedPackage(for: id)?.isPinned == true
+        if wasPinned {
+            try await setPinned(false, for: id)
+        }
+
+        do {
+            try await HomebrewController.shared.upgradePackage(id)
+        } catch {
+            if wasPinned { try? await setPinned(true, for: id) }
+            throw error
+        }
+
+        // Commit the upgrade before re-pinning or starting another version check.
+        // A later full scan can supersede the targeted check while it is pending.
+        clearOutdatedStatus(for: id)
+        if wasPinned {
+            do {
+                try await setPinned(true, for: id)
+            } catch {
+                printOS("Updated \(id.fullName) but could not restore its pin: \(error)")
+            }
+        }
     }
 
     func clearOutdatedStatus(for id: HomebrewPackageID) {

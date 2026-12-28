@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: bind Brew rows, selections and concurrent actions to their exact installation.
+// Modified in this fork: share upgrade and pin state across rows for the same installation.
 
 import SwiftUI
 import AlinFoundation
@@ -85,9 +85,8 @@ struct SearchInstallSection: View {
             for id in targets {
                 defer { brewManager.upgrades.finish(id) }
                 do {
-                    try await HomebrewController.shared.upgradePackage(id)
+                    try await brewManager.upgradePackage(id)
                     updatedPackages.append(id)
-                    brewManager.clearOutdatedStatus(for: id)
                 } catch {
                     printOS("Error updating \(id.kindFlag) \(id.fullName): \(error)")
                 }
@@ -410,7 +409,6 @@ struct SearchResultRowView: View {
     @State private var showInstallAlert: Bool = false
     @State private var showUpdateAlert: Bool = false
     @State private var showUninstallAlert: Bool = false
-    @State private var localPinState: Bool?  // Local state for immediate UI update
 
     private var installedPackage: InstalledPackage? {
         brewManager.installedPackage(for: result.id)
@@ -423,8 +421,7 @@ struct SearchResultRowView: View {
     }
 
     private var isPinned: Bool {
-        guard !isCask, let installedPackage else { return false }
-        return localPinState ?? installedPackage.isPinned
+        !isCask && installedPackage?.isPinned == true
     }
 
     private var appIcon: NSImage? {
@@ -583,35 +580,12 @@ struct SearchResultRowView: View {
         // Pin button (formulae only, and only if installed)
         if !isCask && isAlreadyInstalled {
             Button {
-                // Capture current state before toggling
-                let currentlyPinned = isPinned
-
-                // Toggle local state immediately for instant UI feedback
-                localPinState = !currentlyPinned
-
-                // Perform actual pin/unpin in background
-                Task {
+                let id = result.id
+                Task { @MainActor in
                     do {
-                        if currentlyPinned {
-                            try await HomebrewController.shared.unpinPackage(name: result.id.fullName)
-                        } else {
-                            try await HomebrewController.shared.pinPackage(name: result.id.fullName)
-                        }
-
-                        // Update the installed formula's isPinned status
-                        await MainActor.run {
-                            if let index = brewManager.installedFormulae.firstIndex(where: {
-                                $0.id == result.id
-                            }) {
-                                var updatedFormula = brewManager.installedFormulae[index]
-                                updatedFormula.isPinned = !currentlyPinned
-                                brewManager.installedFormulae[index] = updatedFormula
-                            }
-                        }
+                        try await brewManager.setPinned(!isPinned, for: id)
                     } catch {
-                        printOS("Failed to toggle pin: \(error)")
-                        // Revert local state on error
-                        localPinState = currentlyPinned
+                        printOS("Failed to toggle pin for \(id.fullName): \(error)")
                     }
                 }
             } label: {
@@ -620,6 +594,7 @@ struct SearchResultRowView: View {
                     .foregroundStyle(isPinned ? .orange : ThemeColors.shared(for: colorScheme).secondaryText)
             }
             .buttonStyle(.plain)
+            .disabled(brewManager.upgrades.inProgress.contains(result.id))
             .help(isPinned ? "Unpin version" : "Pin version")
         }
 
@@ -834,33 +809,7 @@ struct SearchResultRowView: View {
             defer { brewManager.upgrades.finish(id) }
 
             do {
-                // Check if formula is pinned before updating
-                let wasPinned = isPinned
-
-                // If pinned, unpin before updating
-                if wasPinned {
-                    try await HomebrewController.shared.unpinPackage(name: id.fullName)
-                }
-
-                // Perform the update
-                var updateSucceeded = false
-                do {
-                    try await HomebrewController.shared.upgradePackage(id)
-                    updateSucceeded = true
-                } catch {
-                    // Re-pin if update failed and package was originally pinned
-                    if wasPinned {
-                        try? await HomebrewController.shared.pinPackage(name: id.fullName)
-                    }
-                    throw error  // Re-throw to be caught by outer catch
-                }
-
-                // Re-pin at new version if update succeeded and was originally pinned
-                if wasPinned && updateSucceeded {
-                    try await HomebrewController.shared.pinPackage(name: id.fullName)
-                }
-
-                // Targeted refresh - only update this specific package (much faster than full scan)
+                try await brewManager.upgradePackage(id, temporarilyUnpin: true)
                 await brewManager.refreshSpecificPackages([id])
 
                 // Refresh AppState.sortedApps to reflect updated version (casks only)

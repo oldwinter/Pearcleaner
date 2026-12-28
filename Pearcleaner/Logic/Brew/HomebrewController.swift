@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: preserve package identity during discovery, version checks and upgrades.
+// Modified in this fork: preserve package identity and check exit status for upgrades and pin changes.
 
 import Foundation
 import AlinFoundation
@@ -1088,7 +1088,7 @@ class HomebrewController: ObservableObject {
 
     func pinPackage(name: String) async throws {
         let arguments = ["pin", name]
-        let result = try await runBrewCommand(arguments)
+        let result = try await runBrewCommand(arguments, requireSuccess: true)
 
         if !result.error.isEmpty && result.error.contains("Error") {
             throw HomebrewError.commandFailed(result.error)
@@ -1097,7 +1097,7 @@ class HomebrewController: ObservableObject {
 
     func unpinPackage(name: String) async throws {
         let arguments = ["unpin", name]
-        let result = try await runBrewCommand(arguments)
+        let result = try await runBrewCommand(arguments, requireSuccess: true)
 
         if !result.error.isEmpty && result.error.contains("Error") {
             throw HomebrewError.commandFailed(result.error)
