@@ -67,6 +67,35 @@ precondition(stale.matches == [log] && stale.reviewedSelection == nil)
 let locked = FileReview(files: files, sizes: sizes, selected: [], filter: .init(), canSelect: { $0 != cache })
 precondition(locked.togglingMatches() == Set(files.dropFirst()))
 precondition(locked.togglingMatches(in: [cache]).isEmpty)
+let inherited = FileReview(files: files, sizes: sizes, selected: [cache, log],
+                           filter: .init(search: "Caches"), canSelect: { $0 != cache })
+precondition(inherited.canToggle && inherited.allSelected && inherited.reviewedSelection == nil)
+precondition(inherited.togglingMatches() == [log] && inherited.togglingMatches(in: [cache]) == [log])
+
+// Default or late selections may contain a protected path. Allow clearing it, never submitting it.
+let preference = URL(fileURLWithPath: home + "/Library/Preferences/com.jibapps.TrashMe.plist", isDirectory: false)
+let nearName = URL(fileURLWithPath: home + "/Library/Caches/.TrashBackup/Other", isDirectory: false)
+let trash = URL(fileURLWithPath: home + "/.Trash", isDirectory: true)
+let trashedApp = trash.appendingPathComponent("Demo.app", isDirectory: true)
+let volumeItem = URL(fileURLWithPath: "/Volumes/Fixture/.Trashes/501/App", isDirectory: true)
+let available: Set<URL> = [preference, nearName, log]
+let protected: Set<URL> = [trash, trashedApp, volumeItem]
+let mixture = available.union(protected)
+func mixedReview(_ checked: Set<URL>, search: String = "") -> FileReview {
+    FileReview(files: Array(mixture), sizes: Dictionary(uniqueKeysWithValues: mixture.map { ($0, 1) }),
+               selected: checked, filter: .init(search: search), home: home)
+}
+let automatic = mixedReview(mixture)
+precondition(automatic.allSelected && automatic.reviewedSelection == nil)
+precondition(automatic.togglingMatches().isEmpty)
+precondition(automatic.togglingMatches(in: [preference]) == mixture.subtracting([preference]))
+precondition(automatic.togglingMatches(in: Array(protected)) == available)
+precondition(mixedReview(mixture, search: "~/.Trash").togglingMatches() == available.union([volumeItem]))
+precondition(mixedReview([], search: "~/.Trash").canToggle == false)
+precondition(mixedReview([]).togglingMatches() == available)
+precondition(mixedReview(available).reviewedSelection == available)
+precondition(mixedReview(available, search: "~/Library/Preferences").togglingMatches() == [nearName, log])
+precondition(mixedReview(protected).reviewedSelection == nil)
 
 let copy = review(Set(files), .init(search: "missing")).selectedPaths(home: home)
 precondition(copy == [

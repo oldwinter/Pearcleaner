@@ -149,6 +149,7 @@ struct GroupedFiles {
     var isExpanded: Bool
 
     // Selection state
+    var canToggle: Bool
     var allSelected: Bool      // All files in category selected
     var someSelected: Bool     // Some (but not all) files selected
 }
@@ -156,17 +157,57 @@ struct GroupedFiles {
 extension FileReview {
     func groups(sizes: [URL: Int64], collapsed: Set<FileCategory>) -> [GroupedFiles] {
         Dictionary(grouping: matches, by: categorizeFile).map { category, files in
-            let scope = selectable.intersection(files)
+            let scope = toggleScope.intersection(files)
             let allSelected = !scope.isEmpty && scope.isSubset(of: selected)
             return GroupedFiles(
                 category: category,
                 files: files,
                 totalSize: files.reduce(0) { $0 + (sizes[$1] ?? 0) },
                 isExpanded: !collapsed.contains(category),
+                canToggle: !scope.isEmpty,
                 allSelected: allSelected,
                 someSelected: !allSelected && !selected.isDisjoint(with: files)
             )
         }.sorted { $0.category.sortOrder < $1.category.sortOrder }
+    }
+}
+
+// Keep the filename and path readable when the sidebar leaves little room for the list.
+struct FileReviewDetails<Content: View>: View {
+    let icon: Image?
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            if let icon {
+                HStack(spacing: 15) {
+                    icon
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 30, height: 30)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    content.frame(idealWidth: 210, maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            content.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct FileReviewPath: View {
+    let path: String
+    @Environment(\.colorScheme) var colorScheme
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            path.pathWithArrows(separatorColor: ThemeColors.shared(for: colorScheme).primaryText)
+            Text(verbatim: path)
+                .lineLimit(2)
+                .truncationMode(.middle)
+        }
+        .font(.footnote)
+        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+        .help(path)
     }
 }
 
@@ -206,6 +247,7 @@ struct FileCategoryView: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
+                .disabled(!group.canToggle)
                 .help(group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
 
                 // Category name
@@ -291,6 +333,7 @@ struct ZombieFileCategoryView: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
+                .disabled(!group.canToggle)
                 .help(group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
 
                 // Category name

@@ -13,6 +13,22 @@ extension FocusedValues {
     }
 }
 
+// The scroll view must end above the actions, even when its document only just fits.
+struct FileReviewPane<Content: View, Actions: View>: View {
+    @ViewBuilder let content: Content
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(spacing: 0) {
+            content
+            actions
+                .padding(.vertical, 6)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, 20)
+    }
+}
+
 struct FileReviewHeader: View {
     @Binding var filter: FileReviewFilter
     let review: FileReview
@@ -20,49 +36,32 @@ struct FileReviewHeader: View {
     var showMinimumSize = false
     var scanning = false
     let toggleMatches: () -> Void
-    let expandAll: () -> Void
+    let expand: (Set<URL>) -> Void
 
     var body: some View {
-        VStack(spacing: 9) {
-            HStack {
+        VStack(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
                 HStack {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search name or path", text: $filter.search)
-                        .textFieldStyle(.plain)
-                        .accessibilityIdentifier("fileReview.search")
-                    if !filter.search.isEmpty {
-                        Button {
-                            filter.search = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear text")
-                    }
+                    searchField.frame(idealWidth: showMinimumSize ? 245 : 155)
+                    filterControls
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .controlGroup(Capsule(style: .continuous), level: .primary)
-
                 if showMinimumSize {
-                    Picker("Minimum Size", selection: $filter.minimumSize) {
-                        ForEach(FileReviewFilter.MinimumSize.allCases, id: \.self) { size in
-                            if size == .any {
-                                Text("Any Size")
-                            } else {
-                                Text("≥ \(formatSize(size.rawValue))")
-                            }
-                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        searchField
+                        HStack { filterControls }
                     }
-                    .labelsHidden()
-                    .fixedSize()
-                    .help("Minimum Size")
-                    .accessibilityIdentifier("fileReview.minimumSize")
+                } else {
+                    HStack {
+                        searchField
+                        Toggle(isOn: selectedOnlyBinding) {
+                            Image(systemName: "checkmark.circle")
+                        }
+                        .toggleStyle(.button)
+                        .help("Selected Only")
+                        .accessibilityLabel("Selected Only")
+                        .accessibilityIdentifier("fileReview.selectedOnly")
+                    }
                 }
-
-                Toggle("Selected Only", isOn: $filter.selectedOnly)
-                    .toggleStyle(.button)
-                    .accessibilityIdentifier("fileReview.selectedOnly")
             }
             .controlSize(.small)
 
@@ -73,12 +72,23 @@ struct FileReviewHeader: View {
                     Spacer(minLength: 0)
                     scanStatus
                 }
-                VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    matchControls
+                    summary
+                    Spacer(minLength: 0)
+                    if scanning {
+                        ProgressView("Scanning...").labelsHidden().controlSize(.mini)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 3) {
                     HStack {
                         matchControls
                         Spacer(minLength: 0)
                     }
                     summary
+                    if scanning {
+                        HStack { scanStatus }
+                    }
                 }
             }
             .font(.caption)
@@ -91,18 +101,77 @@ struct FileReviewHeader: View {
                         Spacer(minLength: 4)
                         reviewButton
                     }
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
                         warning
                         reviewButton
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(8)
+                .padding(6)
                 .background(.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+            } else if !review.selected.isEmpty && review.reviewedSelection == nil {
+                Label("Deselect items in the Trash to continue.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout.weight(.medium))
             }
         }
         .padding(.top, 5)
-        .padding(.bottom, 10)
+        .padding(.bottom, 6)
+        .layoutPriority(1)
+    }
+
+    private var searchField: some View {
+        HStack {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Search name or path", text: $filter.search)
+                .textFieldStyle(.plain)
+                .accessibilityIdentifier("fileReview.search")
+            if !filter.search.isEmpty {
+                Button {
+                    filter.search = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear text")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .controlGroup(Capsule(style: .continuous), level: .primary)
+    }
+
+    @ViewBuilder
+    private var filterControls: some View {
+        if showMinimumSize {
+            Picker("Minimum Size", selection: $filter.minimumSize) {
+                ForEach(FileReviewFilter.MinimumSize.allCases, id: \.self) { size in
+                    if size == .any {
+                        Text("Any Size")
+                    } else {
+                        Text("≥ \(formatSize(size.rawValue))")
+                    }
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .help("Minimum Size")
+            .accessibilityIdentifier("fileReview.minimumSize")
+        }
+
+        Toggle("Selected Only", isOn: selectedOnlyBinding)
+            .toggleStyle(.button)
+            .accessibilityIdentifier("fileReview.selectedOnly")
+    }
+
+    // Only expand on entry. A later manual collapse does not change the filter.
+    var selectedOnlyBinding: Binding<Bool> {
+        Binding(get: { filter.selectedOnly }, set: { enabled in
+            guard enabled != filter.selectedOnly else { return }
+            if enabled {
+                expand(review.selected.intersection(review.matches))
+            }
+            filter.selectedOnly = enabled
+        })
     }
 
     @ViewBuilder
@@ -153,7 +222,7 @@ struct FileReviewHeader: View {
 
     func reviewAll() {
         filter.reviewAllSelected()
-        expandAll()
+        expand(review.selected)
     }
 
     private func formatSize(_ bytes: Int64) -> String {

@@ -59,12 +59,11 @@ struct FileListView: View {
                 }
                 .frame(maxWidth: .infinity)
             } else {
-                VStack(alignment: .leading, spacing: 0) {
-
+                FileReviewPane {
                     FileReviewHeader(
                         filter: $filter, review: review, lastRefresh: lastRefreshDate,
                         toggleMatches: { appState.selectedItems = review.togglingMatches() },
-                        expandAll: { collapsedCategories.removeAll() }
+                        expand: { collapsedCategories.subtract($0.map(categorizeFile)) }
                     )
 
                     // File list (simple or categorized based on viewMode)
@@ -150,11 +149,7 @@ struct FileListView: View {
                         }
 
                     }
-                }
-                .opacity(infoSidebar ? 0.5 : 1)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 20)
-                .safeAreaInset(edge: .bottom) {
+                } actions: {
                     if !review.selected.isEmpty {
                         HStack {
                             Spacer()
@@ -183,9 +178,9 @@ struct FileListView: View {
 
                             Spacer()
                         }
-                        .padding([.horizontal, .bottom])
                     }
                 }
+                .opacity(infoSidebar ? 0.5 : 1)
             }
 
             if !appState.externalPaths.isEmpty {
@@ -225,7 +220,7 @@ struct FileListView: View {
             get: { appState.selectedItems.contains(file) },
             set: { isSelected in
                 if isSelected {
-                    guard review.matches.contains(file) else { return }
+                    guard review.selectable.contains(file) else { return }
                     appState.selectedItems.insert(file)
                 } else {
                     appState.selectedItems.remove(file)

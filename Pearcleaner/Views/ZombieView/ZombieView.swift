@@ -45,13 +45,12 @@ struct ZombieView: View {
         let review = fileReview
         VStack(alignment: .center) {
             ZStack {
-                    VStack(spacing: 0) {
-
+                    FileReviewPane {
                         FileReviewHeader(
                             filter: $filter, review: review, lastRefresh: lastRefreshDate,
                             showMinimumSize: true, scanning: appState.showProgress,
                             toggleMatches: { selectedZombieItemsLocal = fileReview.togglingMatches() },
-                            expandAll: { collapsedCategories.removeAll() }
+                            expand: { collapsedCategories.subtract($0.map(categorizeFile)) }
                         )
 
                         if appState.zombieFile.fileSize.isEmpty && !appState.showProgress {
@@ -122,11 +121,7 @@ struct ZombieView: View {
                             }
                             .padding(.bottom)
                         }
-                    }
-                    .opacity(infoSidebar ? 0.5 : 1)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.horizontal, 20)
-                    .safeAreaInset(edge: .bottom) {
+                    } actions: {
                         if !selectedZombieItemsLocal.isEmpty {
                             HStack {
                                 Spacer()
@@ -189,9 +184,9 @@ struct ZombieView: View {
 
                                 Spacer()
                             }
-                            .padding([.horizontal, .bottom])
                         }
                     }
+                    .opacity(infoSidebar ? 0.5 : 1)
 
                     ZombieSidebarView(
                         infoSidebar: $infoSidebar,
@@ -389,7 +384,7 @@ struct ZombieView: View {
             get: { selectedZombieItemsLocal.contains(file) },
             set: { isSelected in
                 if isSelected {
-                    guard fileReview.matches.contains(file) else { return }
+                    guard fileReview.selectable.contains(file) else { return }
                     selectedZombieItemsLocal.insert(file)
                 } else {
                     selectedZombieItemsLocal.remove(file)
@@ -487,57 +482,48 @@ struct ZombieFileDetailsItem: View {
                 EmptyView()
             }
             .buttonStyle(CircleCheckboxButtonStyle(isSelected: isSelected))
+            .disabled(!isSelected && FileReview.isInTrash(path))
 
-            if let appIcon = icon {
-                appIcon
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 30, height: 30)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .center) {
-                    Text(showLocalized(url: path))
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        .font(.title3)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(path.lastPathComponent)
-                        .overlay {
-                            if isHovered {
-                                VStack {
-                                    Spacer()
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5))
-                                        .frame(height: 1.5)
-                                        .offset(y: 3)
+            FileReviewDetails(icon: icon) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .center) {
+                        Text(showLocalized(url: path))
+                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                            .font(.title3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(path.lastPathComponent)
+                            .overlay {
+                                if isHovered {
+                                    VStack {
+                                        Spacer()
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .fill(ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5))
+                                            .frame(height: 1.5)
+                                            .offset(y: 3)
+                                    }
                                 }
                             }
-                        }
 
-                    if let imageView = folderImages(for: path.path) {
-                        imageView
+                        if let imageView = folderImages(for: path.path) {
+                            imageView
+                        }
+                    }
+
+                    FileReviewPath(path: path.path)
+                }
+                .onTapGesture {
+                    NSWorkspace.shared.selectFile(path.path, inFileViewerRootedAtPath: path.deletingLastPathComponent().path)
+                }
+                .onHover { hovering in
+                    withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
+                        self.isHovered = hovering
                     }
                 }
-
-                path.path.pathWithArrows(separatorColor: ThemeColors.shared(for: colorScheme).primaryText)
-                    .font(.footnote)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    .help(path.path)
             }
-            .onTapGesture {
-                NSWorkspace.shared.selectFile(path.path, inFileViewerRootedAtPath: path.deletingLastPathComponent().path)
-            }
-            .onHover { hovering in
-                withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                    self.isHovered = hovering
-                }
-            }
-
-            Spacer()
 
             Text(verbatim: "\(formatByte(size: size).human)")
+                .fixedSize()
                 .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
         }
         .padding(.vertical, 8)

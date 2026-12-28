@@ -2784,19 +2784,19 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另有 %lld 项已选内容不在筛选结果中"
+            "value" : "其中 %lld 项不在筛选结果中"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另有 %lld 個已選項目不在篩選結果中"
+            "value" : "其中 %lld 項不在篩選結果中"
           }
         },
         "zh-HK" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另有 %lld 個已選項目不在篩選結果中"
+            "value" : "其中 %lld 項不在篩選結果中"
           }
         }
       }
@@ -23802,6 +23802,34 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "取消選取此類別中的所有文件"
+          }
+        }
+      }
+    },
+    "Deselect items in the Trash to continue." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deselect items in the Trash to continue."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请取消勾选废纸篓中的项目后再继续。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請取消勾選垃圾桶中的項目後再繼續。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請取消勾選垃圾桶中的項目後再繼續。"
           }
         }
       }

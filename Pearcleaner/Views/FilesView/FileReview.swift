@@ -27,6 +27,14 @@ struct FileReview {
     let matches: [URL]
     let hiddenCount: Int
     let selectable: Set<URL>
+    let toggleScope: Set<URL>
+    // Destructive or persistent actions must take this complete snapshot or do nothing.
+    let reviewedSelection: Set<URL>?
+
+    // Match the Trash directory itself or a descendant, never a name like com.jibapps.TrashMe.
+    static func isInTrash(_ file: URL) -> Bool {
+        file.pathComponents.contains { $0 == ".Trash" || $0 == ".Trashes" }
+    }
 
     init(files: [URL], sizes: [URL: Int64], selected: Set<URL>, filter: FileReviewFilter,
          home: String? = nil, canSelect: (URL) -> Bool = { _ in true }) {
@@ -42,22 +50,21 @@ struct FileReview {
             }
             return query.isEmpty || file.path.localizedCaseInsensitiveContains(query)
         }
-        hiddenCount = selected.subtracting(matches).count
-        selectable = Set(matches.filter(canSelect))
+        let visibleSelection = selected.intersection(matches)
+        hiddenCount = selected.count - visibleSelection.count
+        let eligible = Set(matches.filter { !Self.isInTrash($0) && canSelect($0) })
+        selectable = eligible
+        reviewedSelection = !selected.isEmpty && selected.isSubset(of: eligible) ? selected : nil
+        // A previously checked item may become unavailable. It can still be unchecked.
+        toggleScope = selectable.union(visibleSelection)
     }
 
-    var canToggle: Bool { !selectable.isEmpty }
-    var allSelected: Bool { canToggle && selectable.isSubset(of: selected) }
+    var canToggle: Bool { !toggleScope.isEmpty }
+    var allSelected: Bool { canToggle && toggleScope.isSubset(of: selected) }
 
     func togglingMatches(in group: [URL]? = nil) -> Set<URL> {
-        let scope = group.map { selectable.intersection($0) } ?? selectable
+        let scope = group.map { toggleScope.intersection($0) } ?? toggleScope
         return scope.isSubset(of: selected) ? selected.subtracting(scope) : selected.union(scope)
-    }
-
-    // Destructive or persistent actions must take this complete snapshot or do nothing.
-    var reviewedSelection: Set<URL>? {
-        guard !selected.isEmpty, hiddenCount == 0 else { return nil }
-        return selected
     }
 
     func selectedPaths(home: String) -> String {

@@ -40,7 +40,7 @@ struct FilesView: View {
 
     private var fileReview: FileReview {
         FileReview(files: sortedFiles, sizes: appState.appInfo.fileSize, selected: appState.selectedItems,
-                   filter: filter, canSelect: { !$0.path.contains(".Trash") })
+                   filter: filter, home: home)
     }
 
     var body: some View {
@@ -280,7 +280,7 @@ struct FilesView: View {
                     let mainAppRemoved = !appState.appInfo.wrapped && appRemoved
                     let wrappedAppRemoved = appState.appInfo.wrapped && (appRemoved || containerRemoved)
 
-                    let isInTrash = appState.appInfo.path.path.contains(".Trash")
+                    let isInTrash = FileReview.isInTrash(appState.appInfo.path)
 
                     var deleteType: DeleteType
 
@@ -586,92 +586,74 @@ struct FileDetailsItem: View {
         let displaySize = formatByte(size: size).human
 
         HStack(alignment: .center, spacing: 15) {
-            Button(action: {
-                if !self.path.path.contains(".Trash") {
-                    isSelected.toggle()
-                }
-            }) {
+            Button(action: { isSelected.toggle() }) {
                 EmptyView()
             }
             .buttonStyle(CircleCheckboxButtonStyle(isSelected: isSelected))
-            .disabled(self.path.path.contains(".Trash"))
+            .disabled(!isSelected && FileReview.isInTrash(path))
 
-            if let appIcon = iconImage {
-                appIcon
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 30, height: 30)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .center) {
-                    Text(showLocalized(url: path))
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        .font(.title3)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(path.lastPathComponent)
-                        .overlay {
-                            if isHovered {
-                                VStack {
-                                    Spacer()
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(
-                                            ThemeColors.shared(for: colorScheme).primaryText
-                                                .opacity(0.5)
-                                        )
-                                        .frame(height: 1.5)
-                                        .offset(y: 3)
+            FileReviewDetails(icon: iconImage) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .center) {
+                        Text(showLocalized(url: path))
+                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                            .font(.title3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(path.lastPathComponent)
+                            .overlay {
+                                if isHovered {
+                                    VStack {
+                                        Spacer()
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .fill(
+                                                ThemeColors.shared(for: colorScheme).primaryText
+                                                    .opacity(0.5)
+                                            )
+                                            .frame(height: 1.5)
+                                            .offset(y: 3)
+                                    }
                                 }
                             }
+
+                        if isNested(path: path) {
+                            InfoButton(
+                                text: String(
+                                    localized:
+                                        "Application file is nested within subdirectories. To prevent deleting incorrect folders, Pearcleaner will leave these alone. You may manually delete the remaining folders if required."
+                                ))
                         }
 
-                    if isNested(path: path) {
-                        InfoButton(
-                            text: String(
-                                localized:
-                                    "Application file is nested within subdirectories. To prevent deleting incorrect folders, Pearcleaner will leave these alone. You may manually delete the remaining folders if required."
-                            ))
+                        if let imageView = folderImages(for: path.path) {
+                            imageView
+                        }
+
+                        if ZombieFileStorage.shared.isPathAssociated(path) {
+                            Image(systemName: "link")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 13)
+                                .foregroundStyle(
+                                    ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5))
+                        }
+
                     }
 
-                    if let imageView = folderImages(for: path.path) {
-                        imageView
-                    }
-
-                    if ZombieFileStorage.shared.isPathAssociated(path) {
-                        Image(systemName: "link")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 13)
-                            .foregroundStyle(
-                                ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5))
-                    }
-
+                    FileReviewPath(path: path.path)
                 }
-
-                path.path.pathWithArrows(
-                    separatorColor: ThemeColors.shared(for: colorScheme).primaryText
-                )
-                .font(.footnote)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                .help(path.path)
-
-            }
-            .onTapGesture {
-                NSWorkspace.shared.selectFile(
-                    path.path, inFileViewerRootedAtPath: path.deletingLastPathComponent().path)
-            }
-            .onHover { hovering in
-                withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                    self.isHovered = hovering
+                .onTapGesture {
+                    NSWorkspace.shared.selectFile(
+                        path.path, inFileViewerRootedAtPath: path.deletingLastPathComponent().path)
+                }
+                .onHover { hovering in
+                    withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
+                        self.isHovered = hovering
+                    }
                 }
             }
-
-            Spacer()
 
             Text(verbatim: "\(displaySize)")
+                .fixedSize()
                 .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
 
         }
