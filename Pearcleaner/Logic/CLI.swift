@@ -1,7 +1,7 @@
 //  Modified by oldwinter to omit the helper command, keep askpass local and
 //  identify uninstall commands that only display help in the synchronous CLI.
 // Modified in the maintenance fork: validate orphan scans and keep preview and help read-only.
-// Modified by oldwinter to add read-only JSON previews for orphan candidates.
+// Modified by oldwinter to add read-only JSON previews, including when stderr is closed.
 
 import AlinFoundation
 import ArgumentParser
@@ -155,8 +155,16 @@ struct PearCLI: ParsableCommand {
         let descriptor = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        guard dup2(STDERR_FILENO, STDOUT_FILENO) >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        if dup2(STDERR_FILENO, STDOUT_FILENO) < 0 {
+            guard errno == EBADF else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            // The caller closed stderr. Discard scan diagnostics only, keeping
+            // the report descriptor separate even if open reuses fd 2.
+            let sink = open("/dev/null", O_WRONLY | O_CLOEXEC)
+            guard sink >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(sink) }
+            guard dup2(sink, STDOUT_FILENO) >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
         defer {
             fflush(stdout)

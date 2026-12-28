@@ -1,5 +1,5 @@
 // Modified in the maintenance fork to cover help dispatch and incomplete directory scans.
-// Modified by oldwinter to exercise read-only JSON previews through the production parser.
+// Modified by oldwinter to exercise read-only JSON previews, including closed stderr.
 import Foundation
 
 let manager = FileManager.default
@@ -53,11 +53,18 @@ func snapshot() throws -> [String: Data] {
 
 @discardableResult
 func run(_ args: [String], via executable: URL = direct, settings: String = "gui",
-         term: String? = nil, failure: String? = nil, diagnostic: String = "") throws -> String {
+         term: String? = nil, failure: String? = nil, diagnostic: String = "",
+         closedStderrExit: Int32? = nil) throws -> String {
     let before = try snapshot()
     let process = Process()
-    process.executableURL = executable
-    process.arguments = args
+    if closedStderrExit != nil {
+        // Close fd 2 in the child. Redirecting to /dev/null would leave it valid.
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "exec \"$@\" 2>&-", "sh", executable.path] + args
+    } else {
+        process.executableURL = executable
+        process.arguments = args
+    }
     process.currentDirectoryURL = root
     process.environment = ["ORPHAN_FIXTURE": root.path, "SETTINGS": settings, "INVOKED_AS": executable.lastPathComponent,
                            "HOME": emptyHome.path, "CFFIXED_USER_HOME": emptyHome.path]
@@ -72,7 +79,10 @@ func run(_ args: [String], via executable: URL = direct, settings: String = "gui
     let error = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     let context = "\(executable.lastPathComponent) \(args) TERM=\(term ?? "unset") status \(process.terminationStatus)\n\(output)\n\(error)"
     check(process.terminationReason == .exit, context)
-    if let failure {
+    if let closedStderrExit {
+        check(process.terminationStatus == closedStderrExit && error.isEmpty, context)
+        if closedStderrExit != 0 { check(output.isEmpty, context) }
+    } else if let failure {
         check(process.terminationStatus != 0 && output.isEmpty && error.contains(failure), context)
         if failure != "Usage:" { check(error.contains("Nothing removed."), context) }
     } else {
@@ -120,6 +130,7 @@ for args in [jsonList, jsonPreview, remove + ["--json"]] {
     check(help.contains("USAGE: pear") && help.contains("--json"), help)
 }
 try run(remove + ["--json"], via: link, settings: "no-scan", failure: "--json requires --dry-run")
+try run(remove + ["--json"], via: link, settings: "no-scan", closedStderrExit: 64)
 for args in [jsonList + ["--json"], jsonPreview + ["--json"], jsonPreview + ["--dry-run"],
              jsonPreview + ["--"], jsonList + ["extra"], jsonList + ["--dry-run"],
              list + ["--json="], preview + ["--json="], remove + ["--json", "--dry-run="],
@@ -198,6 +209,9 @@ try manager.createSymbolicLink(at: extra, withDestinationURL: configured)
 let unreadable = root.appendingPathComponent("Optional")
 try Data("not a directory".utf8).write(to: unreadable)
 try scanFailure("Cannot scan orphan location \(unreadable.path)")
+for args in [jsonList, jsonPreview] {
+    try run(args, settings: "noisy", closedStderrExit: 1)
+}
 try manager.removeItem(at: unreadable)
 try directory(unreadable)
 try scanFailure("Cannot scan orphan location \(unreadable.path)", settings: "denied")
@@ -243,6 +257,10 @@ func checkJSON(_ items: [(URL, Int)], total: Int) throws {
     let output = try run(jsonList)
     let noisy = try run(jsonPreview, settings: "noisy", diagnostic: "Fixture diagnostic\n")
     check(noisy.utf8.elementsEqual(output.utf8), "Scan diagnostics corrupted stdout")
+    for args in [jsonList, jsonPreview] {
+        let closed = try run(args, via: link, settings: "noisy", closedStderrExit: 0)
+        check(closed.utf8.elementsEqual(output.utf8), "Closed stderr changed JSON for \(args)")
+    }
     let report = try JSONSerialization.jsonObject(with: Data(output.utf8))
     check(try JSONSerialization.data(withJSONObject: report, options: .sortedKeys) ==
           JSONSerialization.data(withJSONObject: expected, options: .sortedKeys), output)
@@ -256,7 +274,7 @@ try Data("hello".utf8).write(to: special)
 let unavailable = support.appendingPathComponent("MissingTarget")
 try manager.createSymbolicLink(at: unavailable, withDestinationURL: root.appendingPathComponent("Absent"))
 try checkJSON([(orphan, 4), (unavailable, 0), (orphanFile, 3), (special, 5)], total: 12)
-print("PASS sorted JSON, escaped paths, unavailable size and identical read-only previews")
+print("PASS sorted JSON, escaped paths, unavailable size and identical previews with open or closed stderr")
 try manager.removeItem(at: special)
 try manager.removeItem(at: unavailable)
 try manager.removeItem(at: orphan)
