@@ -7,6 +7,7 @@
 
 // Modified in this fork: coordinate scans and package operations, including confirmed uninstall attempts.
 // Modified by oldwinter to share cask pin state and protect pinned packages during updates.
+// Modified by oldwinter to reconcile external pins, summarize batch failures and reload pin support on Refresh.
 
 import Foundation
 import AlinFoundation
@@ -122,7 +123,7 @@ class HomebrewManager: ObservableObject {
 
     private func publishPin(_ pinned: Bool, for id: HomebrewPackageID) throws {
         // A removal followed by a reinstall can reuse the same package ID.
-        try upgrades.checkInstallation(id)
+        if !upgrades.isUninstalling(id) { try upgrades.checkInstallation(id) }
         let list = id.isCask ? \HomebrewManager.installedCasks : \HomebrewManager.installedFormulae
         guard let index = self[keyPath: list].firstIndex(where: { $0.id == id }) else { throw CancellationError() }
         refreshes.recordPin(pinned, for: id)
@@ -136,6 +137,34 @@ class HomebrewManager: ObservableObject {
     func beginBatchUpgrade(_ ids: [HomebrewPackageID]) -> [HomebrewPackageID] {
         let eligible = ids.filter(canUpgradeInBatch)
         return upgrades.begin(eligible, outdated: outdatedPackagesMap)
+    }
+
+    /// Claim synchronously and keep even failed items reserved until the batch settles.
+    func startBatchUpgrade(_ ids: [HomebrewPackageID]) -> Task<String?, Never>? {
+        let targets = beginBatchUpgrade(ids)
+        guard !targets.isEmpty else { return nil }
+        return Task {
+            defer { for id in targets { upgrades.finish(id) } }
+            var updated: [HomebrewPackageID] = []
+            var failures: [String] = []
+            for id in targets {
+                let name = "\(id.kindFlag) \(id.fullName)"
+                do {
+                    try await upgradePackage(id)
+                    updated.append(id)
+                } catch {
+                    if installedPackage(for: id)?.isPinned == true {
+                        let reason = error is CancellationError ? String(localized: "Unpin version") : homebrewErrorDetail(error)
+                        failures.append(String(localized: "(Skipped \(name))") + "\n" + reason)
+                    } else if !(error is CancellationError) {
+                        failures.append(String(localized: "Operation failed: \(name)") + "\n" + homebrewErrorDetail(error))
+                    }
+                }
+            }
+            await refreshSpecificPackages(updated)
+            guard !failures.isEmpty else { return nil }
+            return ([String(localized: "Update All")] + failures).joined(separator: "\n\n")
+        }
     }
 
     struct PinRestoreError: LocalizedError {
@@ -168,6 +197,9 @@ class HomebrewManager: ObservableObject {
             try await HomebrewController.shared.upgradePackage(id)
         } catch {
             upgradeError = error
+            // The disk guard can reject a newly pinned package before starting brew.
+            // Publish just the pin so an older scan cannot undo it or lose the update.
+            try publishPin(HomebrewController.shared.isPinned(id), for: id)
         }
 
         try upgrades.checkInstallation(id)
@@ -203,6 +235,10 @@ class HomebrewManager: ObservableObject {
         return package.version == request.version
     }
 
+    func isCurrentUninstall(_ request: HomebrewUninstallRequest) -> Bool {
+        upgrades.isUninstalling(request.id) && matchesInstallation(request)
+    }
+
     // Claim synchronously on confirmation, before another row can enqueue a command.
     // Release before presenting errors so a dependency retry needs a fresh claim.
     @discardableResult
@@ -215,7 +251,7 @@ class HomebrewManager: ObservableObject {
         guard matchesInstallation(request), upgrades.beginUninstall(request) else { return nil }
         return Task {
             @MainActor func isCurrent() -> Bool {
-                !Task.isCancelled && upgrades.isUninstalling(id) && matchesInstallation(request)
+                !Task.isCancelled && isCurrentUninstall(request)
             }
             let result: Result<Void, Error>
             do {
@@ -225,6 +261,9 @@ class HomebrewManager: ObservableObject {
                 removeInstalledPackage(id)
                 result = .success(())
             } catch {
+                if isCurrentUninstall(request) {
+                    try? publishPin(HomebrewController.shared.isPinned(id), for: id)
+                }
                 // Never offer a dependency override for a replacement installation.
                 result = .failure(isCurrent() ? error : CancellationError())
             }
@@ -449,10 +488,17 @@ class HomebrewManager: ObservableObject {
         availableTaps.removeAll { $0.name == name }
     }
 
+    private var versionRead = 0
+
     func loadBrewVersion() async {
+        versionRead += 1
+        let request = versionRead
         do {
-            brewVersion = try await HomebrewController.shared.getBrewVersion()
+            let version = try await HomebrewController.shared.getBrewVersion()
+            guard request == versionRead else { return }
+            brewVersion = version
         } catch {
+            guard request == versionRead else { return }
             brewVersion = ""
             printOS("Error loading brew version: \(error)")
         }
@@ -497,7 +543,15 @@ class HomebrewManager: ObservableObject {
         do {
             // Update Homebrew first to ensure JWS files are up to date
             if forceRefresh {
-                try await HomebrewController.shared.updateBrew()
+                // The local version can still be read if the metadata update failed.
+                do {
+                    try await HomebrewController.shared.updateBrew()
+                } catch {
+                    if !(error is CancellationError) && !Task.isCancelled { await loadBrewVersion() }
+                    throw error
+                }
+                try Task.checkCancellation()
+                await loadBrewVersion()
             }
 
             // Load both JWS files in parallel (~0.63s total from earlier test)

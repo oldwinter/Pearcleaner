@@ -9,6 +9,7 @@
 
 // Modified in this fork: preserve package identity and check exit status for upgrades, pins and uninstalls.
 // Modified by oldwinter to read and verify separate cask and formula pins.
+// Modified by oldwinter to preserve pins across failed, explicitly confirmed dependency retries.
 
 import Foundation
 import AlinFoundation
@@ -1217,15 +1218,18 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    func uninstallPackage(_ package: HomebrewPackageID, ignoreDependencies: Bool = false, pinSupport: HomebrewPinSupport) async throws {
+    @MainActor func uninstallPackage(
+        _ package: HomebrewPackageID, ignoreDependencies: Bool = false, pinSupport: HomebrewPinSupport,
+        isCurrent: @escaping () -> Bool = { true }
+    ) async throws {
         try checkPackageTarget(package)
+        guard isCurrent() else { throw CancellationError() }
         let name = package.fullName
-        logger.log(.homebrew, "🗑️ Uninstalling package: \(name)")
-
-        // Check if pinned and unpin automatically (user is choosing to uninstall, pin doesn't matter)
-        if !package.isCask && isPinned(package) {
-            logger.log(.homebrew, "📌 Package is pinned, unpinning before uninstall...")
-            try await setPinned(false, for: package, using: pinSupport)
+        // --ignore-dependencies does not override pins. Never broaden the retry to --force.
+        let wasPinned = isPinned(package)
+        if wasPinned && !pinSupport.allows(package) {
+            let refresh = String(localized: "Refresh") + " — " + String(localized: "Homebrew Version")
+            throw HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(name)\n\(refresh)")
         }
 
         var arguments = ["uninstall", package.kindFlag, name]
@@ -1234,11 +1238,13 @@ class HomebrewController: ObservableObject {
         }
 
         do {
+            if wasPinned {
+                try await setPinned(false, for: package, using: pinSupport)
+                guard isCurrent() else { throw CancellationError() }
+            }
             let result = try await runUninstallCommand(arguments, package: name)
 
             if result.error.contains("Error") || result.error.contains("because it is required by") {
-                logger.log(.homebrew, "❌ Uninstall failed for \(name): \(result.error)")
-
                 // Parse specific errors
                 if let depError = parseDependencyConflict(from: result.error, package: name) {
                     throw depError
@@ -1249,9 +1255,20 @@ class HomebrewController: ObservableObject {
             }
 
             logger.log(.homebrew, "✓ Uninstalled \(name) successfully")
-        } catch {
-            logger.log(.homebrew, "❌ Uninstall failed for \(name): \(error.localizedDescription)")
-            throw error
+        } catch let removalError {
+            // Even a stopped unpin can have removed the link. Never pin a replacement installation.
+            if wasPinned, !isPinned(package), isCurrent() {
+                do {
+                    try await Task {
+                        guard isCurrent() else { throw CancellationError() }
+                        try await self.setPinned(true, for: package, using: pinSupport)
+                    }.value
+                } catch {
+                    let pin = String(localized: "Pin version")
+                    throw HomebrewError.commandFailed("\(homebrewErrorDetail(removalError))\n\(pin) — \(name)\n\(homebrewErrorDetail(error))")
+                }
+            }
+            throw removalError
         }
     }
 
@@ -1280,7 +1297,7 @@ class HomebrewController: ObservableObject {
             if result.error.contains("Error:") { throw HomebrewError.commandFailed(result.error) }
             logger.log(.homebrew, "✓ Completed \(command)")
         } catch {
-            logger.log(.homebrew, "❌ \(command) failed: \(error.localizedDescription)")
+            logger.log(.homebrew, "❌ \(command) failed: \(homebrewErrorDetail(error))")
             throw error
         }
     }

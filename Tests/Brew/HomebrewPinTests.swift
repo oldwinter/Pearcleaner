@@ -1,4 +1,5 @@
 // Added in this fork. Run via test_homebrew_pins.py with a synthetic prefix and executable.
+// Modified by oldwinter to cover external pins and confirmed dependency retries.
 import Foundation
 
 let home = ProcessInfo.processInfo.environment["HOME"]!
@@ -55,10 +56,67 @@ struct HomebrewPinTests {
             try files.createSymbolicLink(atPath: marker, withDestinationPath: isCask
                 ? "../../../Caskroom/sample/1,42" : "../../../Cellar/sample/1")
         case "unpin": try files.removeItem(atPath: marker)
-        case "upgrade": if files.fileExists(atPath: marker) { exit(23) }
+        case "upgrade", "uninstall":
+            // Ignoring dependencies does not override a Homebrew pin.
+            if files.fileExists(atPath: marker) { exit(23) }
         default: exit(24)
         }
         if files.fileExists(atPath: "interrupt-\(args[0])") { exit(25) }
+    }
+
+    static func checkDependencyRetry(_ manager: HomebrewManager) async throws {
+        let brew = HomebrewController.shared
+        for (id, peer) in [(cask, formula), (formula, cask)] {
+            let old = commands()
+            do {
+                try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .unknown)
+                preconditionFailure("Unknown pin support")
+            } catch HomebrewError.commandFailed(let message) {
+                precondition(message.contains("Homebrew") && commands() == old)
+            }
+            let item = "\(id.kindFlag) \(id.fullName)"
+            let retry = "unpin \(item)\nuninstall \(item) --ignore-dependencies\n"
+            if id.isCask {
+                do {
+                    try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .formulaOnly)
+                    preconditionFailure("Legacy cask unpin")
+                } catch HomebrewError.commandFailed {}
+                precondition(commands() == old && brew.isPinned(peer))
+            }
+            for mode in ["reject-uninstall", "interrupt-unpin"] {
+                try Data().write(to: URL(fileURLWithPath: mode))
+                let previous = commands()
+                do {
+                    try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .typed)
+                    preconditionFailure("Expected retry failure")
+                } catch HomebrewError.commandFailed {}
+                let attempted = mode == "interrupt-unpin" ? "unpin \(item)\n" : retry
+                precondition(commands() == previous + attempted + "pin \(item)\n")
+                precondition(brew.isPinned(id) && brew.isPinned(peer))
+                try files.removeItem(atPath: mode)
+            }
+            let previous = commands()
+            try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .typed)
+            precondition(commands() == previous + retry)
+            precondition(!brew.isPinned(id) && brew.isPinned(peer))
+            try await manager.setPinned(true, for: id)
+        }
+
+        // A second failure must be visible and published to the row, even when the unlink succeeded.
+        for mode in ["reject-uninstall", "reject-pin"] { try Data().write(to: URL(fileURLWithPath: mode)) }
+        let request = manager.prepareUninstall(cask)!
+        let failure = manager.startUninstall(request) { id in
+            try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .typed) {
+                manager.isCurrentUninstall(request)
+            }
+        } completion: { result in
+            guard case .failure(let error) = result else { preconditionFailure("False success") }
+            precondition(error.localizedDescription.contains("uninstall --cask") && error.localizedDescription.contains("pin --cask"))
+        }
+        await failure!.value
+        precondition(manager.installedPackage(for: cask)?.isPinned == false && brew.isPinned(formula))
+        for mode in ["reject-uninstall", "reject-pin"] { try files.removeItem(atPath: mode) }
+        try await manager.setPinned(true, for: cask)
     }
 
     static func main() async throws {
@@ -121,6 +179,8 @@ struct HomebrewPinTests {
         let before = commands()
         do { try await manager.upgradePackage(cask); preconditionFailure("Ignored external pin") }
         catch HomebrewError.commandFailed {}
+        precondition(manager.installedPackage(for: cask)?.isPinned == true, "A rejected update left the pin stale")
+        precondition(manager.beginBatchUpgrade(ids).isEmpty)
         await manager.refreshSpecificPackages(ids)
         precondition(commands() == before && manager.outdatedPackagesMap[cask] != nil)
         precondition(manager.installedPackage(for: cask)?.isPinned == true)
@@ -130,6 +190,7 @@ struct HomebrewPinTests {
         precondition(commands() == before)
 
         manager.brewVersion = "5.1.12"
+        try await checkDependencyRetry(manager)
         for mode in ["noop-unpin", "interrupt-unpin", "reject-upgrade", "success"] {
             try Data().write(to: URL(fileURLWithPath: mode))
             let previous = commands()

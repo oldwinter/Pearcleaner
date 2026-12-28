@@ -7,8 +7,19 @@
 
 // Modified in this fork: coordinate scans, pin changes, upgrades and uninstall confirmations by installation.
 // Modified by oldwinter to distinguish typed cask pins from legacy formula pins.
+// Modified by oldwinter to limit private details in Homebrew error messages.
 
 import Foundation
+
+/// Keep the native diagnostic, without copying home paths, download URLs or credentials into alerts.
+func homebrewErrorDetail(_ error: Error) -> String {
+    let message = error.localizedDescription
+        .replacingOccurrences(of: #"(?im)\b(?:authorization|bearer|[\w-]*(?:token|password|secret|api[_-]?key))\s*[:= ]\s*.*$"#,
+                              with: "…", options: .regularExpression)
+        .replacingOccurrences(of: #"(?i)\b[a-z][a-z0-9+.-]*://\S+|[\w.+-]+@[\w.-]+\.\w+|(?<![\w.-])/[^\r\n]*"#,
+                              with: "…", options: .regularExpression)
+    return message.count <= 512 ? message : String(message.prefix(512)) + "…"
+}
 
 /// Core packages can be written with or without the default tap. Other taps
 /// must stay qualified, even when they share a token with a core package.

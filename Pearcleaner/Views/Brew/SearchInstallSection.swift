@@ -7,6 +7,7 @@
 
 // Modified in this fork: share uninstall, pin and upgrade state across rows for each installation.
 // Modified by oldwinter to display cask pins and reserve pinned updates for explicit actions.
+// Modified by oldwinter to announce pin actions and report batch and uninstall retry failures.
 
 import SwiftUI
 import AlinFoundation
@@ -78,21 +79,11 @@ struct SearchInstallSection: View {
     }
 
     private func updateAllOutdated(packages: [HomebrewSearchResult]) {
-        let targets = brewManager.beginBatchUpgrade(packages.map(\.id))
-        guard !targets.isEmpty else { return }
-
+        guard let batch = brewManager.startBatchUpgrade(packages.map(\.id)) else { return }
         Task { @MainActor in
-            var updatedPackages: [HomebrewPackageID] = []
-            for id in targets {
-                defer { brewManager.upgrades.finish(id) }
-                do {
-                    try await brewManager.upgradePackage(id)
-                    updatedPackages.append(id)
-                } catch {
-                    printOS("Error updating \(id.kindFlag) \(id.fullName): \(error)")
-                }
+            if let message = await batch.value {
+                showCustomAlert(title: String(localized: "Error"), message: message, style: .critical)
             }
-            await brewManager.refreshSpecificPackages(updatedPackages)
         }
     }
 
@@ -588,6 +579,7 @@ struct SearchResultRowView: View {
             }
             .buttonStyle(.plain)
             .disabled(!canPin || brewManager.upgrades.isBusy(result.id))
+            .accessibilityLabel(isPinned ? Text("Unpin version") : Text("Pin version"))
             .help(isPinned ? "Unpin version" : "Pin version")
         }
 
@@ -799,18 +791,19 @@ struct SearchResultRowView: View {
     }
 
     private func showPackageError(_ error: Error) {
-        showCustomAlert(title: String(localized: "Error"), message: error.localizedDescription, style: .critical)
+        showCustomAlert(title: String(localized: "Error"), message: homebrewErrorDetail(error), style: .critical)
     }
 
     private func performUpdate() {
         let id = result.id
+        let allowUnpin = isPinned
         guard !brewManager.upgrades.begin([id], outdated: brewManager.outdatedPackagesMap).isEmpty else { return }
 
         Task { @MainActor in
             defer { brewManager.upgrades.finish(id) }
 
             do {
-                try await brewManager.upgradePackage(id, temporarilyUnpin: true)
+                try await brewManager.upgradePackage(id, temporarilyUnpin: allowUnpin)
             } catch is CancellationError {
                 return
             } catch {
@@ -999,7 +992,7 @@ struct FormulaDetailsView: View {
     @Binding var isInstalling: Bool
     let isAlreadyInstalled: Bool
     @Binding var showInstallAlert: Bool
-    let brewManager: HomebrewManager
+    @ObservedObject var brewManager: HomebrewManager
     let colorScheme: ColorScheme
 
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
@@ -2845,10 +2838,12 @@ private func handleBrewUninstallError(_ error: HomebrewError, package: HomebrewP
             style: .warning,
             onOk: {
                 brewManager.startUninstall(retry) { id in
-                    try await HomebrewController.shared.uninstallPackage(id, ignoreDependencies: true, pinSupport: brewManager.pinSupport)
+                    try await HomebrewController.shared.uninstallPackage(id, ignoreDependencies: true, pinSupport: brewManager.pinSupport) {
+                        brewManager.isCurrentUninstall(retry)
+                    }
                 } completion: { outcome in
-                    if case .failure(let error) = outcome {
-                        printOS("Error uninstalling \(packageName) with --ignore-dependencies: \(error)")
+                    if case .failure(let error) = outcome, !(error is CancellationError) {
+                        showCustomAlert(title: String(localized: "Error"), message: homebrewErrorDetail(error), style: .critical)
                     }
                 }
             }

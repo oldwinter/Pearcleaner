@@ -1,4 +1,5 @@
 """Added in this fork. Run with /usr/bin/python3 -I Tests/Brew/test_homebrew_pins.py on macOS."""
+# Modified by oldwinter to include the formula scan's version dependencies.
 
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ def sources():
         "import Foundation\nimport Combine\nimport os\n"
         + section(source, "enum HomebrewError:", "// MARK: - OS Version Helpers")
         + section(source, "func parseDependencyConflict", "func parseAppAlreadyExists")
+        + section(source, "\nstruct PkgVersion", "class HomebrewController:")
         + section(source, "class HomebrewController:", "    /// Load minimal package metadata")
         + section(source, "    /// Extract name, displayName", "    // MARK: - Search")
         + section(source, "    func checkPackageTarget", "    func installPackage")
@@ -47,7 +49,8 @@ with tempfile.TemporaryDirectory(prefix="brew-pins-", dir="/tmp") as directory:
     env = dict(HOME=directory, TMPDIR=directory, CFFIXED_USER_HOME=directory, PATH="/usr/bin:/bin")
     args = ["/usr/bin/swiftc", "-j", "1", "-swift-version", "5", "-enable-bare-slash-regex",
             "-target", f"{os.uname().machine}-apple-macosx13.0", "-whole-module-optimization",
-            "Sources.swift", logic / "ProcessEnv.swift", brew / "HomebrewPackage.swift",
+            "Sources.swift", logic / "ProcessEnv.swift", logic / "AppsUpdater/VersionComparison.swift",
+            brew / "HomebrewPackage.swift",
             brew / "HomebrewTap.swift", tests / "HomebrewPinTests.swift", "-o", binary]
     with subprocess.Popen(args, cwd=work, env=env, start_new_session=True) as build:
         try:
