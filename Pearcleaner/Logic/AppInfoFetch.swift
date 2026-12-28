@@ -4,6 +4,7 @@
 //
 //  Created by Alin Lupascu on 3/20/24.
 //  Modified in the maintenance fork: share entitlement matching with CLI discovery.
+//  Modified by oldwinter to recover application inventory fields without a Spotlight index.
 //
 
 import Foundation
@@ -17,6 +18,24 @@ import AlinFoundation
 private func readInfoPlistDirect(at appPath: URL) -> [String: Any]? {
     let infoPlistURL = appPath.appendingPathComponent("Contents/Info.plist")
     return NSDictionary(contentsOf: infoPlistURL) as? [String: Any]
+}
+
+private func validBundleID(_ value: Any?) -> String? {
+    guard let id = value as? String, !id.isEmpty,
+          id.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
+    return id
+}
+
+private func nonEmptyString(_ value: Any?) -> String? {
+    guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !text.isEmpty else { return nil }
+    return text
+}
+
+private func bundleVersion(_ info: [String: Any]?) -> (version: String, build: String?) {
+    let short = nonEmptyString(info?["CFBundleShortVersionString"])
+    let build = nonEmptyString(info?["CFBundleVersion"])
+    return (short ?? build ?? "", short == nil ? nil : build)
 }
 
 // Metadata-based AppInfo Fetcher Class
@@ -126,35 +145,30 @@ class MetadataAppInfoFetcher {
     /// Skips expensive operations: arch detection, entitlements, cask lookup, team identifier
     /// Always calculates bundleSize (required for sorting)
     static func getAppInfoMini(fromMetadata metadata: [String: Any], atPath path: URL) -> AppInfoMini? {
-        // Extract basic info from metadata
-        var displayName = metadata["kMDItemDisplayName"] as? String ?? ""
-        displayName = displayName.replacingOccurrences(of: ".app", with: "")
-        let fsName = metadata["kMDItemFSName"] as? String ?? path.lastPathComponent
-        let appName = displayName.isEmpty ? fsName : displayName
-
-        let bundleIdentifier = metadata["kMDItemCFBundleIdentifier"] as? String ?? ""
-
-        // Get version from bundle Info.plist
-        let version: String = {
-            if let bundle = Bundle(url: path) {
-                let shortVersion = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-                let buildVer = bundle.infoDictionary?["CFBundleVersion"] as? String ?? ""
-                return shortVersion.isEmpty ? buildVer : shortVersion
-            }
-
-            if let infoDict = readInfoPlistDirect(at: path) {
-                let shortVersion = infoDict["CFBundleShortVersionString"] as? String ?? ""
-                let buildVer = infoDict["CFBundleVersion"] as? String ?? ""
-                return shortVersion.isEmpty ? buildVer : shortVersion
-            }
-
-            return ""
-        }()
-
-        // Require critical fields
-        if appName.isEmpty || bundleIdentifier.isEmpty || version.isEmpty {
-            return nil
+        func indexedName(_ value: Any?) -> String? {
+            guard let name = nonEmptyString(value) else { return nil }
+            return name.hasSuffix(".app") ? nonEmptyString(String(name.dropLast(4))) : name
         }
+
+        var identifier = validBundleID(metadata["kMDItemCFBundleIdentifier"])
+        var name = indexedName(metadata["kMDItemDisplayName"]) ?? indexedName(metadata["kMDItemFSName"])
+        var version = ""
+        func fillMissingFields(from info: [String: Any]) {
+            identifier = identifier ?? validBundleID(info["CFBundleIdentifier"])
+            name = name ?? nonEmptyString(info["CFBundleDisplayName"]) ?? nonEmptyString(info["CFBundleName"])
+            if version.isEmpty { version = bundleVersion(info).version }
+        }
+
+        // Reuse the cached dictionary already needed for the version. A newly
+        // installed app can have a Bundle object with an incomplete dictionary.
+        if let cached = Bundle(url: path)?.infoDictionary { fillMissingFields(from: cached) }
+        if identifier == nil || name == nil || version.isEmpty, let direct = readInfoPlistDirect(at: path) {
+            fillMissingFields(from: direct)
+        }
+
+        // A version is optional. A filename can supply a label, never an identity.
+        guard let bundleIdentifier = identifier,
+              let appName = name ?? nonEmptyString(path.deletingPathExtension().lastPathComponent) else { return nil }
 
         // Get app icon (required for display, fast enough ~5-10ms)
         let wrapped = AppInfoFetcher.isDirectoryWrapped(path: path)
@@ -231,15 +245,7 @@ class MetadataAppInfoFetcher {
         let hasSparkle = AppCategoryDetector.checkForSparkle(bundle: bundle, infoDict: infoDict)
         let isAppStore = AppCategoryDetector.checkForAppStore(bundle: bundle, path: path, wrapped: wrapped)
 
-        // Get build number
-        let appBuildNumber: String? = {
-            if let dict = infoDict {
-                let shortVersion = dict["CFBundleShortVersionString"] as? String ?? ""
-                let buildVer = dict["CFBundleVersion"] as? String ?? ""
-                return shortVersion.isEmpty ? nil : buildVer
-            }
-            return nil
-        }()
+        let appBuildNumber = bundleVersion(infoDict).build
 
         // Steam detection (not implemented in fast path, defaults to false)
         let steam = false
@@ -500,16 +506,10 @@ class AppInfoFetcher {
 
     private static func createAppInfoFromBundle(atPath path: URL, wrapped: Bool, dates: (creation: Date?, contentChange: Date?, lastUsed: Date?, dateAdded: Date?)? = nil) -> AppInfo? {
         // Try Bundle(url:) first
-        if let bundle = Bundle(url: path), let bundleIdentifier = bundle.bundleIdentifier {
+        if let bundle = Bundle(url: path), let bundleIdentifier = validBundleID(bundle.infoDictionary?["CFBundleIdentifier"]) {
             let appName = wrapped ? path.deletingLastPathComponent().deletingLastPathComponent().deletingPathExtension().lastPathComponent : path.localizedName()
 
-            // Extract marketing version (CFBundleShortVersionString) - no fallback to build number
-            let appVersion = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)?.isEmpty ?? true
-                ? ""
-                : bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-
-            // Extract build number (CFBundleVersion) separately
-            let appBuildNumber = bundle.infoDictionary?["CFBundleVersion"] as? String
+            let (appVersion, appBuildNumber) = bundleVersion(bundle.infoDictionary)
 
             let appIcon = AppInfoUtils.fetchAppIcon(for: path, wrapped: wrapped)
             let webApp = AppInfoUtils.isWebApp(bundle: bundle)
@@ -540,16 +540,10 @@ class AppInfoFetcher {
         }
 
         // Fallback: Read Info.plist directly from disk (useful for newly installed apps where Bundle cache isn't ready)
-        if let infoDict = readInfoPlistDirect(at: path), let bundleIdentifier = infoDict["CFBundleIdentifier"] as? String {
+        if let infoDict = readInfoPlistDirect(at: path), let bundleIdentifier = validBundleID(infoDict["CFBundleIdentifier"]) {
             let appName = wrapped ? path.deletingLastPathComponent().deletingLastPathComponent().deletingPathExtension().lastPathComponent : path.localizedName()
 
-            // Extract marketing version (CFBundleShortVersionString) - no fallback to build number
-            let appVersion = (infoDict["CFBundleShortVersionString"] as? String)?.isEmpty ?? true
-                ? ""
-                : infoDict["CFBundleShortVersionString"] as? String ?? ""
-
-            // Extract build number (CFBundleVersion) separately
-            let appBuildNumber = infoDict["CFBundleVersion"] as? String
+            let (appVersion, appBuildNumber) = bundleVersion(infoDict)
 
             let appIcon = AppInfoUtils.fetchAppIcon(for: path, wrapped: wrapped)
             let webApp = AppInfoUtils.isWebApp(appPath: path)  // Use path-based version since we don't have bundle

@@ -5,6 +5,7 @@
 //
 //  Created by Alin Lupascu on 10/31/23.
 //  Modified by oldwinter to share the Application Support exclusions with uninstall discovery.
+//  Modified by oldwinter to keep unindexed apps on the lightweight streaming path.
 //
 
 import AlinFoundation
@@ -240,15 +241,14 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                     autoreleasepool {
                         let chunkMiniInfos: [AppInfoMini] = chunk.compactMap { appURL in
                             autoreleasepool {
-                                let appPath = appURL.path
-
-                                // Use mini version for fast initial load
-                                if let appMetadata = metadataDictionary[appPath] {
-                                    return MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: appMetadata, atPath: appURL)
-                                } else {
-                                    // Fallback to full version if no metadata
-                                    return AppInfoFetcher.getAppInfo(atPath: appURL)?.toMini()
+                                let metadata = metadataDictionary[appURL.path]
+                                if let mini = MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: metadata ?? [:], atPath: appURL) {
+                                    return mini
                                 }
+                                // Preserve legacy discovery of wrappers and Steam launchers
+                                // when Spotlight returned no item for this path.
+                                guard metadata == nil else { return nil }
+                                return AppInfoFetcher.getAppInfo(atPath: appURL)?.toMini()
                             }
                         }
 
