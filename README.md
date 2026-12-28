@@ -42,7 +42,7 @@ This project was born out of wanting to learn more on how macOS deals with app i
 
 
 ### Table of Contents:
-[Features](#features) | [Screenshots](#screenshots) | [Issues](#issues) | [Requirements](#requirements) | [Download](#getting-pearcleaner) | [Translations](#translations) | [License](#license) | [Thanks](#thanks) | [Other Apps](#other-apps)
+[Features](#features) | [Screenshots](#screenshots) | [Issues](#issues) | [Requirements](#requirements) | [Download](#getting-pearcleaner) | [Translations](#translations) | [License](#license) | [Thanks](#thanks) | [Other Apps](#other-apps) | [Architecture Decisions (中文)](docs/adr/README.md)
 
 <br>
 
