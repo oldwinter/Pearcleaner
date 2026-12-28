@@ -1,3 +1,4 @@
+// Modified by oldwinter to require a validated appcast before starting Sparkle.
 //
 //  SparkleUpdateDriver.swift
 //  Pearcleaner
@@ -14,6 +15,7 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     // MARK: - Properties
 
     private let appBundle: Bundle
+    private let feedURL: URL?
     private let includePreReleases: Bool
     private let cachedAppcastItem: SUAppcastItem?  // Pre-validated item from check phase
     private var updater: SPUUpdater?
@@ -36,6 +38,7 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
             fatalError("Could not create bundle for app at \(appInfo.path)")
         }
         self.appBundle = bundle
+        self.feedURL = SparkleUpdateChecker.feedURL(from: bundle)
         self.includePreReleases = includePreReleases
         self.cachedAppcastItem = cachedAppcastItem
         self.progressCallback = progressCallback
@@ -53,6 +56,12 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     // MARK: - Public Methods
 
     func startUpdate() {
+        // Never let a missing delegate URL fall through to Sparkle's raw plist value.
+        guard feedURL != nil, cachedAppcastItem != nil else {
+            completionCallback(false, URLError(.resourceUnavailable))
+            return
+        }
+
         logger.log(.sparkle, "━━━ Starting Sparkle update for \(appBundle.bundleIdentifier ?? "unknown")")
         logger.log(.sparkle, "  App path: \(appBundle.bundlePath)")
 
@@ -219,10 +228,6 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
         // No UI - stub
     }
 
-    func dismissUserInitiatedUpdateCheck() {
-        // No UI - stub
-    }
-
     func showUpdateNotFoundWithError(_ error: Error,
                                     acknowledgement: @escaping () -> Void) {
         logger.log(.sparkle, "  ℹ️ No update found: \(error.localizedDescription)")
@@ -259,24 +264,14 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
         reply(.install)
     }
 
-    func showSendingTerminationSignal() {
-        // No UI - stub
-    }
-
     func dismissUpdateInstallation() {
-        // No UI - stub
-    }
-
-    func showCanCheck(forUpdates canCheckForUpdates: Bool) {
         // No UI - stub
     }
 
     // MARK: - SPUUpdaterDelegate Protocol
 
     func feedURLString(for updater: SPUUpdater) -> String? {
-        // Provide DevMate fallback for apps without SUFeedURL in Info.plist
-        // SPUUpdater automatically reads SUFeedURL from Info.plist first, then calls this delegate
-        return SparkleUpdateChecker.feedURL(from: updater.hostBundle)?.absoluteString
+        feedURL?.absoluteString
     }
 
     func allowedChannels(for updater: SPUUpdater) -> Set<String> {
@@ -299,9 +294,6 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
             return cachedItem
         }
 
-        // No cached item - shouldn't happen in normal flow, but fall back to nil
-        // Sparkle will use its own bestValidUpdate logic
-        logger.log(.sparkle, "  ⚠️ No cached appcast item - using Sparkle's default validation")
-        return nil
+        return SUAppcastItem.empty()
     }
 }

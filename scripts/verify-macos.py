@@ -58,7 +58,7 @@ project = Path("Pearcleaner.xcodeproj")
 run("plutil", "-lint", project / "project.pbxproj")
 sdk = subprocess.check_output(["xcrun", "--sdk", args.app_sdk or "macosx", "--show-sdk-path"], text=True).strip()
 flags = ["-sdk", sdk, "-swift-version", "5", "-target", f"{platform.machine()}-apple-macosx13.0", "-D", "DEBUG"]
-compiler = ["xcrun", "swiftc", *flags]
+compiler = ["xcrun", "swiftc", "-j", "1", *flags]
 logic = Path("Pearcleaner/Logic")
 updater = logic / "AppsUpdater"
 maps = updater / "PrivateFrameworks"
@@ -99,6 +99,9 @@ guard Version(versionNumber: "1.9", buildNumber: nil) < Version(versionNumber: "
 """)
     run("xcrun", "swiftc", "-frontend", "-interpret", *flags, fixture,
         logic / "FuzzySearch.swift", updater / "VersionComparison.swift")
+    run(*compiler, updater / "VersionComparison.swift", updater / "AppcastURL.swift",
+        "Tests/AppsUpdater/main.swift", "-o", work / "check-updater")
+    run(work / "check-updater")
     print("Offline checks passed", flush=True)
     if args.app_sdk:
         prepare_modules(work, compiler, project / "project.xcworkspace/xcshareddata/swiftpm/Package.resolved")

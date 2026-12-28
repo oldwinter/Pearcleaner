@@ -1,4 +1,4 @@
-//  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
+//  Modified by oldwinter to disconnect the upstream self-updater and remove the unused divider.
 //
 //  Styles.swift
 //  Pearcleaner
@@ -347,75 +347,6 @@ struct CircleCheckboxButtonStyle: ButtonStyle {
         .opacity(configuration.isPressed ? 0.7 : 1.0)
     }
 }
-
-
-
-public struct SlideableDivider: View {
-    @Binding var dimension: Double
-    @State private var color: Color
-    @State private var dimensionStart: Double?
-    @State private var handleWidth: Double = 4
-    @State private var handleHeight: Double = 30
-    @State private var isHovered: Bool = false
-    public init(dimension: Binding<Double>, color: Color = .primary ) {
-        self._dimension = dimension
-        self.color = color
-    }
-
-    public var body: some View {
-        Divider()
-            .foregroundStyle(color)
-            .background(
-                // Invisible wider hover area
-                Rectangle()
-                    .fill(Color.clear)
-                    .frame(width: 10) // 10pt wide hover area
-                    .contentShape(Rectangle()) // Makes the clear area interactive
-            )
-            .onHover { inside in
-                if inside {
-                    NSCursor.resizeLeftRight.push()
-                } else {
-                    NSCursor.pop()
-                }
-            }
-            .contextMenu {
-                Button("Reset Size") {
-                    dimension = 265
-                }
-            }
-            .gesture(drag)
-            .help("Right click to reset size")
-            .ignoresSafeArea(.all)
-    }
-
-    var drag: some Gesture {
-        DragGesture(minimumDistance: 5, coordinateSpace: CoordinateSpace.global)
-            .onChanged { val in
-                if dimensionStart == nil {
-                    dimensionStart = dimension
-                }
-                let delta = val.location.x - val.startLocation.x
-                let newDimension = dimensionStart! + Double(delta)
-
-                // Set minimum and maximum width
-                let minWidth: Double = 240
-                let maxWidth: Double = 300
-                dimension = max(minWidth, min(maxWidth, newDimension))
-                NSCursor.closedHand.set()
-                handleWidth = 6
-                handleHeight = 40
-            }
-            .onEnded { val in
-                dimensionStart = nil
-                NSCursor.arrow.set()
-                handleWidth = 4
-                handleHeight = 30
-            }
-    }
-}
-
-
 
 struct RoundedTextFieldStyle: TextFieldStyle {
     @Environment(\.colorScheme) var colorScheme

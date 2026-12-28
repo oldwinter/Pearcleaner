@@ -3,8 +3,8 @@ Pearcleaner — unofficial oldwinter distribution
 Based on Pearcleaner by Alin Lupascu (alienator88) and contributors.
 https://github.com/alienator88/Pearcleaner
 Changes by oldwinter (https://github.com/oldwinter/Pearcleaner) cover
-Homebrew handling, orphan preview, uninstall safeguards, source checks
-and packaging. See the accompanying LICENSE.md for the complete Apache
+Homebrew handling, orphan preview, uninstall safeguards, source checks,
+third-party update checks and packaging. See LICENSE.md for the Apache
 2.0 license with Commons Clause. The individual terms below apply to
 their respective components.
 
@@ -23,17 +23,82 @@ License: Apache 2.0 with Commons Clause
 Licensor: alienator88
 
 The original translators are listed in About. The PackageKit headers
-credit Steve Nygard's class-dump. The CommerceKit and StoreFoundation
-headers credit blacktop/ipsw. CFBundle_Private.h cites Michel Fortin's
-article at https://michelf.ca/blog/2010/killer-private-eraser/.
+credit Steve Nygard's class-dump. The mas-cli headers for CommerceKit and
+StoreFoundation credit blacktop/ipsw.
 These tools and Apple system frameworks are not redistributed here.
 
 The previous settings component credited Jordan Baird (Ice) and Alin
 Lupascu. For this build oldwinter replaced it with a native SwiftUI
 GroupBox using the existing settings views' header and content arguments.
 
+Earlier updater code drew on Latest by Max Langer. In this build,
+oldwinter replaced the version comparison and appcast URL logic with
+independent implementations. The cache header now declares only the
+system function, using Apple's published CoreFoundation signature.
+The previous header in Latest credited Max Langer (2022) and referenced
+Michel Fortin's article at https://michelf.ca/blog/2010/killer-private-eraser/.
+The unused divider based on Rob N's Stack Overflow answer was removed.
+https://stackoverflow.com/a/66896002
+
 The following links identify the sources used to check the notices.
 Pearcleaner's adaptations may differ from these revisions.
+
+======================================================================
+VirtualBuddy (BSD 2-Clause)
+Pearcleaner/Style/ChromeBorder.swift and ControlGroupChrome.swift adapt
+ChromeBorderModifier.swift and ControlGroupChrome.swift in VirtualUI.
+https://github.com/insidegui/VirtualBuddy/blob/584ca234a6e10976fcede4d02c155b2b6e409833/LICENSE
+
+Copyright (c) 2022 Guilherme Rambo
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+- Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+======================================================================
+FileWatcher (MIT, source distribution only)
+PearcleanerSentinel/FileWatcher.swift combines and adapts the FileWatcher
+class, types, events and actions. This build does not ship Sentinel.
+https://github.com/eonist/FileWatcher/blob/e67c2a99502eade343fecabeca8c57e749a55b59/LICENSE
+
+MIT License
+
+Copyright (c) 2019 eonist
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ======================================================================
 ProcessEnv
@@ -156,7 +221,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ======================================================================
-Sparkle, including version comparison and bundled components
+Sparkle framework and bundled components
 https://github.com/sparkle-project/Sparkle/blob/9a1d2a19d3595fcf8d9c447173f9a1687b3dcadb/LICENSE
 
 Copyright (c) 2006-2013 Andy Matuschak.
@@ -512,8 +577,18 @@ https://github.com/apple/swift-argument-parser/blob/309a47b2b1d9b5e991f36961c983
     otherwise be required by Sections 4(a), 4(b) and 4(d) of the License.
 
 ======================================================================
-mas-cli, including App Store reset and header adaptations
+mas-cli (MIT)
+Pearcleaner/Logic/AppsUpdater includes the following adaptations from mas.
+SSPurchase+Extension.swift and the download queue observers in
+AppStoreUpdater.swift draw on SSPurchase.swift and DownloadQueueObserver.swift.
+Copyright © 2015 mas-cli. All rights reserved.
+AppStoreReset.swift draws on Commands/Reset.swift.
+Copyright © 2016 mas-cli. All rights reserved.
+PrivateFrameworks/CommerceKit and PrivateFrameworks/StoreFoundation contain
+the headers and module maps, including CKDownloadDirectory.h and
+CKDownloadQueueObserver-Protocol.h.
 Copyright © 2018 mas-cli. All rights reserved.
+https://github.com/mas-cli/mas/tree/e8993b7de5256074f2fd069d80e60fbc9e4dfaad/Sources
 https://github.com/mas-cli/mas/blob/6c5032dc8da74668c407b76d02463eea20b732a5/LICENSE
 
 The MIT License (MIT)
@@ -539,7 +614,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ======================================================================
-Homebrew, referenced for cask uninstall directives
+Homebrew, referenced for cask uninstall directives and PkgVersion revisions
 https://github.com/Homebrew/brew/blob/e6713d7a42fd22bcc85260a69b1cb77f6b415bdb/LICENSE.txt
 
 BSD 2-Clause License

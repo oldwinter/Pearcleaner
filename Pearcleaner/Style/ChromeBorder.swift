@@ -3,7 +3,8 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 8/8/25.
-//
+//  Adapted from VirtualBuddy, ChromeBorderModifier.swift. Copyright (c) 2022 Guilherme Rambo.
+//  Modified by oldwinter to restore attribution. See THIRD-PARTY-NOTICES.txt (BSD 2-Clause).
 
 import SwiftUI
 

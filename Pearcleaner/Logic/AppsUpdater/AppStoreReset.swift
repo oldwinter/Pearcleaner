@@ -2,9 +2,10 @@
 //  AppStoreReset.swift
 //  Pearcleaner
 //
-//  Based on mas-cli's reset command
-//  Copyright © 2018 mas-cli. All rights reserved.
-//  License: MIT
+//  Earlier Pearcleaner attribution: Copyright © 2018 mas-cli. All rights reserved.
+//  Based on the mas-cli reset command in Commands/Reset.swift.
+//  Copyright © 2016 mas-cli. All rights reserved.
+//  Modified by oldwinter to clarify attribution. See THIRD-PARTY-NOTICES.txt (MIT).
 //
 
 import Foundation

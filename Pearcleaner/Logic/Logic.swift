@@ -49,10 +49,7 @@ func createOptimalChunks<T>(from array: [T], minChunkSize: Int = 10, maxChunkSiz
     return array.chunked(into: chunkSize)
 }
 
-/// Flush bundle caches for the given app paths to ensure fresh version info
-/// - Parameter apps: Array of AppInfo objects whose bundles should have caches flushed
-/// - Discussion: (NS)Bundle caches Info.plist data. After app updates, old version info may be
-///               returned. Flushing the cache using private API ensures current data is read.
+/// Refresh bundle metadata for the apps selected by the updater.
 func flushBundleCaches(for apps: [AppInfo]) {
     for app in apps {
         autoreleasepool {

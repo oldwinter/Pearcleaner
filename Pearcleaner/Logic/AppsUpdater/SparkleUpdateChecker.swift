@@ -1,3 +1,4 @@
+// Modified by oldwinter to validate feeds and compare eligible third-party updates.
 //
 //  SparkleUpdateChecker.swift
 //  Pearcleaner
@@ -12,7 +13,7 @@ import Sparkle
 
 /// Result of Sparkle update check - makes Sparkle's decision explicit
 private enum SparkleUpdateResult {
-    /// Sparkle found a valid update (always trust this)
+    /// Sparkle reported an update to check against the selected appcast item.
     case updateFound(
         appcastItem: SUAppcastItem,
         state: SPUUserUpdateState
@@ -39,7 +40,7 @@ class SparkleUpdateChecker {
     }()
 
     /// Check for Sparkle updates using SPUUpdater directly
-    /// Only checks apps with SUFeedURL in Info.plist (no binary scanning)
+    /// Only start Sparkle after resolving a valid HTTP(S) feed for a third-party app.
     static func checkForUpdates(apps: [AppInfo], includePreReleases: Bool) async -> [UpdateableApp] {
         logger.log(.sparkle, "Starting Sparkle update check for \(apps.count) apps (includePreReleases: \(includePreReleases))")
         await GlobalConsoleManager.shared.appendOutput("Checking for Sparkle updates (\(apps.count) apps)...\n", source: CurrentPage.updater.title)
@@ -121,33 +122,9 @@ class SparkleUpdateChecker {
         return result
     }
 
-    /// Get Sparkle feed URL from app bundle
-    /// Checks SUFeedURL in Info.plist, falls back to DevMate if framework is present
     static func feedURL(from bundle: Bundle) -> URL? {
-        guard let information = bundle.infoDictionary else { return nil }
-
-        // 1. Check SUFeedURL in Info.plist (standard Sparkle configuration)
-        if let urlString = information["SUFeedURL"] as? String,
-           let feedURL = URL(string: urlString.unquoted) {
-            return feedURL
-        }
-
-        // 2. DevMate framework fallback (older apps)
-        guard let bundleIdentifier = bundle.bundleIdentifier else { return nil }
-
-        let frameworksURL = bundle.bundleURL.appendingPathComponent("Contents/Frameworks")
-        let frameworks = try? FileManager.default.contentsOfDirectory(atPath: frameworksURL.path)
-
-        if frameworks?.contains(where: { $0.contains("DevMateKit") }) ?? false {
-            // DevMate apps use https://updates.devmate.com/{bundleIdentifier}.xml
-            return URL(string: "https://updates.devmate.com")?
-                .appendingPathComponent(bundleIdentifier)
-                .appendingPathExtension("xml")
-        }
-
-        return nil
+        appcastURL(for: bundle)
     }
-
 }
 
 // MARK: - SPUUpdater Operation
@@ -209,8 +186,10 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
         let availableVersionString = appcastItem.displayVersionString
         let buildVersionString = appcastItem.versionString
 
-        // Note: Item was already validated by bestValidUpdate delegate method
-        // Only need to filter pre-releases and extract metadata here
+        // A callback must still match our selection, even if Sparkle picked a delta.
+        guard let selected = cachedBestUpdate,
+              selected.displayVersionString == availableVersionString,
+              selected.versionString == buildVersionString else { return nil }
         SparkleUpdateChecker.logger.log(.sparkle, "     Processing validated update: \(availableVersionString) (build: \(buildVersionString))")
 
         // Check if this is a pre-release
@@ -402,7 +381,6 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
         // Process based on result type
         switch result {
         case .updateFound(let appcastItem, _):
-            // Trust Sparkle - it says update is available
             SparkleUpdateChecker.logger.log(.sparkle, "  → Processing update found callback")
 
             // Apply our pre-release filtering if toggle is OFF
@@ -448,22 +426,18 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
         finish(with: nil)
     }
 
-    // MARK: - Ignored SPUUserDriver Methods
-
-    func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {}
-    func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}
-    func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
-    func showUpdateInFocus() {}
-    func showDownloadInitiated(cancellation: @escaping () -> Void) {}
-    func showDownloadDidReceiveExpectedContentLength(_ expectedContentLength: UInt64) {}
-    func showDownloadDidReceiveData(ofLength length: UInt64) {}
+    // The check phase has no installation UI. Required SPUUserDriver callbacks
+    // follow Sparkle 2.8.0's SPUUserDriver.h.
+    func showUserInitiatedUpdateCheck(cancellation _: @escaping () -> Void) {}
+    func showUpdateReleaseNotes(with _: SPUDownloadData) {}
+    func showUpdateReleaseNotesFailedToDownloadWithError(_: Error) {}
+    func showDownloadInitiated(cancellation _: @escaping () -> Void) {}
+    func showDownloadDidReceiveExpectedContentLength(_: UInt64) {}
+    func showDownloadDidReceiveData(ofLength _: UInt64) {}
     func showDownloadDidStartExtractingUpdate() {}
-    func showExtractionReceivedProgress(_ progress: Double) {}
-    func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {}
-    func showInstallingUpdate(withApplicationTerminated applicationTerminated: Bool, retryTerminatingApplication: @escaping () -> Void) {}
-    func showCanCheck(forUpdates canCheckForUpdates: Bool) {}
-    func dismissUserInitiatedUpdateCheck() {}
-    func showSendingTerminationSignal() {}
+    func showExtractionReceivedProgress(_: Double) {}
+    func showReady(toInstallAndRelaunch _: @escaping (SPUUserUpdateChoice) -> Void) {}
+    func showInstallingUpdate(withApplicationTerminated _: Bool, retryTerminatingApplication _: @escaping () -> Void) {}
     func dismissUpdateInstallation() {}
 
     // MARK: - SPUUpdaterDelegate
@@ -496,7 +470,7 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
             } else {
                 SparkleUpdateChecker.logger.log(.sparkle, "     Cached: nil (no update available)")
             }
-            return cachedBestUpdate
+            return cachedBestUpdate ?? SUAppcastItem.empty()
         }
 
         SparkleUpdateChecker.logger.log(.sparkle, "  🔍 bestValidUpdate called (call #\(bestUpdateCallCount)) - finding newest valid version")
@@ -508,28 +482,18 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
 
         SparkleUpdateChecker.logger.log(.sparkle, "     Installed: \(installedDisplayVersion) (build: \(installedBuild ?? "nil"))")
 
-        // Sort items by display version (newest first) using Version struct
-        let sortedItems = appcast.items.sorted { item1, item2 in
-            let ver1 = Version(versionNumber: item1.displayVersionString, buildNumber: nil)
-            let ver2 = Version(versionNumber: item2.displayVersionString, buildNumber: nil)
-            return ver1 > ver2  // Descending order (newest first)
-        }
+        // Version defines a partial order. Only select a strictly newer item;
+        // an unknown release or a larger build on an older release cannot win.
+        var bestVersion = Version(versionNumber: installedDisplayVersion, buildNumber: installedBuild)
+        for (index, item) in appcast.items.enumerated() {
+            let candidate = Version(versionNumber: item.displayVersionString, buildNumber: item.versionString)
+            guard candidate > bestVersion else { continue }
 
-        SparkleUpdateChecker.logger.log(.sparkle, "     Sorted items (newest → oldest):")
-        for (index, item) in sortedItems.enumerated() {
-            SparkleUpdateChecker.logger.log(.sparkle, "       \(index + 1). \(item.displayVersionString) (build: \(item.versionString))")
-        }
-
-        // Filter items for OS compatibility and pre-release requirements
-        SparkleUpdateChecker.logger.log(.sparkle, "     ")
-        SparkleUpdateChecker.logger.log(.sparkle, "     Filtering for OS compatibility and pre-release settings...")
-
-        for (index, item) in sortedItems.enumerated() {
             // Filter 1: Check OS compatibility (using cached OS version)
             if let minOS = item.minimumSystemVersion {
                 let minOSVersion = Version(versionNumber: minOS, buildNumber: nil)
 
-                if currentMacOSVersion < minOSVersion {
+                if minOSVersion.isEmpty || currentMacOSVersion < minOSVersion {
                     SparkleUpdateChecker.logger.log(.sparkle, "       ❌ Filtered #\(index + 1): Requires macOS \(minOS), current: \(currentMacOSVersion.versionNumber ?? "unknown")")
                     continue
                 }
@@ -555,67 +519,12 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
                 }
             }
 
-            // Found the newest valid candidate - now check if it's newer than installed
-            SparkleUpdateChecker.logger.log(.sparkle, "     ")
-            SparkleUpdateChecker.logger.log(.sparkle, "     🎯 Newest valid candidate: \(item.displayVersionString) (build: \(item.versionString))")
-            SparkleUpdateChecker.logger.log(.sparkle, "     Checking if newer than installed version...")
-
-            // Dual-check strategy: Check BOTH display version AND build number
-            let installedDisplayVer = Version(versionNumber: installedDisplayVersion, buildNumber: nil)
-            let availableDisplayVer = Version(versionNumber: item.displayVersionString, buildNumber: nil)
-
-            // Check #1: Display version semantic comparison
-            let displayIsNewer = availableDisplayVer > installedDisplayVer
-            SparkleUpdateChecker.logger.log(.sparkle, "       Check #1 (Display): \(installedDisplayVersion) → \(item.displayVersionString) = \(displayIsNewer ? "✅ NEWER" : "❌ not newer")")
-
-            // Check #2: Build number lexicographical comparison
-            var buildIsNewer = false
-            if let installedBuild = installedBuild {
-                let comparison = item.versionString.compare(installedBuild, options: .numeric)
-                buildIsNewer = (comparison == .orderedDescending)
-                SparkleUpdateChecker.logger.log(.sparkle, "       Check #2 (Build): \(installedBuild) → \(item.versionString) = \(buildIsNewer ? "✅ NEWER" : "❌ not newer")")
-            } else {
-                SparkleUpdateChecker.logger.log(.sparkle, "       Check #2 (Build): Skipped (no installed build number)")
-            }
-
-            // Accept if EITHER check shows update
-            if displayIsNewer || buildIsNewer {
-                SparkleUpdateChecker.logger.log(.sparkle, "       ")
-                SparkleUpdateChecker.logger.log(.sparkle, "       ✅ SELECTED: \(item.displayVersionString) (build: \(item.versionString))")
-                SparkleUpdateChecker.logger.log(.sparkle, "       Reason: \(displayIsNewer ? "Display version is newer" : "Build number is newer")")
-
-                // Cache result for subsequent calls (Sparkle calls this 3 times)
-                cachedBestUpdate = item
-                hasCachedResult = true
-                return item
-            } else {
-                SparkleUpdateChecker.logger.log(.sparkle, "       ⚠️ Candidate is not newer than installed version")
-                SparkleUpdateChecker.logger.log(.sparkle, "       No update available")
-
-                // Cache nil result for subsequent calls
-                cachedBestUpdate = nil
-                hasCachedResult = true
-                return nil
-            }
+            bestVersion = candidate
+            cachedBestUpdate = item
         }
 
-        // No valid candidate found after filtering
-        SparkleUpdateChecker.logger.log(.sparkle, "     ")
-        SparkleUpdateChecker.logger.log(.sparkle, "     ❌ No valid update found (all items filtered out)")
-
-        // Cache nil result for subsequent calls
-        cachedBestUpdate = nil
         hasCachedResult = true
-        return nil
-    }
-}
-
-// MARK: - String Extension
-
-private extension String {
-    /// Removes surrounding quotes and apostrophes from the string
-    /// Handles malformed Info.plist entries like: "https://example.com" or 'https://example.com'
-    var unquoted: String {
-        return trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+        // nil hands selection back to Sparkle, which could undo our filtering.
+        return cachedBestUpdate ?? SUAppcastItem.empty()
     }
 }

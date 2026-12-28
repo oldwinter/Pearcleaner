@@ -3,7 +3,8 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 9/2/25.
-//
+//  Adapted from eonist/FileWatcher. Copyright (c) 2019 eonist.
+//  Modified by oldwinter to restore attribution. See THIRD-PARTY-NOTICES.txt (MIT).
 
 import Cocoa
 import Foundation

@@ -3,6 +3,9 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 10/13/25.
+//  Download queue observers adapted from mas-cli DownloadQueueObserver.swift.
+//  Copyright © 2015 mas-cli. All rights reserved.
+//  Modified by oldwinter to clarify attribution. See THIRD-PARTY-NOTICES.txt (MIT).
 //
 
 import Foundation

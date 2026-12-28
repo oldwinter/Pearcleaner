@@ -1,4 +1,4 @@
-//  Modified by oldwinter for the unofficial build to prevent replacement by the upstream cask.
+//  Modified by oldwinter to block replacement by the upstream cask and skip unknown revision bases.
 //
 //  HomebrewController.swift
 //  Pearcleaner
@@ -177,7 +177,8 @@ struct PkgVersion: Comparable {
         let lhsVer = Version(versionNumber: lhs.version, buildNumber: nil)
         let rhsVer = Version(versionNumber: rhs.version, buildNumber: nil)
 
-        // If versions differ, use version comparison
+        // Unknown base versions cannot be ordered by the revision alone.
+        guard !lhsVer.isEmpty, !rhsVer.isEmpty else { return false }
         if lhsVer != rhsVer {
             return lhsVer < rhsVer
         }
