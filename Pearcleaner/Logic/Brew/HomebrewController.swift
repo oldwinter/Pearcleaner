@@ -8,6 +8,7 @@
 //
 
 // Modified in this fork: preserve package identity and check exit status for upgrades, pins and uninstalls.
+// Modified by oldwinter to read and verify separate cask and formula pins.
 
 import Foundation
 import AlinFoundation
@@ -692,9 +693,7 @@ class HomebrewController: ObservableObject {
             return nil
         }
 
-        // Check if pinned (pin file exists)
-        let pinPath = "\(brewPrefix)/var/homebrew/pinned/\(name)"
-        let isPinned = FileManager.default.fileExists(atPath: pinPath)
+        let isPinned = self.isPinned(HomebrewPackageID(name: name, isCask: false))
 
         // Use the receipt for tap identity and installation flags.
         // For version: ALWAYS use directory name (includes revision suffix like "2.14.1_1")
@@ -785,8 +784,7 @@ class HomebrewController: ObservableObject {
         // Strip revision suffix from version (e.g., "3.3.14_1" -> "3.3.14")
         let cleanedVersion = finalVersion.stripBrewRevisionSuffix()
 
-        // Casks don't support pinning
-        let isPinned = false
+        let isPinned = self.isPinned(HomebrewPackageID(name: name, isCask: true))
 
         // Read displayName and description from the cask file (.rb or .json)
         var displayName: String? = nil
@@ -809,6 +807,15 @@ class HomebrewController: ObservableObject {
         let receiptPath = "\(caskroomPath)/.metadata/INSTALL_RECEIPT.json"
         let receipt = try? HomebrewReceipt(data: Data(contentsOf: URL(fileURLWithPath: receiptPath)))
         return (name, displayName, desc, cleanedVersion, isPinned, receipt?.tap, receipt?.path)
+    }
+
+    func isPinned(_ package: HomebrewPackageID) -> Bool {
+        let directory = package.isCask ? "pinned_casks" : "pinned"
+        let path = "\(brewPrefix)/var/homebrew/\(directory)/\(package.name)"
+        let files = FileManager.default
+        // Homebrew's FormulaPin tests the link itself. A cask pin must also resolve.
+        guard (try? files.destinationOfSymbolicLink(atPath: path)) != nil else { return false }
+        return !package.isCask || files.fileExists(atPath: path)
     }
 
     // MARK: - Search
@@ -1119,7 +1126,7 @@ class HomebrewController: ObservableObject {
 
     // The public cask replaces Pearcleaner.app with an upstream build.
     func checkPackageTarget(_ id: HomebrewPackageID) throws {
-        if id.isCask && id.name.lowercased() == "pearcleaner" {
+        if id.isProtectedCask {
             throw HomebrewError.commandFailed("This cask manages the original Pearcleaner and may overwrite or remove this build.")
         }
     }
@@ -1210,16 +1217,15 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    func uninstallPackage(_ package: HomebrewPackageID, ignoreDependencies: Bool = false) async throws {
+    func uninstallPackage(_ package: HomebrewPackageID, ignoreDependencies: Bool = false, pinSupport: HomebrewPinSupport) async throws {
         try checkPackageTarget(package)
         let name = package.fullName
         logger.log(.homebrew, "🗑️ Uninstalling package: \(name)")
 
         // Check if pinned and unpin automatically (user is choosing to uninstall, pin doesn't matter)
-        let pinPath = "\(brewPrefix)/var/homebrew/pinned/\(package.name)"
-        if !package.isCask && FileManager.default.fileExists(atPath: pinPath) {
+        if !package.isCask && isPinned(package) {
             logger.log(.homebrew, "📌 Package is pinned, unpinning before uninstall...")
-            try await unpinPackage(name: name)
+            try await setPinned(false, for: package, using: pinSupport)
         }
 
         var arguments = ["uninstall", package.kindFlag, name]
@@ -1249,32 +1255,29 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    func pinPackage(name: String) async throws {
-        let arguments = ["pin", name]
+    func setPinned(_ pinned: Bool, for package: HomebrewPackageID, using support: HomebrewPinSupport) async throws {
+        try checkPackageTarget(package)
+        guard let arguments = support.arguments(pinned, for: package) else { throw CancellationError() }
         let result = try await runBrewCommand(arguments, requireSuccess: true)
-
-        if !result.error.isEmpty && result.error.contains("Error") {
-            throw HomebrewError.commandFailed(result.error)
-        }
-    }
-
-    func unpinPackage(name: String) async throws {
-        let arguments = ["unpin", name]
-        let result = try await runBrewCommand(arguments, requireSuccess: true)
-
-        if !result.error.isEmpty && result.error.contains("Error") {
-            throw HomebrewError.commandFailed(result.error)
+        // Homebrew can warn and return zero without creating a pin.
+        guard !result.error.contains("Error"), isPinned(package) == pinned else {
+            throw HomebrewError.commandFailed("brew \(arguments.joined(separator: " "))\n\(result.error)")
         }
     }
 
     func upgradePackage(_ package: HomebrewPackageID) async throws {
         try checkPackageTarget(package)
+        // Recheck queued items and callers outside the Homebrew view against disk.
+        guard !isPinned(package) else {
+            throw HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(package.fullName)")
+        }
         let arguments = package.upgradeArguments
         let command = "brew " + arguments.joined(separator: " ")
         logger.log(.homebrew, "⬆️ Running \(command)")
 
         do {
-            _ = try await runBrewCommand(arguments, requireSuccess: true)
+            let result = try await runBrewCommand(arguments, requireSuccess: true)
+            if result.error.contains("Error:") { throw HomebrewError.commandFailed(result.error) }
             logger.log(.homebrew, "✓ Completed \(command)")
         } catch {
             logger.log(.homebrew, "❌ \(command) failed: \(error.localizedDescription)")

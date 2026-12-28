@@ -6,6 +6,7 @@
 //
 
 // Modified in this fork: coordinate scans, pin changes, upgrades and uninstall confirmations by installation.
+// Modified by oldwinter to distinguish typed cask pins from legacy formula pins.
 
 import Foundation
 
@@ -36,6 +37,34 @@ struct HomebrewPackageID: Hashable {
     var fullName: String { tap.map { "\($0)/\(name)" } ?? name }
     var kindFlag: String { isCask ? "--cask" : "--formula" }
     var upgradeArguments: [String] { ["upgrade", kindFlag, fullName] }
+    var isProtectedCask: Bool { isCask && name.lowercased() == "pearcleaner" }
+}
+
+/// Homebrew 5.1.12 introduced both pin switches (Homebrew/brew#22276).
+/// Use the version already loaded by HomebrewView, never probe per package.
+enum HomebrewPinSupport {
+    case unknown, formulaOnly, typed
+
+    init(_ version: String) {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = parts.compactMap { Int($0) }
+        guard numbers.count == 3, numbers.map(String.init).joined(separator: ".") == version,
+              numbers.allSatisfy({ $0 >= 0 }) else {
+            self = .unknown
+            return
+        }
+        self = numbers.lexicographicallyPrecedes([5, 1, 12]) ? .formulaOnly : .typed
+    }
+
+    func allows(_ id: HomebrewPackageID) -> Bool {
+        !id.isProtectedCask && (self == .typed || (self == .formulaOnly && !id.isCask))
+    }
+
+    func arguments(_ pinned: Bool, for id: HomebrewPackageID) -> [String]? {
+        guard allows(id) else { return nil }
+        let action = pinned ? "pin" : "unpin"
+        return self == .typed ? [action, id.kindFlag, id.fullName] : [action, id.fullName]
+    }
 }
 
 /// Receipt fields shared by Cellar formulae and Caskroom casks.

@@ -6,6 +6,7 @@
 //
 
 // Modified in this fork: coordinate scans and package operations, including confirmed uninstall attempts.
+// Modified by oldwinter to share cask pin state and protect pinned packages during updates.
 
 import Foundation
 import AlinFoundation
@@ -53,7 +54,10 @@ class HomebrewManager: ObservableObject {
 
     @Published var availableTaps: [HomebrewTapInfo] = []
     @Published var isLoadingTaps: Bool = false
-    @Published var brewVersion: String = ""
+    @Published var brewVersion: String = "" {
+        didSet { pinSupport = HomebrewPinSupport(brewVersion) }
+    }
+    private(set) var pinSupport = HomebrewPinSupport.unknown
     @Published var latestBrewVersion: String = ""
     @Published var updateAvailable: Bool = false
     @Published var cacheSize: Int64 = 0 // Swift-calculated cache size (instant)
@@ -86,71 +90,101 @@ class HomebrewManager: ObservableObject {
     }
 
     func setPinned(_ pinned: Bool, for id: HomebrewPackageID) async throws {
-        try await startPinChange(pinned, for: id)?.value
+        guard let task = startPinChange(pinned, for: id) else { throw CancellationError() }
+        try await task.value
     }
 
     // Reserve the row before returning from the button action. Update All can
     // run in the same turn, before the task starts or SwiftUI redraws.
     @discardableResult
     func startPinChange(_ pinned: Bool, for id: HomebrewPackageID) -> Task<Void, Error>? {
-        guard !id.isCask, installedPackage(for: id) != nil,
+        let support = pinSupport
+        guard support.allows(id), installedPackage(for: id) != nil,
               upgrades.startCommand(id, upgrading: false) else { return nil }
         return Task {
             defer { upgrades.endCommand(id) }
-            do {
-                try await writePin(pinned, for: id)
-            } catch {
-                printOS("Failed to toggle pin for \(id.fullName): \(error)")
-                throw error
-            }
+            try await writePin(pinned, for: id, using: support)
         }
     }
 
     // Manual changes and temporary unpin/restore share the same disk merge policy.
-    private func writePin(_ pinned: Bool, for id: HomebrewPackageID) async throws {
+    private func writePin(_ pinned: Bool, for id: HomebrewPackageID, using support: HomebrewPinSupport) async throws {
         try upgrades.checkInstallation(id)
-        if pinned {
-            try await HomebrewController.shared.pinPackage(name: id.fullName)
-        } else {
-            try await HomebrewController.shared.unpinPackage(name: id.fullName)
+        do {
+            try await HomebrewController.shared.setPinned(pinned, for: id, using: support)
+        } catch {
+            // A failed or interrupted command can still have changed the link.
+            try publishPin(HomebrewController.shared.isPinned(id), for: id)
+            throw error
         }
+        try publishPin(pinned, for: id)
+    }
 
+    private func publishPin(_ pinned: Bool, for id: HomebrewPackageID) throws {
         // A removal followed by a reinstall can reuse the same package ID.
         try upgrades.checkInstallation(id)
-        guard let index = installedFormulae.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
+        let list = id.isCask ? \HomebrewManager.installedCasks : \HomebrewManager.installedFormulae
+        guard let index = self[keyPath: list].firstIndex(where: { $0.id == id }) else { throw CancellationError() }
         refreshes.recordPin(pinned, for: id)
-        installedFormulae[index].isPinned = pinned
+        self[keyPath: list][index].isPinned = pinned
+    }
+
+    func canUpgradeInBatch(_ id: HomebrewPackageID) -> Bool {
+        !upgrades.isBusy(id) && installedPackage(for: id)?.isPinned == false
+    }
+
+    func beginBatchUpgrade(_ ids: [HomebrewPackageID]) -> [HomebrewPackageID] {
+        let eligible = ids.filter(canUpgradeInBatch)
+        return upgrades.begin(eligible, outdated: outdatedPackagesMap)
+    }
+
+    struct PinRestoreError: LocalizedError {
+        let id: HomebrewPackageID
+        let upgradeError: Error?
+        let pinError: Error
+
+        var errorDescription: String? {
+            let pin = "\(String(localized: "Pin version")) — \(id.fullName)\n\(pinError.localizedDescription)"
+            return [upgradeError?.localizedDescription, pin].compactMap { $0 }.joined(separator: "\n")
+        }
     }
 
     func upgradePackage(_ id: HomebrewPackageID, temporarilyUnpin: Bool = false) async throws {
-        guard let package = installedPackage(for: id), upgrades.startCommand(id, upgrading: true) else {
+        // Only an explicit single update may lift a pin. Keep its command syntax
+        // stable even if the maintenance view reloads the version mid-upgrade.
+        let support = pinSupport
+        guard let package = installedPackage(for: id),
+              !package.isPinned || (temporarilyUnpin && support.allows(id)),
+              upgrades.startCommand(id, upgrading: true) else {
             throw CancellationError()
         }
         defer { upgrades.endCommand(id) }
-        let wasPinned = temporarilyUnpin && !id.isCask && package.isPinned
-        if wasPinned {
-            try await writePin(false, for: id)
-        }
 
+        var upgradeError: Error?
         do {
+            if package.isPinned {
+                try await writePin(false, for: id, using: support)
+            }
             try await HomebrewController.shared.upgradePackage(id)
         } catch {
-            if wasPinned { try? await writePin(true, for: id) }
-            throw error
+            upgradeError = error
         }
 
         try upgrades.checkInstallation(id)
         // Commit the upgrade before re-pinning or starting another version check.
         // A later full scan can supersede the targeted check while it is pending.
-        clearOutdatedStatus(for: id)
-        if wasPinned {
+        if upgradeError == nil { clearOutdatedStatus(for: id) }
+        // Even an interrupted unpin may already have removed the link.
+        if package.isPinned && installedPackage(for: id)?.isPinned == false {
             do {
-                try await writePin(true, for: id)
+                // Cancellation of the upgrade must not cancel the restore as well.
+                try await Task { try await writePin(true, for: id, using: support) }.value
             } catch {
                 try upgrades.checkInstallation(id)
-                printOS("Updated \(id.fullName) but could not restore its pin: \(error)")
+                throw PinRestoreError(id: id, upgradeError: upgradeError, pinError: error)
             }
         }
+        if let upgradeError { throw upgradeError }
     }
 
     func clearOutdatedStatus(for id: HomebrewPackageID) {
@@ -261,6 +295,7 @@ class HomebrewManager: ObservableObject {
         let currentFormulae = formulae.filter { refreshes.owns($0.id, scan: scan) }
             .map { refreshes.applyingPin(to: $0, scan: scan) }
         let currentCasks = casks.filter { refreshes.owns($0.id, scan: scan) }
+            .map { refreshes.applyingPin(to: $0, scan: scan) }
         if needsFormulae {
             installedFormulae = replacingPackages(in: installedFormulae, with: currentFormulae, scan: scan)
         }
@@ -418,6 +453,7 @@ class HomebrewManager: ObservableObject {
         do {
             brewVersion = try await HomebrewController.shared.getBrewVersion()
         } catch {
+            brewVersion = ""
             printOS("Error loading brew version: \(error)")
         }
     }

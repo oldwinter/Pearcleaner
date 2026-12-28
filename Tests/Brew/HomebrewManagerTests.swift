@@ -1,4 +1,5 @@
 // Modified in this fork to test overlapping commands, uninstall confirmations and installation lifetimes.
+// Modified by oldwinter to test cask pins alongside same-name formulae.
 // Run from the repository root on macOS. The temporary module supplies only Combine.
 // tmp=$(mktemp -d)
 // echo '@_exported import Combine' | swiftc -j 1 -emit-module -module-name AlinFoundation -emit-module-path "$tmp/AlinFoundation.swiftmodule" -
@@ -8,20 +9,31 @@ import Foundation
 
 @main @MainActor
 struct HomebrewManagerTests {
+    static func makeManager() -> HomebrewManager {
+        let manager = HomebrewManager()
+        manager.brewVersion = "5.1.12"
+        HomebrewController.shared.pins = [:]
+        return manager
+    }
+
     static func main() async throws {
         alarm(15) // A missed continuation must fail rather than hang the standalone test.
         let brew = HomebrewController.shared
         let formula = HomebrewPackageID(name: "vendor/tap/transmission", isCask: false)
         let cask = HomebrewPackageID(name: "transmission", isCask: true)
+        precondition(!HomebrewPinSupport.typed.allows(HomebrewPackageID(name: "Pearcleaner", isCask: true)))
+        precondition(!HomebrewPinSupport.unknown.allows(formula))
         try await checkUninstall(formula, cask)
         try await checkPinDuringScan(formula, cask)
+        try await checkPinDuringScan(cask, formula)
         try await checkCategorySnapshot(formula, cask)
         try await checkPinLifetime(formula, cask)
+        try await checkPinLifetime(cask, formula)
         try await checkUpgradePin(formula, cask)
+        try await checkUpgradePin(cask, formula)
 
         for (target, peer) in [(formula, cask), (cask, formula)] {
-            let manager = HomebrewManager()
-            brew.pinned = false
+            let manager = makeManager()
             brew.installed = [formula: "1", cask: "1"]
             brew.available = "2"
             await manager.refreshSpecificPackages([formula, cask])
@@ -39,7 +51,12 @@ struct HomebrewManagerTests {
             precondition(manager.upgrades.begin([target], outdated: manager.outdatedPackagesMap) == [target])
             brew.rejectUpgrade = false
             brew.rejectPin = true
-            try await manager.upgradePackage(target, temporarilyUnpin: true)
+            do {
+                try await manager.upgradePackage(target, temporarilyUnpin: true)
+                precondition(target == cask, "Lost the pin restoration error")
+            } catch let error as HomebrewManager.PinRestoreError {
+                precondition(target == formula && error.id == formula && error.upgradeError == nil)
+            }
             // Updating the cask leaves its same-name formula pinned.
             let expectedPin = target == cask
             precondition(manager.installedPackage(for: formula)?.isPinned == expectedPin)
@@ -67,9 +84,9 @@ struct HomebrewManagerTests {
             precondition(manager.outdatedPackagesMap[target] == .init(installed: "2", available: "3"))
             precondition(manager.outdatedPackagesMap[peer] == .init(installed: "1", available: "2"))
 
-            brew.pinned.toggle()
+            brew.pins[formula, default: false].toggle()
             await manager.refreshSpecificPackages([formula])
-            precondition(manager.installedPackage(for: formula)?.isPinned == brew.pinned)
+            precondition(manager.installedPackage(for: formula)?.isPinned == brew.isPinned(formula))
         }
         print("Homebrew uninstall, upgrade, retry, pin and overlapping refresh checks passed")
     }
@@ -78,7 +95,7 @@ struct HomebrewManagerTests {
         let brew = HomebrewController.shared
         let other = HomebrewPackageID(name: "other/tap/transmission", isCask: false)
         let ids = [formula, cask, other]
-        let manager = HomebrewManager()
+        let manager = makeManager()
         brew.installed = [formula: "1", cask: "1", other: "1"]
         await manager.refreshSpecificPackages(ids)
 
@@ -166,45 +183,45 @@ struct HomebrewManagerTests {
         precondition(Set(manager.outdatedPackagesMap.keys) == [cask, other])
     }
 
-    static func checkPinDuringScan(_ formula: HomebrewPackageID, _ cask: HomebrewPackageID) async throws {
+    static func checkPinDuringScan(_ target: HomebrewPackageID, _ peer: HomebrewPackageID) async throws {
         let brew = HomebrewController.shared
         for full in [true, false] {
             for pinned in [true, false] {
-                let manager = HomebrewManager()
-                brew.installed = [formula: "1", cask: "1"]
-                brew.pinned = pinned
+                let manager = makeManager()
+                brew.installed = [target: "1", peer: "1"]
+                brew.pins[target] = pinned
                 brew.available = "2"
-                await manager.refreshSpecificPackages([formula, cask])
-                // Hold an old formula snapshot, including while a full scan reads casks.
-                brew.pauseScanOnCasks = full
+                await manager.refreshSpecificPackages([target, peer])
+                // Hold an old target snapshot, including while a full scan reads casks.
+                brew.pauseScanOnCasks = full || target.isCask
                 brew.available = "3"
                 let scan = Task {
                     if full { await manager.loadInstalledPackages() }
-                    else { await manager.refreshSpecificPackages([formula]) }
+                    else { await manager.refreshSpecificPackages([target]) }
                 }
                 await wait { brew.scanGate != nil }
-                try await manager.setPinned(!pinned, for: formula)
+                try await manager.setPinned(!pinned, for: target)
                 if full {
                     // Finishing a newer targeted scan must not release the older scan's pin guard.
-                    await manager.refreshSpecificPackages([cask])
+                    await manager.refreshSpecificPackages([peer])
                 }
                 brew.resumeScan()
                 await scan.value
                 await wait { !manager.isLoadingPackages }
-                precondition(manager.installedPackage(for: formula)?.isPinned == !pinned, "Stale pin snapshot")
-                precondition(manager.outdatedPackagesMap[formula]?.available == "3", "Lost formula check")
-                precondition(manager.outdatedPackagesMap[cask]?.available == (full ? "3" : "2"))
+                precondition(manager.installedPackage(for: target)?.isPinned == !pinned, "Stale pin snapshot")
+                precondition(manager.outdatedPackagesMap[target]?.available == "3", "Lost target check")
+                precondition(manager.outdatedPackagesMap[peer]?.available == (full ? "3" : "2"))
 
                 // A later scan must still accept changes made outside this manager.
-                brew.pinned = pinned
-                await manager.refreshSpecificPackages([formula])
-                precondition(manager.installedPackage(for: formula)?.isPinned == pinned)
+                brew.pins[target] = pinned
+                await manager.refreshSpecificPackages([target])
+                precondition(manager.installedPackage(for: target)?.isPinned == pinned)
             }
         }
     }
 
     static func checkCategorySnapshot(_ formula: HomebrewPackageID, _ cask: HomebrewPackageID) async throws {
-        let manager = HomebrewManager()
+        let manager = makeManager()
         let brew = HomebrewController.shared
         let replacement = HomebrewPackageID(name: "other/tap/transmission", isCask: false)
         brew.installed = [formula: "1", cask: "1"]
@@ -229,65 +246,69 @@ struct HomebrewManagerTests {
         precondition(Set(manager.outdatedPackagesMap.keys) == [replacement])
     }
 
-    static func checkPinLifetime(_ formula: HomebrewPackageID, _ cask: HomebrewPackageID) async throws {
-        let manager = HomebrewManager()
+    static func checkPinLifetime(_ target: HomebrewPackageID, _ peer: HomebrewPackageID) async throws {
+        let manager = makeManager()
         let brew = HomebrewController.shared
-        brew.installed = [formula: "1", cask: "1"]
-        brew.pinned = false
-        await manager.refreshSpecificPackages([formula, cask])
+        brew.installed = [target: "1", peer: "1"]
+        await manager.refreshSpecificPackages([target, peer])
         brew.holdPin = true
-        let pin = Task { try await manager.setPinned(true, for: formula) }
+        let pin = Task { try await manager.setPinned(true, for: target) }
         await wait { brew.pinGate != nil }
-        let claims = manager.upgrades.begin([formula, cask], outdated: manager.outdatedPackagesMap)
-        precondition(claims == [cask], "Pinning must exclude only the affected upgrade")
-        manager.upgrades.finish(cask)
+        let claims = manager.beginBatchUpgrade([target, peer])
+        precondition(claims == [peer], "Pinning must exclude only the affected upgrade")
+        manager.upgrades.finish(peer)
         let count = brew.pinCalls
-        try? await manager.setPinned(true, for: formula)
+        try? await manager.setPinned(true, for: target)
         precondition(brew.pinCalls == count, "Second row started the same pin command")
 
         // The command already changed disk, but its reply belongs to the old installation.
-        manager.removeInstalledPackage(formula)
-        brew.pinned = false
-        await manager.refreshSpecificPackages([formula])
+        manager.removeInstalledPackage(target)
+        brew.pins[target] = false
+        await manager.refreshSpecificPackages([target])
         brew.pinGate?.resume()
         brew.pinGate = nil
         _ = try? await pin.value
-        precondition(manager.installedPackage(for: formula)?.isPinned == false, "Old reply affected reinstall")
+        precondition(manager.installedPackage(for: target)?.isPinned == false, "Old reply affected reinstall")
         brew.rejectPin = true
-        do { try await manager.setPinned(true, for: formula); preconditionFailure("Expected failed pin") }
+        do { try await manager.setPinned(true, for: target); preconditionFailure("Expected failed pin") }
         catch FixtureError.rejected {}
-        precondition(manager.installedPackage(for: formula)?.isPinned == false)
+        precondition(manager.installedPackage(for: target)?.isPinned == false)
         brew.rejectPin = false
-        try await manager.setPinned(true, for: formula)
-        precondition(manager.installedPackage(for: formula)?.isPinned == true)
+        try await manager.setPinned(true, for: target)
+        precondition(manager.installedPackage(for: target)?.isPinned == true)
 
         // A queued batch member also belongs only to the original installation.
-        precondition(manager.upgrades.begin([formula], outdated: manager.outdatedPackagesMap) == [formula])
-        brew.installed[formula] = nil
-        await manager.refreshSpecificPackages([formula])
-        brew.installed[formula] = "1"
-        brew.pinned = false
-        await manager.refreshSpecificPackages([formula])
-        do { try await manager.upgradePackage(formula); preconditionFailure("Batch upgraded a reinstall") }
+        precondition(manager.upgrades.begin([target], outdated: manager.outdatedPackagesMap) == [target])
+        brew.installed[target] = nil
+        await manager.refreshSpecificPackages([target])
+        brew.installed[target] = "1"
+        brew.pins[target] = false
+        await manager.refreshSpecificPackages([target])
+        do { try await manager.upgradePackage(target); preconditionFailure("Batch upgraded a reinstall") }
         catch is CancellationError {}
-        manager.upgrades.finish(formula)
-        try await manager.upgradePackage(formula)
-        precondition(brew.installed[formula] == brew.available)
+        manager.upgrades.finish(target)
+        try await manager.upgradePackage(target)
+        precondition(brew.installed[target] == brew.available)
     }
 
-    static func checkUpgradePin(_ formula: HomebrewPackageID, _ cask: HomebrewPackageID) async throws {
-        let manager = HomebrewManager()
+    static func checkUpgradePin(_ target: HomebrewPackageID, _ peer: HomebrewPackageID) async throws {
+        let manager = makeManager()
         let brew = HomebrewController.shared
-        brew.installed = [formula: "1", cask: "1"]
-        brew.pinned = true
-        await manager.refreshSpecificPackages([formula, cask])
+        brew.installed = [target: "1", peer: "1"]
+        brew.pins[target] = true
+        await manager.refreshSpecificPackages([target, peer])
+        precondition(manager.beginBatchUpgrade([target, peer, peer]) == [peer])
+        manager.upgrades.finish(peer)
+        precondition(!manager.canUpgradeInBatch(target))
+        do { try await manager.upgradePackage(target); preconditionFailure("Batch ignored a pin") }
+        catch is CancellationError {}
         brew.rejectUpgrade = true
         brew.holdUpgrade = true
-        let upgrade = Task { try await manager.upgradePackage(formula, temporarilyUnpin: true) }
+        let upgrade = Task { try await manager.upgradePackage(target, temporarilyUnpin: true) }
         await wait { brew.upgradeGate != nil }
-        precondition(!brew.pinned)
+        precondition(!brew.isPinned(target))
         let count = brew.pinCalls
-        try? await manager.setPinned(true, for: formula)
+        try? await manager.setPinned(true, for: target)
         precondition(brew.pinCalls == count, "Manual pin interfered with temporary unpin")
         brew.pauseScanOnCasks = true
         let full = Task { await manager.loadInstalledPackages() }
@@ -299,10 +320,33 @@ struct HomebrewManagerTests {
         brew.resumeScan()
         await full.value
         await wait { !manager.isLoadingPackages }
-        precondition(brew.pinned && manager.installedPackage(for: formula)?.isPinned == true)
+        precondition(brew.isPinned(target) && manager.installedPackage(for: target)?.isPinned == true)
+        brew.rejectPin = true
+        do {
+            try await manager.upgradePackage(target, temporarilyUnpin: true)
+            preconditionFailure("Both errors must be reported")
+        } catch let error as HomebrewManager.PinRestoreError {
+            precondition(error.id == target && error.upgradeError is FixtureError && error.pinError is FixtureError)
+        }
+        precondition(manager.installedPackage(for: target)?.isPinned == false && manager.outdatedPackagesMap[target] != nil)
+        brew.rejectPin = false
+        try await manager.setPinned(true, for: target)
         brew.rejectUpgrade = false
-        try await manager.upgradePackage(formula, temporarilyUnpin: true)
-        precondition(brew.pinned && manager.outdatedPackagesMap[formula] == nil)
+
+        // Cancellation and an intervening version refresh must not suppress restoration.
+        brew.holdUpgrade = true
+        let cancelled = Task { try await manager.upgradePackage(target, temporarilyUnpin: true) }
+        await wait { brew.upgradeGate != nil }
+        manager.brewVersion = ""
+        cancelled.cancel()
+        brew.upgradeGate?.resume()
+        brew.upgradeGate = nil
+        do { try await cancelled.value; preconditionFailure("Expected a cancellation") }
+        catch is CancellationError {}
+        precondition(brew.isPinned(target) && manager.outdatedPackagesMap[target] != nil)
+        manager.brewVersion = "5.1.12"
+        try await manager.upgradePackage(target, temporarilyUnpin: true)
+        precondition(brew.isPinned(target) && manager.outdatedPackagesMap[target] == nil)
     }
 
     static func wait(_ ready: () -> Bool) async {
@@ -320,7 +364,7 @@ enum FixtureError: Error { case rejected }
     static let shared = HomebrewController()
     var installed: [HomebrewPackageID: String] = [:]
     var available = "2"
-    var pinned = false
+    var pins: [HomebrewPackageID: Bool] = [:]
     var rejectPin = false
     var rejectUpgrade = false
     var pauseScanOnCasks: Bool?
@@ -334,36 +378,35 @@ enum FixtureError: Error { case rejected }
     var pending: [Set<HomebrewPackageID>: CheckedContinuation<Void, Never>] = [:]
 
     func upgradePackage(_ id: HomebrewPackageID) async throws {
-        precondition(id.isCask || !pinned)
+        precondition(!isPinned(id))
         if holdUpgrade {
             holdUpgrade = false
             await withCheckedContinuation { upgradeGate = $0 }
         }
+        try Task.checkCancellation()
         if rejectUpgrade { throw FixtureError.rejected }
         installed[id] = available
     }
 
-    func pinPackage(name: String) async throws {
-        precondition(name == "vendor/tap/transmission")
+    func isPinned(_ id: HomebrewPackageID) -> Bool { pins[id] == true }
+
+    func setPinned(_ pinned: Bool, for id: HomebrewPackageID, using support: HomebrewPinSupport) async throws {
+        try Task.checkCancellation()
+        precondition(support == .typed && id.fullName == (id.isCask ? "transmission" : "vendor/tap/transmission"))
         pinCalls += 1
-        if rejectPin { throw FixtureError.rejected }
-        pinned = true
+        if rejectPin && pinned { throw FixtureError.rejected }
+        pins[id] = pinned
         if holdPin {
             holdPin = false
             await withCheckedContinuation { pinGate = $0 }
         }
     }
 
-    func unpinPackage(name: String) async throws {
-        precondition(name == "vendor/tap/transmission" && pinned)
-        pinned = false
-    }
-
     func streamInstalledPackages(
         cask: Bool, _ found: (String, String?, String, String, Bool, String?, String?, Bool) -> Void
     ) async throws {
         for (id, version) in installed where id.isCask == cask {
-            found(id.name, nil, "", version, !cask && pinned, id.tap, nil, true)
+            found(id.name, nil, "", version, isPinned(id), id.tap, nil, true)
         }
         if pauseScanOnCasks == cask {
             pauseScanOnCasks = nil

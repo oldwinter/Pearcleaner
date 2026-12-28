@@ -6,6 +6,7 @@
 //
 
 // Modified in this fork: share uninstall, pin and upgrade state across rows for each installation.
+// Modified by oldwinter to display cask pins and reserve pinned updates for explicit actions.
 
 import SwiftUI
 import AlinFoundation
@@ -77,7 +78,7 @@ struct SearchInstallSection: View {
     }
 
     private func updateAllOutdated(packages: [HomebrewSearchResult]) {
-        let targets = brewManager.upgrades.begin(packages.map(\.id), outdated: brewManager.outdatedPackagesMap)
+        let targets = brewManager.beginBatchUpgrade(packages.map(\.id))
         guard !targets.isEmpty else { return }
 
         Task { @MainActor in
@@ -421,7 +422,7 @@ struct SearchResultRowView: View {
     }
 
     private var isPinned: Bool {
-        !isCask && installedPackage?.isPinned == true
+        installedPackage?.isPinned == true
     }
 
     private var appIcon: NSImage? {
@@ -532,6 +533,7 @@ struct SearchResultRowView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.orange)
+                .disabled(isPinned && !brewManager.pinSupport.allows(result.id))
 
                 Button("Uninstall") {
                     requestUninstall()
@@ -569,17 +571,23 @@ struct SearchResultRowView: View {
                 .help("Installed from tap: \(tap)")
         }
 
-        // Pin button (formulae only, and only if installed)
-        if !isCask && isAlreadyInstalled {
+        // Keep an existing pin visible while the Homebrew version is unknown.
+        let canPin = brewManager.pinSupport.allows(result.id)
+        if isAlreadyInstalled && (canPin || isPinned) {
             Button {
-                brewManager.startPinChange(!isPinned, for: result.id)
+                guard let change = brewManager.startPinChange(!isPinned, for: result.id) else { return }
+                Task { @MainActor in
+                    do { try await change.value }
+                    catch is CancellationError {}
+                    catch { showPackageError(error) }
+                }
             } label: {
                 Image(systemName: isPinned ? "pin.fill" : "pin")
                     .font(.system(size: 14))
                     .foregroundStyle(isPinned ? .orange : ThemeColors.shared(for: colorScheme).secondaryText)
             }
             .buttonStyle(.plain)
-            .disabled(brewManager.upgrades.isBusy(result.id))
+            .disabled(!canPin || brewManager.upgrades.isBusy(result.id))
             .help(isPinned ? "Unpin version" : "Pin version")
         }
 
@@ -790,6 +798,10 @@ struct SearchResultRowView: View {
         }
     }
 
+    private func showPackageError(_ error: Error) {
+        showCustomAlert(title: String(localized: "Error"), message: error.localizedDescription, style: .critical)
+    }
+
     private func performUpdate() {
         let id = result.id
         guard !brewManager.upgrades.begin([id], outdated: brewManager.outdatedPackagesMap).isEmpty else { return }
@@ -799,19 +811,20 @@ struct SearchResultRowView: View {
 
             do {
                 try await brewManager.upgradePackage(id, temporarilyUnpin: true)
-                await brewManager.refreshSpecificPackages([id])
-
-                // Refresh AppState.sortedApps to reflect updated version (casks only)
-                if isCask {
-                    // Flush bundle cache for the app before reloading (version changed)
-                    if let matchingApp = findAppByCask(result.name) {
-                        flushBundleCaches(for: [matchingApp])
-                    }
-
-                    await loadAndUpdateCaskApp(caskName: result.name)
-                }
+            } catch is CancellationError {
+                return
             } catch {
-                printOS("Error updating package \(result.name): \(error)")
+                showPackageError(error)
+                // The installed version still changed if only the final pin failed.
+                guard let restore = error as? HomebrewManager.PinRestoreError, restore.upgradeError == nil else { return }
+            }
+            await brewManager.refreshSpecificPackages([id])
+
+            if isCask {
+                if let matchingApp = findAppByCask(result.name) {
+                    flushBundleCaches(for: [matchingApp])
+                }
+                await loadAndUpdateCaskApp(caskName: result.name)
             }
         }
     }
@@ -1146,7 +1159,7 @@ struct CaskDetailsView: View {
     @Binding var isInstalling: Bool
     let isAlreadyInstalled: Bool
     @Binding var showInstallAlert: Bool
-    let brewManager: HomebrewManager
+    @ObservedObject var brewManager: HomebrewManager
     let colorScheme: ColorScheme
 
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
@@ -1176,6 +1189,13 @@ struct CaskDetailsView: View {
                             Text(verbatim: "v\(version)")
                                 .font(.caption)
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+
+                            let id = HomebrewPackageID(name: cask.name, isCask: true, tap: cask.tap)
+                            if brewManager.installedPackage(for: id)?.isPinned == true {
+                                Image(systemName: "pin.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
 
                             if let autoUpdates = cask.autoUpdates, autoUpdates {
                                 Text(verbatim: "(auto_updates)")
@@ -2489,7 +2509,7 @@ struct InstalledCategoryView: View {
     let onToggle: () -> Void
     let isFirst: Bool
     let onPackageSelected: (HomebrewSearchResult, Bool) -> Void
-    let brewManager: HomebrewManager
+    @ObservedObject var brewManager: HomebrewManager
     let onUpdateAll: (() -> Void)?
     let colorScheme: ColorScheme
     @Binding var showOnlyInstalledOnRequest: Bool
@@ -2575,7 +2595,7 @@ struct InstalledCategoryView: View {
                     .help("Sort by \(sortOption.rawValue)")
 
                     // Show "Update All" button if provided
-                    if let onUpdateAll, packages.contains(where: { !brewManager.upgrades.isBusy($0.id) }) {
+                    if let onUpdateAll, packages.contains(where: { brewManager.canUpgradeInBatch($0.id) }) {
                         Button {
                             onUpdateAll()
                         } label: {
@@ -2825,7 +2845,7 @@ private func handleBrewUninstallError(_ error: HomebrewError, package: HomebrewP
             style: .warning,
             onOk: {
                 brewManager.startUninstall(retry) { id in
-                    try await HomebrewController.shared.uninstallPackage(id, ignoreDependencies: true)
+                    try await HomebrewController.shared.uninstallPackage(id, ignoreDependencies: true, pinSupport: brewManager.pinSupport)
                 } completion: { outcome in
                     if case .failure(let error) = outcome {
                         printOS("Error uninstalling \(packageName) with --ignore-dependencies: \(error)")
