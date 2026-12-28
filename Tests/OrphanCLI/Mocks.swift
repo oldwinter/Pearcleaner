@@ -1,4 +1,5 @@
 // Modified in the maintenance fork to check GUI startup, settings access and scan errors.
+// Modified by oldwinter to simulate a diagnostic during JSON previews.
 // No real defaults, GUI, helper or trash.
 import SwiftUI
 
@@ -26,6 +27,9 @@ enum UserDefaults {
             precondition(domain == "com.alienator88.Pearcleaner")
             precondition(URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent ==
                          ProcessInfo.processInfo.environment["INVOKED_AS"])
+            if ProcessInfo.processInfo.environment["SETTINGS"] == "noisy" {
+                printOS("Fixture diagnostic")
+            }
             switch ProcessInfo.processInfo.environment["SETTINGS"] {
             case "no-scan", "pass-through": fatalError("Unexpected orphan scan")
             case "empty": return ["settings.folders.apps": [String]()]

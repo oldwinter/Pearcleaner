@@ -1,6 +1,7 @@
 //  Modified by oldwinter to omit the helper command, keep askpass local and
 //  identify uninstall commands that only display help in the synchronous CLI.
 // Modified in the maintenance fork: validate orphan scans and keep preview and help read-only.
+// Modified by oldwinter to add read-only JSON previews for orphan candidates.
 
 import AlinFoundation
 import ArgumentParser
@@ -84,13 +85,16 @@ struct PearCLI: ParsableCommand {
     }
 
     static func runOrphanCommandIfNeeded(_ arguments: [String]) {
-        let names = ["list-orphaned", "remove-orphaned"]
-        guard arguments.contains(where: names.contains) else { return }
+        // Also reject malformed JSON requests before the GUI can filter arguments.
+        guard arguments.contains(where: {
+            $0.hasPrefix("list-orphan") || $0.hasPrefix("remove-orphan") || $0.hasPrefix("--json")
+        }) else { return }
         do {
             var command = try parseAsRoot(arguments)
             if command is ListOrphaned || command is RemoveOrphaned {
-                // ArgumentParser normally accepts repeated flags and a bare terminator.
-                guard !arguments.contains("--"), arguments.filter({ $0 == "--dry-run" }).count <= 1 else {
+                // ArgumentParser accepts repeats, a bare terminator and empty values like --json=.
+                guard arguments.dropFirst().allSatisfy({ $0 == "--dry-run" || $0 == "--json" }),
+                      Set(arguments).count == arguments.count else {
                     throw ValidationError("Unexpected or repeated orphan command option.")
                 }
             } else if type(of: command).configuration.commandName != "help" {
@@ -133,13 +137,56 @@ struct PearCLI: ParsableCommand {
         return try searcher.reversePathsSearchCLI().sorted { $0.path < $1.path }
     }
 
+    private struct OrphanReport: Encodable {
+        struct Candidate: Encodable {
+            let path: String
+            let bytes: Int64
+        }
+
+        let schemaVersion = 1
+        let candidateCount: Int
+        let estimatedBytes: Int64
+        let candidates: [Candidate]
+    }
+
+    private static func printOrphanJSON() throws {
+        // Shared metadata utilities can print diagnostics (e.g. localizedName).
+        // Reserve stdout for the report. Never reuse a closed stderr as its copy.
+        let descriptor = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        guard dup2(STDERR_FILENO, STDOUT_FILENO) >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer {
+            fflush(stdout)
+            dup2(output.fileDescriptor, STDOUT_FILENO)
+        }
+
+        let candidates = try orphanedFiles().map {
+            OrphanReport.Candidate(path: $0.path, bytes: totalSizeOnDisk(for: $0))
+        }
+        let report = OrphanReport(candidateCount: candidates.count,
+                                  estimatedBytes: candidates.reduce(0) { $0 + $1.bytes },
+                                  candidates: candidates)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var data = try encoder.encode(report)
+        data.append(0x0A)
+        try output.write(contentsOf: data)
+    }
+
     struct ListOrphaned: ParsableCommand {
         static var configuration = CommandConfiguration(
             commandName: "list-orphaned",
             abstract: "List orphan candidates after checking installed applications and exclusions"
         )
 
+        @Flag(help: "Print a read-only JSON report with paths, count and estimated bytes.")
+        var json = false
+
         func run() throws {
+            if json { return try PearCLI.printOrphanJSON() }
             let foundPaths = try PearCLI.orphanedFiles()
             for path in foundPaths {
                 printOS(path.path)
@@ -248,7 +295,16 @@ struct PearCLI: ParsableCommand {
         @Flag(name: .long, help: "Preview paths, item count and estimated size without moving files or using the helper.")
         var dryRun = false
 
+        @Flag(help: "Print the read-only preview as JSON. Requires --dry-run.")
+        var json = false
+
         func run() throws {
+            if json {
+                guard dryRun else {
+                    throw ValidationError("remove-orphaned --json requires --dry-run. Nothing removed.")
+                }
+                return try PearCLI.printOrphanJSON()
+            }
             let foundPaths = try PearCLI.orphanedFiles()
             if dryRun {
                 print("Dry run: would move these items to Trash:")
