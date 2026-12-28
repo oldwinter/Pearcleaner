@@ -1,5 +1,6 @@
 // Added in this fork. Run via test_homebrew_process.py in this directory.
 import Foundation
+import Combine
 
 func fail(_ reason: String) -> Never {
     print(reason)
@@ -37,22 +38,73 @@ private func marked(_ name: String) -> Bool {
     FileManager.default.fileExists(atPath: home + "/" + name + ".marker")
 }
 
+// Count only this driver's pipe descriptors, without opening any files.
+private func openPipes() -> Int {
+    var info = stat()
+    return (0..<256).filter { fstat(Int32($0), &info) == 0 && info.st_mode & S_IFMT == S_IFIFO }.count
+}
+
 private let large = String(repeating: "x", count: 2 * 1024 * 1024)
 
-// The same executable stands in for both the login shell and brew. No subprocesses.
+// Keep the inherited writers open after the direct child exits. The driver
+// releases this fixture only after cancellation has returned.
+private func spawnHolder() {
+    let holder = Process()
+    holder.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    holder.arguments = ["holder", String(getppid())]
+    holder.standardOutput = FileHandle.standardOutput
+    holder.standardError = FileHandle.standardError
+    try! holder.run()
+    while !marked("holder-ready") { usleep(1_000) }
+}
+
+private func childLifetime(_ driver: pid_t) -> DispatchSourceProcess {
+    guard driver > 1 else { exit(1) }
+    let lifetime = DispatchSource.makeProcessSource(identifier: driver, eventMask: .exit, queue: .global())
+    lifetime.setEventHandler { _exit(1) }
+    lifetime.activate()
+    return lifetime
+}
+
+// All processes run this same executable. Never invoke an installed shell or Brew.
 private func child(_ action: String) {
     alarm(12)
     // Leave Foundation's child process group intact for Process.terminate().
     let parent = getppid()
-    guard parent != 1 else { exit(1) }
-    let lifetime = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .global())
-    lifetime.setEventHandler { _exit(1) }
-    lifetime.activate()
+    let lifetime = childLifetime(action == "holder" ? pid_t(CommandLine.arguments[2])! : parent)
     defer { lifetime.cancel() }
     let out = FileHandle.standardOutput
     let err = FileHandle.standardError
+    if action == "holder" {
+        mark("holder-ready")
+        while getppid() == parent { usleep(1_000) }
+        mark("parent-exited")
+        if scenario == "late-output" {
+            out.write(Data("尾🧪".utf8))
+            err.write(Data("结束".utf8))
+        } else {
+            while !marked("release-holder") { usleep(1_000) }
+        }
+        mark("holder-done")
+        return
+    }
+    if action == "env-check" {
+        let env = ProcessInfo.processInfo.environment
+        if env["SENTINEL"] == "parent", env["FROM_SHELL"] == nil,
+           env["HOME"] == env["PATH"], env["HOME"] != nil, env["SUDO_ASKPASS"] != nil {
+            print("inherited")
+        }
+        return
+    }
     if action == "-ilc" {
         check(CommandLine.arguments[2] == "/usr/bin/env")
+        switch scenario {
+        case "shell-empty": return
+        case "shell-invalid": out.write(Data([0xff])); return
+        case "shell-partial": print("FROM_SHELL=yes"); return
+        case "held-shell": spawnHolder()
+        default: break
+        }
         if scenario == "shell-cancel" {
             mark("shell")
             pause()
@@ -60,14 +112,20 @@ private func child(_ action: String) {
         if scenario == "shell" { out.write(Data((large + "\n").utf8)) }
         for (key, value) in ProcessInfo.processInfo.environment { print("\(key)=\(value)") }
         print("FROM_SHELL=yes")
+        if scenario == "shell-nonzero" { exit(2) }
         return
     }
 
+    if action == "stubborn" { signal(SIGTERM, SIG_IGN) }
     mark(action)
     let env = ProcessInfo.processInfo.environment
     check(env["SUDO_ASKPASS"]?.hasSuffix("/Contents/Resources/askpass.sh") == true)
     check((env["FROM_SHELL"] == "yes") == (scenario != "fallback"))
     switch action {
+    case "held-pipes", "live-parent", "late-output":
+        out.write(Data("head".utf8))
+        spawnHolder()
+        if action == "live-parent" { pause() }
     case "early-eof":
         out.closeFile()
         err.closeFile()
@@ -79,14 +137,18 @@ private func child(_ action: String) {
     case "stdout":
         out.write(Data(large.utf8))
     case "unicode":
-        out.write(Data("梨".utf8) + Data("🧪".utf8).prefix(2))
-        while !marked("streamed") { usleep(1_000) }
-        out.write(Data("🧪".utf8).suffix(2))
+        let scalar = Data("🧪".utf8)
+        for split in 1...3 {
+            out.write(Data("梨".utf8) + scalar.prefix(split))
+            while !marked("streamed-\(split)") { usleep(1_000) }
+            out.write(scalar.dropFirst(split))
+        }
+        out.write(Data([0xff, 0xf0, 0x9f]))
     case "nonzero":
         out.write(Data("partial".utf8))
         err.write(Data("失败".utf8))
         exit(23)
-    case "held", "second":
+    case "held", "second", "stubborn":
         while !marked("release-" + action) { usleep(1_000) }
         out.write(Data(action.utf8))
     default:
@@ -104,6 +166,11 @@ struct HomebrewProcessTests {
         while !condition() { try await Task.sleep(nanoseconds: 1_000_000) }
     }
 
+    static func expectCancelled(_ task: Task<(output: String, error: String), Error>) async throws {
+        do { _ = try await task.value; fail("Cancellation was ignored") }
+        catch is CancellationError {}
+    }
+
     static func main() async throws {
         let action = CommandLine.arguments[1]
         if action != "check" { child(action); return }
@@ -115,12 +182,17 @@ struct HomebrewProcessTests {
                 check(result.output == "梨" && result.error.isEmpty && !brew.isOperationRunning)
             }
             check(console.text == String(repeating: "梨", count: 100))
+        case "shell-empty", "shell-nonzero", "shell-invalid", "shell-partial":
+            let result = try await brew.runBrewCommand(["env-check"])
+            check(result.output == "inherited\n")
         case "pre-cancel":
+            var states: [Bool] = []
+            let token = brew.$isOperationRunning.sink { states.append($0) }
             let task = Task { try await brew.runBrewCommand(["no-launch"]) }
             task.cancel()
-            do { _ = try await task.value; fail("Pre-cancelled command succeeded") }
-            catch is CancellationError {}
-            check(!marked("no-launch"))
+            try await expectCancelled(task)
+            token.cancel()
+            check(!marked("no-launch") && states == [false])
         case "missing":
             do {
                 _ = try await brew.runBrewCommand(["absent"])
@@ -130,10 +202,55 @@ struct HomebrewProcessTests {
             }
         case "unicode":
             let task = Task { try await brew.runBrewCommand(["unicode"]) }
-            try await wait { console.text == "梨" }
-            mark("streamed")
+            for split in 1...3 {
+                let prefix = String(repeating: "梨🧪", count: split - 1)
+                try await wait { console.text == prefix + "梨" }
+                mark("streamed-\(split)")
+            }
             let result = try await task.value
-            check(result.output == "梨🧪" && console.text == result.output)
+            let invalid = String(decoding: [0xff, 0xf0, 0x9f], as: UTF8.self)
+            check(result.output == "梨🧪梨🧪梨🧪" + invalid && console.text == result.output)
+        case "held-pipes", "held-shell", "live-parent":
+            let before = openPipes()
+            let task = Task { try await brew.runBrewCommand([scenario]) }
+            try await wait { marked(scenario == "live-parent" ? "holder-ready" : "parent-exited") }
+            check(brew.isOperationRunning)
+            check(openPipes() >= before + 2)
+            if scenario == "held-pipes" { task.cancel() } else { brew.cancelOperation() }
+            try await expectCancelled(task)
+            check(!brew.isOperationRunning && !marked("holder-done"))
+            if scenario == "held-shell" { check(!marked("held-shell")) }
+            try await wait { openPipes() == before }
+            mark("release-holder")
+            try await wait { marked("holder-done") }
+        case "stop-twice", "task-then-stop", "cancel-older", "cancel-newer":
+            let first = Task { try await brew.runBrewCommand(["held"]) }
+            try await wait { marked("held") }
+            let repeatedStop = scenario == "stop-twice" || scenario == "task-then-stop"
+            let name = repeatedStop ? "stubborn" : "second"
+            let second = Task { try await brew.runBrewCommand([name]) }
+            try await wait { marked(name) }
+            if repeatedStop {
+                if scenario == "task-then-stop" { second.cancel() } else { brew.cancelOperation() }
+                brew.cancelOperation()
+                try await expectCancelled(first)
+                check(brew.isOperationRunning)
+                let short = try await brew.runBrewCommand(["short"])
+                check(short.output == "梨" && brew.isOperationRunning)
+                mark("release-stubborn")
+                try await expectCancelled(second)
+                check(marked("stubborn-done"))
+            } else {
+                let older = scenario == "cancel-older"
+                let target = older ? first : second
+                target.cancel()
+                try await expectCancelled(target)
+                check(brew.isOperationRunning)
+                let survivor = older ? "second" : "held"
+                mark("release-" + survivor)
+                let result = try await (older ? second : first).value
+                check(result.output == survivor)
+            }
         case "overlap", "task-cancel", "shell-cancel":
             let first = Task { try await brew.runBrewCommand(["held"]) }
             try await wait { marked(scenario == "shell-cancel" ? "shell" : "held") }
@@ -144,23 +261,21 @@ struct HomebrewProcessTests {
                 let short = try await brew.runBrewCommand(["short"])
                 check(short.output == "梨" && brew.isOperationRunning)
                 brew.cancelOperation()
-                brew.cancelOperation()
-                do { _ = try await second.value; fail("Stop was ignored") }
-                catch is CancellationError {}
+                try await expectCancelled(second)
                 check(brew.isOperationRunning)
                 mark("release-held")
                 let result = try await first.value
                 check(result.output == "held")
             } else {
                 first.cancel()
-                do { _ = try await first.value; fail("Cancellation was ignored") }
-                catch is CancellationError {}
+                try await expectCancelled(first)
                 if scenario == "shell-cancel" { check(!marked("held")) }
             }
         default:
             let result = try await brew.runBrewCommand([scenario])
             check(console.text == result.output)
             switch scenario {
+            case "late-output": check(result.output == "head尾🧪" && result.error == "结束")
             case "stderr": check(result.output == "梨" + large && result.error == large + "尾")
             case "stdout": check(result.output == large && result.error.isEmpty)
             case "early-eof": check(marked("early-eof-done") && result.output.isEmpty && result.error.isEmpty)

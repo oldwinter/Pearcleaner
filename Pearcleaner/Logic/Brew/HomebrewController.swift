@@ -8,6 +8,7 @@
 
 import Foundation
 import AlinFoundation
+import os
 
 enum HomebrewError: Error, LocalizedError {
     case brewNotFound
@@ -269,31 +270,59 @@ class HomebrewController: ObservableObject {
     @MainActor
     private final class BrewCommand {
         private var process: Process?
-        private var cancelled = false
+        private var readers: [DispatchIO] = []
+        private nonisolated let cancellation = OSAllocatedUnfairLock(initialState: false)
+        private var cancelled: Bool { cancellation.withLock { $0 } }
 
-        func cancel() {
-            guard !cancelled else { return }
-            cancelled = true
-            if let process, process.isRunning { process.terminate() }
+        // Task cancellation can come from any executor. Claim this command before
+        // hopping to the main actor so an immediate Stop can select the next one.
+        @discardableResult
+        nonisolated func cancel() -> Bool {
+            let firstRequest = cancellation.withLock { requested in
+                guard !requested else { return false }
+                requested = true
+                return true
+            }
+            guard firstRequest else { return false }
+            Task { @MainActor in
+                if let process, process.isRunning {
+                    process.terminate()
+                } else {
+                    stopReading()
+                }
+            }
+            return true
+        }
+
+        private func stopReading() {
+            for reader in readers { reader.close(flags: .stop) }
+            readers.removeAll()
         }
 
         func run(_ process: Process, stream: Bool) async throws -> (Data, Data) {
             guard !cancelled else { throw CancellationError() }
             try Task.checkCancellation()
             self.process = process
-            defer { self.process = nil }
+            defer {
+                self.process = nil
+                // A cancelled stream consumer can finish before its channel.
+                stopReading()
+            }
 
             let output = Pipe()
             let errors = Pipe()
             process.standardOutput = output
             process.standardError = errors
-            async let stdout = Self.read(output.fileHandleForReading, stream: stream)
-            async let stderr = Self.read(errors.fileHandleForReading, stream: false)
+            let outputChunks = chunks(from: output.fileHandleForReading)
+            let errorChunks = chunks(from: errors.fileHandleForReading)
+            async let stdout = Self.read(outputChunks, stream: stream)
+            async let stderr = Self.read(errorChunks, stream: false)
 
             // Register before launch, even for commands that exit immediately.
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
                 process.terminationHandler = { _ in done.resume() }
                 do {
+                    try Task.checkCancellation()
                     try process.run()
                 } catch {
                     process.terminationHandler = nil
@@ -304,20 +333,44 @@ class HomebrewController: ObservableObject {
                 }
             }
 
-            let result = await (stdout, stderr)
+            // A descendant can retain a pipe after the direct child is gone.
+            // Only an explicit cancellation may discard that trailing output.
+            self.process = nil
+            if cancelled || Task.isCancelled { stopReading() }
+            let result = try await (stdout, stderr)
             guard !cancelled else { throw CancellationError() }
             try Task.checkCancellation()
             return result
         }
 
-        nonisolated private static func read(_ handle: FileHandle, stream: Bool) async -> Data {
+        private func chunks(from handle: FileHandle) -> AsyncThrowingStream<Data, Error> {
+            let (stream, sink) = AsyncThrowingStream<Data, Error>.makeStream()
+            let channel = DispatchIO(type: .stream, fileDescriptor: handle.fileDescriptor, queue: .global()) { _ in
+                try? handle.close()
+                sink.finish()
+            }
+            readers.append(channel)
+            channel.setLimit(lowWater: 1)
+            channel.read(offset: 0, length: Int.max, queue: .global()) { done, bytes, code in
+                if let bytes, !bytes.isEmpty { sink.yield(Data(bytes)) }
+                if done {
+                    if code != 0 && code != ECANCELED {
+                        sink.finish(throwing: POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO))
+                    }
+                    channel.close()
+                }
+            }
+            return stream
+        }
+
+        nonisolated private static func read(
+            _ chunks: AsyncThrowingStream<Data, Error>, stream: Bool
+        ) async throws -> Data {
             var data = Data()
             var printed = 0
+            var iterator = chunks.makeAsyncIterator()
             while true {
-                // availableData can block until the next write. Keep it off the Swift executor.
-                let chunk = await withCheckedContinuation { done in
-                    DispatchQueue.global().async { done.resume(returning: handle.availableData) }
-                }
+                let chunk = try await iterator.next() ?? Data()
                 data.append(chunk)
                 if stream && printed < data.count {
                     var end = data.count
@@ -359,14 +412,25 @@ class HomebrewController: ObservableObject {
             shell.environment = invocation.environment
 
             var environment = info.environment
-            if let (data, _) = try? await command.run(shell, stream: false) {
-                environment = info.parseEnvOutput(data)
+            do {
+                let (data, _) = try await command.run(shell, stream: false)
+                if shell.terminationStatus == 0 && !data.contains(0) {
+                    let parsed = info.parseEnvOutput(data)
+                    // A login banner or partial dump alone is not a usable environment.
+                    if parsed["HOME"]?.isEmpty == false, parsed["PATH"]?.isEmpty == false, parsed[""] == nil {
+                        environment = parsed
+                    }
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // A failed login shell should not prevent Brew from using the parent environment.
             }
             environment["SUDO_ASKPASS"] = "\(Bundle.main.bundlePath)/Contents/Resources/askpass.sh"
             process.environment = environment
             return try await command.run(process, stream: true)
         } onCancel: {
-            Task { @MainActor in command.cancel() }
+            command.cancel()
         }
     }
 
@@ -416,7 +480,8 @@ class HomebrewController: ObservableObject {
 
     func runBrewCommand(_ arguments: [String]) async throws -> (output: String, error: String) {
         // Mark operation as running - explicitly trigger SwiftUI update
-        let command = await MainActor.run {
+        let command = try await MainActor.run {
+            try Task.checkCancellation()
             let command = BrewCommand()
             runningCommands.append(command)
             isOperationRunning = true
@@ -434,9 +499,11 @@ class HomebrewController: ObservableObject {
         return (output, error)
     }
 
-    /// Cancel the currently running Homebrew operation
+    /// Each Stop targets the latest operation still accepting a cancellation request.
     @MainActor func cancelOperation() {
-        runningCommands.last?.cancel()
+        for command in runningCommands.reversed() {
+            if command.cancel() { return }
+        }
     }
 
     // MARK: - Package Loading
