@@ -123,6 +123,8 @@ struct SparkleChecks {
             try PropertyListEncoder().encode(info).write(to: plist, options: .atomic)
         }
         try writeInstalled("1.0", "100")
+        guard let bundle = Bundle(url: path) else { throw CocoaError(.fileReadCorruptFile) }
+        _ = bundle.infoDictionary // Prime the cache before replacing the plist on disk.
         let sample = AppInfo(path: path, appVersion: "1.0", appBuildNumber: "100")
         func installDriver(_ item: SUAppcastItem?, app: AppInfo? = nil, prereleases: Bool = false,
                            completion: @escaping (Bool, Error?) -> Void = { _, _ in }) -> SparkleUpdateDriver {
@@ -133,7 +135,7 @@ struct SparkleChecks {
         func checker(_ app: AppInfo? = nil, prereleases: Bool = false,
                      completion: @escaping (UpdateableApp?) -> Void = { _ in }) -> SparkleCheckerOperation {
             SparkleCheckerOperation(appInfo: app ?? sample,
-                                    bundle: .main, feedURL: URL(string: "https://example.invalid/feed")!,
+                                    bundle: bundle, feedURL: URL(string: "https://example.invalid/feed")!,
                                     includePreReleases: prereleases,
                                     currentMacOSVersion: SparkleUpdateChecker.currentMacOSVersion, completion: completion)
         }
@@ -268,16 +270,20 @@ struct SparkleChecks {
         // Keep the inventory's empty release separate from the SDK's display
         // fallback. Exercise both callbacks even if the checker rejects the item.
         func checkVersion(_ short: String?, _ build: String?, _ item: SUAppcastItem, install: Bool,
-                          _ label: String) throws {
+                          inventory: AppInfo? = nil, _ label: String) throws {
             try writeInstalled(short, build)
-            let expected = short?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             #if HAS_BUNDLE_VERSION
             let info = try PropertyListDecoder().decode([String: String].self, from: Data(contentsOf: plist))
             let fields = bundleVersion(info)
-            check(fields.version == expected && fields.build == build, "\(label) inventory fields")
-            let app = AppInfo(path: path, appVersion: fields.version, appBuildNumber: fields.build)
+            let expected = short?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let trimmed = build?.trimmingCharacters(in: .whitespacesAndNewlines)
+            check(fields.version == expected && fields.build == (trimmed == "" ? nil : trimmed), "\(label) inventory fields")
+            let app = inventory ?? AppInfo(path: path, appVersion: fields.version, appBuildNumber: fields.build)
             #else
-            let app = AppInfo(path: path, appVersion: expected, appBuildNumber: build)
+            // The original metadata loader puts a lone build in appVersion.
+            let display = short ?? ""
+            let app = inventory ?? AppInfo(path: path, appVersion: display.isEmpty ? build ?? "" : display,
+                                           appBuildNumber: display.isEmpty ? nil : build)
             #endif
             var offer: UpdateableApp?
             let operation = checker(app) { offer = $0 }
@@ -304,10 +310,23 @@ struct SparkleChecks {
         try checkVersion("Unknown", "1024", nextBuild, install: false, "unknown release")
         try checkVersion(nil, "1024", SUAppcastItem("2026.1", "500"), install: false, "lower separate build")
         try checkVersion(nil, "1024", SUAppcastItem("2026.1", "1025"), install: false, "ambiguous release")
+        let legacy = AppInfo(path: path, appVersion: "1024", appBuildNumber: nil)
+        try checkVersion(nil, "1024", SUAppcastItem("2026.1", "1025"), install: false,
+                         inventory: legacy, "cached build in release field")
+        let masked = SUAppcast(items: [SUAppcastItem("2026.1", "500"), nextBuild])
+        let legacyCheck = checker(legacy)
+        check(legacyCheck.bestValidUpdate(in: masked, for: updater) === nextBuild &&
+              legacyCheck.offer(nextBuild)?.appcastItem === nextBuild, "older build masked the actual upgrade")
         let buildOnly = AppInfo(path: path, appVersion: "", appBuildNumber: "1024")
         let newest = SUAppcastItem(nil, "1026")
         let versions = SUAppcast(items: [nextBuild, SUAppcastItem("2026.1", "3000"), newest])
         check(checker(buildOnly).bestValidUpdate(in: versions, for: updater) === newest, "rank comparable builds only")
+        for build: String? in [nil, "", " \t\n"] {
+            try checkVersion("1.0", build, major, install: false, "unavailable build \(String(describing: build))")
+        }
+        try checkVersion("2.0", "200", minor, install: false, inventory: sample, "stale lower inventory")
+        let ahead = AppInfo(path: path, appVersion: "2.0", appBuildNumber: "200")
+        try checkVersion("1.0", "100", minor, install: true, inventory: ahead, "stale higher inventory")
         checkOffer([SUAppcastItem("1.2", "100"), minor], expected: minor, "unchanged build must not hide an upgrade")
         for display in ["1.0", "1.1", "0.9"] {
             try checkVersion("1.0", "1024", SUAppcastItem(display, "1025"), install: display != "0.9",
@@ -318,8 +337,13 @@ struct SparkleChecks {
         // Sparkle can ask again with other filters, including major upgrades.
         let first = checker()
         check(first.bestValidUpdate(in: regular, for: updater) === empty, "must explicitly reject current version")
+        try writeInstalled("2.0", "200")
         check(first.bestValidUpdate(in: mixed, for: updater) === major, "empty first pass lost major upgrade")
         check(first.offer(major)?.availableBuildNumber == "200", "missing major upgrade callback")
+        check(checker().bestValidUpdate(in: mixed, for: updater) === empty, "next check reused a stale snapshot")
+        checkCallback(major, major, live: major, "updated between check and install")
+        checkCallback(major, major, "updated between check and resume")
+        try writeInstalled("1.0", "100")
 
         let next = checker()
         check(next.bestValidUpdate(in: SUAppcast(items: [minor]), for: updater) === minor, "normal release")
@@ -335,7 +359,9 @@ struct SparkleChecks {
               "build, channel, prerelease or downgrade")
         check(stable.offer(beta) == nil && stable.offer(preview) == nil, "rejected callback")
         let unknown = AppInfo(path: path, appVersion: "Unknown", appBuildNumber: "100")
+        try writeInstalled("Unknown", "100")
         check(checker(unknown).bestValidUpdate(in: mixed, for: updater) === empty, "unknown installed release")
+        try writeInstalled("1.0", "100")
         let tooOld = SUAppcastItem("4.0", "400")
         tooOld.maximumOperatingSystemVersionIsOK = false
         let tooNew = SUAppcastItem("5.0", "500", minimum: "14")

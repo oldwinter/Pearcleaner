@@ -48,7 +48,8 @@ updater="$logic/AppsUpdater"
     sed -n '/^enum UpdateSource:/,/^}$/p
             /^enum UpdateStatus:/,/^}$/p
             /^struct UpdateableApp:/,/^}$/p' "$updater/Models.swift"
-    sed -n '/^extension SUAppcastItem {/,/^}$/p
+    sed -n '/^extension Version {/,/^}$/p
+            /^extension SUAppcastItem {/,/^}$/p
             /^private enum SparkleUpdateResult {/,/^}$/p
             /^private class SparkleCheckerOperation:/,/^    }$/p
             /^    private func finish(/,/^    }$/p

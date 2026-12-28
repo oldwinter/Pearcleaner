@@ -1,4 +1,4 @@
-// Modified by oldwinter to share Sparkle version and OS checks across update and install callbacks.
+// Modified by oldwinter to check each Sparkle offer against the installed bundle on disk.
 //
 //  SparkleUpdateChecker.swift
 //  Pearcleaner
@@ -10,6 +10,17 @@
 
 import Foundation
 import Sparkle
+
+extension Version {
+    /// Inventory and Bundle caches can predate an update or store a lone
+    /// build as a marketing version. Read both fields from the same plist.
+    init?(sparkleBundle bundle: Bundle) {
+        guard let info = CFBundleCopyInfoDictionaryForURL(bundle.bundleURL as CFURL) as? [String: Any],
+              let build = (info["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !build.isEmpty else { return nil }
+        self.init(versionNumber: info["CFBundleShortVersionString"] as? String, buildNumber: build)
+    }
+}
 
 extension SUAppcastItem {
     /// With no local release, compare numeric builds only. Sparkle 2.8
@@ -24,10 +35,9 @@ extension SUAppcastItem {
         guard candidate > installed else { return nil }
         // Sparkle also requires a newer bundle build. Check before ranking
         // so an ineligible item cannot hide another update in this pass.
-        if let current = installed.buildNumber?.trimmingCharacters(in: .whitespacesAndNewlines), !current.isEmpty,
-           SUStandardVersionComparator.default.compareVersion(build, toVersion: current) != .orderedDescending {
-            return nil
-        }
+        guard let current = installed.buildNumber,
+              SUStandardVersionComparator.default.compareVersion(build, toVersion: current) == .orderedDescending
+        else { return nil }
         return candidate
     }
 
@@ -185,6 +195,7 @@ class SparkleUpdateChecker {
 private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelegate {
     private let appInfo: AppInfo
     private let bundle: Bundle
+    private let installedVersion: Version?
     private let feedURL: URL
     private let includePreReleases: Bool
     private let currentMacOSVersion: Version
@@ -198,6 +209,8 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
     init(appInfo: AppInfo, bundle: Bundle, feedURL: URL, includePreReleases: Bool, currentMacOSVersion: Version, completion: @escaping (UpdateableApp?) -> Void) {
         self.appInfo = appInfo
         self.bundle = bundle
+        // All filtered passes in this check use the same snapshot.
+        self.installedVersion = Version(sparkleBundle: bundle)
         self.feedURL = feedURL
         self.includePreReleases = includePreReleases
         self.currentMacOSVersion = currentMacOSVersion
@@ -206,11 +219,15 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
     }
 
     func start() {
+        guard let installedVersion else {
+            finish(with: nil)
+            return
+        }
         // Log what we're passing to Sparkle for diagnostics
         SparkleUpdateChecker.logger.log(.sparkle, "  🔍 Creating SPUUpdater:")
         SparkleUpdateChecker.logger.log(.sparkle, "     Bundle path: \(bundle.bundlePath)")
-        SparkleUpdateChecker.logger.log(.sparkle, "     CFBundleVersion: \(bundle.infoDictionary?["CFBundleVersion"] as? String ?? "nil")")
-        SparkleUpdateChecker.logger.log(.sparkle, "     CFBundleShortVersionString: \(bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "nil")")
+        SparkleUpdateChecker.logger.log(.sparkle, "     CFBundleVersion: \(installedVersion.buildNumber ?? "nil")")
+        SparkleUpdateChecker.logger.log(.sparkle, "     CFBundleShortVersionString: \(installedVersion.versionNumber ?? "nil")")
         SparkleUpdateChecker.logger.log(.sparkle, "     Feed URL: \(feedURL.absoluteString)")
         SparkleUpdateChecker.logger.log(.sparkle, "     Include pre-releases: \(includePreReleases)")
 
@@ -359,7 +376,7 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
         case .updateFound(let appcastItem, let state):
             SparkleUpdateChecker.logger.log(.sparkle, "  📥 CALLBACK: showUpdateFound")
             SparkleUpdateChecker.logger.log(.sparkle, "     App: \(appInfo.appName)")
-            SparkleUpdateChecker.logger.log(.sparkle, "     Installed: \(appInfo.appVersion) (build: \(appInfo.appBuildNumber ?? "unknown"))")
+            SparkleUpdateChecker.logger.log(.sparkle, "     Installed: \(installedVersion?.versionNumber ?? "unknown") (build: \(installedVersion?.buildNumber ?? "unknown"))")
             SparkleUpdateChecker.logger.log(.sparkle, "     Available: \(appcastItem.displayVersionString) (build: \(appcastItem.versionString))")
 
             if let minOS = appcastItem.minimumSystemVersion {
@@ -382,7 +399,7 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
         case .noUpdate(let reason, let latestItem):
             SparkleUpdateChecker.logger.log(.sparkle, "  📥 CALLBACK: showUpdateNotFoundWithError")
             SparkleUpdateChecker.logger.log(.sparkle, "     App: \(appInfo.appName)")
-            SparkleUpdateChecker.logger.log(.sparkle, "     Installed: \(appInfo.appVersion)")
+            SparkleUpdateChecker.logger.log(.sparkle, "     Installed: \(installedVersion?.versionNumber ?? "unknown")")
 
             if let item = latestItem {
                 SparkleUpdateChecker.logger.log(.sparkle, "     Latest: \(item.displayVersionString) (build: \(item.versionString))")
@@ -424,7 +441,7 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
             let update = createUpdate(from: appcastItem, includePreReleases: includePreReleases)
 
             if let update = update {
-                SparkleUpdateChecker.logger.log(.sparkle, "  ✅ Showing update: \(update.appInfo.appName) \(appInfo.appVersion) → \(update.availableVersion ?? "unknown")")
+                SparkleUpdateChecker.logger.log(.sparkle, "  ✅ Showing update: \(update.appInfo.appName) \(installedVersion?.versionNumber ?? "unknown") → \(update.availableVersion ?? "unknown")")
                 if update.isPreRelease {
                     SparkleUpdateChecker.logger.log(.sparkle, "     🔵 Marked as pre-release")
                 }
@@ -498,8 +515,8 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
     func bestValidUpdate(in appcast: SUAppcast, for updater: SPUUpdater) -> SUAppcastItem? {
         // SPUUpdaterDelegate 2.8.0 can supply different filters on each
         // invocation. Sparkle controls when major upgrades are eligible.
+        guard let installed = installedVersion else { return SUAppcastItem.empty() }
         var best: SUAppcastItem?
-        let installed = Version(versionNumber: appInfo.appVersion, buildNumber: appInfo.appBuildNumber)
         var bestVersion: Version?
         for item in appcast.items {
             guard !item.isDeltaUpdate, item.hasValidDownload,
