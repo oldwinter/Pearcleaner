@@ -35,7 +35,7 @@ controller="$logic/Brew/HomebrewController.swift"
     "$tests/FormulaChecks.swift" -o "$work/formulae"
 "$work/formulae" "$work" || failed=1
 
-# Compile both selection delegates and the callback-to-offer conversion.
+# Compile the check callbacks and the complete install driver.
 # No updater, user defaults, network or installation backend is linked.
 updater="$logic/AppsUpdater"
 {
@@ -50,11 +50,7 @@ updater="$logic/AppsUpdater"
             /^    func showUpdateFound(/,/^    }$/p
             /^    private func processResult(/,/^    }$/p
             /^    func allowedChannels(/,/^}$/p' "$updater/SparkleUpdateChecker.swift"
-    echo 'extension FixtureDriver {'
-    sed -n '/^    func showUpdateFound(/,/^    }$/p
-            /^    func showUpdateNotFoundWithError(/,/^    }$/p
-            /^    func bestValidUpdate(/,/^    }$/p' "$updater/SparkleUpdateDriver.swift"
-    echo '}'
+    sed -n '/^class SparkleUpdateDriver:/,/^}$/p' "$updater/SparkleUpdateDriver.swift"
     cat "$tests/SparkleChecks.swift"
 } > "$work/SparkleChecks.swift"
 "${compiler[@]}" "$work/SparkleChecks.swift" -o "$work/sparkle"

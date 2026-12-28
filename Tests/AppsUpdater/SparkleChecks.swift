@@ -2,6 +2,7 @@
 import Foundation
 
 struct AppInfo: Hashable {
+    let path: URL
     let bundleIdentifier = "org.example.fixture"
     let appName = "Fixture"
     let appVersion: String
@@ -10,7 +11,32 @@ struct AppInfo: Hashable {
 struct HomebrewPackageID: Hashable {}
 protocol SPUUserDriver {}
 protocol SPUUpdaterDelegate {}
-struct SPUUpdater {}
+enum SPUUpdateCheck { case updates, updatesInBackground }
+extension SPUUpdaterDelegate {
+    // Sparkle does nothing when a delegate omits this optional method.
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor check: SPUUpdateCheck, error: Error?) {}
+}
+struct SPUUpdater {
+    init() {}
+    init(hostBundle: Bundle, applicationBundle: Bundle, userDriver: SPUUserDriver, delegate: SPUUpdaterDelegate) {
+        fatalError("tests must not start an updater")
+    }
+    func start() throws { fatalError() }
+    func checkForUpdates() { fatalError() }
+}
+struct SPUUpdatePermissionRequest {}
+struct SUUpdatePermissionResponse {
+    let automaticUpdateChecks: Bool
+    let sendSystemProfile: Bool
+}
+struct SPUDownloadData {}
+struct SUStandardVersionComparator {
+    static let `default` = Self()
+    // All synthetic CFBundleVersion values here are decimal integers.
+    func compareVersion(_ lhs: String, toVersion rhs: String) -> ComparisonResult {
+        lhs.compare(rhs, options: .numeric)
+    }
+}
 struct SPUUserUpdateState {}
 enum SPUUserUpdateChoice { case install, dismiss }
 enum SPUNoUpdateFoundReason { case unknown }
@@ -24,6 +50,8 @@ final class SUAppcastItem {
     let versionString: String
     let channel: String?
     let minimumSystemVersion: String?
+    var maximumSystemVersion: String?
+    var isMacOsUpdate = true
     var minimumOperatingSystemVersionIsOK = true
     var maximumOperatingSystemVersionIsOK = true
     let isMajorUpgrade: Bool
@@ -46,17 +74,14 @@ final class SUAppcastItem {
 
 struct SparkleUpdateChecker {
     static let logger = Self()
+    static func feedURL(from bundle: Bundle) -> URL? { URL(string: "https://example.invalid/feed") }
     static let currentMacOSVersion = Version(versionNumber: "13.0", buildNumber: nil)
     enum Source { case sparkle }
     func log(_ source: Source, _ text: String) {}
 }
 
-struct FixtureDriver {
-    let logger = SparkleUpdateChecker.logger
-    let cachedAppcastItem: SUAppcastItem?
-    var includePreReleases = false
-    var progressCallback: (Double, UpdateStatus) -> Void = { _, _ in }
-    var completionCallback: (Bool, Error?) -> Void = { _, _ in }
+enum UpdaterDebugLogger {
+    static let shared = SparkleUpdateChecker.logger
 }
 
 struct GlobalConsoleManager {
@@ -80,15 +105,31 @@ extension SparkleCheckerOperation {
 
 @main
 struct SparkleChecks {
-    static func main() {
+    static func main() throws {
         alarm(10)
         var failures = 0
         func check(_ ok: Bool, _ message: String) {
             if !ok { print("FAIL \(message)"); failures += 1 }
         }
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
+        let plist = path.appendingPathComponent("Contents/Info.plist")
+        try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: path) }
+        func writeInstalled(_ display: String, _ build: String) throws {
+            let info = ["CFBundleIdentifier": "org.example.fixture", "CFBundlePackageType": "APPL",
+                        "CFBundleShortVersionString": display, "CFBundleVersion": build]
+            try PropertyListEncoder().encode(info).write(to: plist, options: .atomic)
+        }
+        try writeInstalled("1.0", "100")
+        func installDriver(_ item: SUAppcastItem?, prereleases: Bool = false,
+                           completion: @escaping (Bool, Error?) -> Void = { _, _ in }) -> SparkleUpdateDriver {
+            SparkleUpdateDriver(appInfo: AppInfo(path: path, appVersion: "1.0", appBuildNumber: "100"),
+                                includePreReleases: prereleases, cachedAppcastItem: item,
+                                progressCallback: { _, _ in }, completionCallback: completion)
+        }
         func checker(_ installed: String = "1.0", prereleases: Bool = false,
                      completion: @escaping (UpdateableApp?) -> Void = { _ in }) -> SparkleCheckerOperation {
-            SparkleCheckerOperation(appInfo: AppInfo(appVersion: installed, appBuildNumber: "100"),
+            SparkleCheckerOperation(appInfo: AppInfo(path: path, appVersion: installed, appBuildNumber: "100"),
                                     bundle: .main, feedURL: URL(string: "https://example.invalid/feed")!,
                                     includePreReleases: prereleases,
                                     currentMacOSVersion: SparkleUpdateChecker.currentMacOSVersion, completion: completion)
@@ -126,7 +167,7 @@ struct SparkleChecks {
                 operation.showUpdateFound(with: choice, state: SPUUserUpdateState()) { _ in }
             }
             check(choice === expected && offer?.appcastItem === expected, "\(label) check")
-            let installer = FixtureDriver(cachedAppcastItem: offer?.appcastItem)
+            let installer = installDriver(offer?.appcastItem)
             let live = select(items, using: installer.bestValidUpdate)
             check(live === expected, "\(label) install")
         }
@@ -140,7 +181,7 @@ struct SparkleChecks {
             checkOffer([malformed, fallback], expected: fallback, label)
             checkOffer([malformed, major], expected: major, "\(label) with major upgrade")
             checkOffer([malformed], expected: nil, "\(label) alone")
-            let installer = FixtureDriver(cachedAppcastItem: SUAppcastItem("1.2", "120"))
+            let installer = installDriver(SUAppcastItem("1.2", "120"))
             check(select([malformed], using: installer.bestValidUpdate) == nil, "\(label) changed after check")
         }
         checkOffer([minor, major], expected: minor, "missing minimum and regular update")
@@ -152,18 +193,70 @@ struct SparkleChecks {
         noDownload.fileURL = nil
         checkOffer([noDownload, fallback], expected: fallback, "missing download")
 
-        // A resumed callback may arrive without a fresh selection pass.
-        var resumed = FixtureDriver(cachedAppcastItem: major)
-        var choices: [SPUUserUpdateChoice] = []
-        var failuresReported = 0
-        resumed.completionCallback = { success, error in
-            if !success && error != nil { failuresReported += 1 }
+        // A resume bypasses selection entirely. A normal install supplies the
+        // freshly filtered parent, which may advertise different deltas.
+        func checkCallback(_ cached: SUAppcastItem?, _ item: SUAppcastItem, live: SUAppcastItem? = nil,
+                           prereleases: Bool = false, install: Bool = false, _ label: String) {
+            var choices: [SPUUserUpdateChoice] = []
+            var completions: [Bool] = []
+            let driver = installDriver(cached, prereleases: prereleases) { success, error in
+                check(success == (error == nil), "\(label) completion error")
+                completions.append(success)
+            }
+            if let live {
+                check(select([live], using: driver.bestValidUpdate) === live, "\(label) selection")
+            }
+            driver.showUpdateFound(with: item, state: SPUUserUpdateState()) { choices.append($0) }
+            check(choices == [install ? .install : .dismiss], "\(label) choice")
+            check(completions == (install ? [] : [false]), "\(label) initial completion")
+            if install {
+                driver.showReady { choices.append($0) }
+                check(choices == [.install, .install], "\(label) ready")
+                var acknowledged = false
+                driver.showUpdateInstalledAndRelaunched(false) { acknowledged = true }
+                check(acknowledged, "\(label) success acknowledgement")
+            } else {
+                driver.showReady { choices.append($0) }
+                check(choices == [.dismiss, .dismiss], "\(label) late ready callback")
+            }
+            driver.dismissUpdateInstallation()
+            driver.updater(updater, didFinishUpdateCycleFor: .updates, error: nil)
+            driver.updater(updater, didFinishUpdateCycleFor: .updates, error: URLError(.cancelled))
+            check(completions == [install], "\(label) single completion")
         }
-        resumed.showUpdateFound(with: notice, state: SPUUserUpdateState()) { choices.append($0) }
-        check(choices == [.dismiss] && failuresReported == 1, "information-only callback must release the queue")
-        let valid = FixtureDriver(cachedAppcastItem: major)
-        valid.showUpdateFound(with: major, state: SPUUserUpdateState()) { choices.append($0) }
-        check(choices.last == .install, "valid callback remains installable")
+        checkCallback(major, notice, "information-only callback must release the queue")
+        checkCallback(nil, major, "missing selection")
+        checkCallback(major, minor, "older staged release")
+        checkCallback(minor, major, "unrequested higher release")
+        checkCallback(major, SUAppcastItem("2.0", "201"), "different build")
+        checkCallback(major, SUAppcastItem("2.0", "200", channel: "release"), "different channel")
+        let relocated = SUAppcastItem("2.0", "200")
+        relocated.fileURL = URL(string: "https://example.invalid/another.zip")
+        checkCallback(major, relocated, "different URL")
+        checkCallback(beta, beta, "beta now disabled")
+        checkCallback(preview, preview, "prerelease display")
+        checkCallback(beta, beta, prereleases: true, install: true, "opted-in beta")
+        checkCallback(major, SUAppcastItem("2.0", "200", minimum: "15"), "stale minimum OS flag")
+        let expired = SUAppcastItem("2.0", "200")
+        expired.maximumSystemVersion = "12.9"
+        checkCallback(major, expired, "stale maximum OS flag")
+        let nonMac = SUAppcastItem("2.0", "200")
+        nonMac.isMacOsUpdate = false
+        checkCallback(major, nonMac, "non-macOS download")
+        let compatible = SUAppcastItem("2.0", "200", minimum: "13.0")
+        compatible.maximumSystemVersion = "13"
+        checkCallback(major, compatible, install: true, "compatible resumed release")
+        checkCallback(major, compatible, live: compatible, install: true, "normal major upgrade")
+        checkCallback(rebuild, rebuild, install: true, "same display newer build")
+        checkCallback(current, current, "already installed")
+        checkCallback(rebuild, rebuild, live: rebuild, install: true, "normal rebuild")
+        try writeInstalled("2.0", "200")
+        checkCallback(major, major, "target updated while queued")
+        try writeInstalled("1.0", "201")
+        checkCallback(major, major, "older build despite newer display")
+        try writeInstalled("3.0", "100")
+        checkCallback(major, major, "older display despite newer build")
+        try writeInstalled("1.0", "100")
 
         // Sparkle can ask again with other filters, including major upgrades.
         let first = checker()
@@ -194,6 +287,7 @@ struct SparkleChecks {
         for incompatible in [tooOld, tooNew, SUAppcastItem("6.0", "600", minimum: "bad")] {
             _ = stable.bestValidUpdate(in: SUAppcast(items: [incompatible]), for: updater)
             check(stable.offer(incompatible) == nil, "incompatible OS callback")
+            checkCallback(incompatible, incompatible, "incompatible OS \(incompatible.versionString)")
         }
         check(stable.offer(rebuild)?.availableBuildNumber == "101", "lost compatible rebuild")
         let optedIn = checker(prereleases: true)
@@ -206,12 +300,26 @@ struct SparkleChecks {
         delta.isDeltaUpdate = true
         delta.fileURL = URL(string: "https://example.invalid/100-200.delta")
         check(next.offer(delta) == nil, "unrelated delta with the same versions")
+        checkCallback(major, delta, "unlisted delta")
+        major.deltaUpdates = ["99": delta]
+        checkCallback(major, delta, "delta for a different installed build")
         major.deltaUpdates = ["100": delta]
         check(next.offer(delta)?.appcastItem === major, "offer must retain the top-level item for a delta")
+        checkCallback(major, delta, install: true, "resumed matching delta")
+        let refreshed = SUAppcastItem("2.0", "200", major: true)
+        checkCallback(major, delta, live: refreshed, "removed delta")
+        checkCallback(refreshed, delta, live: major, install: true, "newly listed delta")
+        refreshed.minimumOperatingSystemVersionIsOK = false
+        refreshed.deltaUpdates = ["100": delta]
+        checkCallback(refreshed, delta, "incompatible delta parent")
+        delta.maximumOperatingSystemVersionIsOK = false
+        checkCallback(major, delta, "incompatible delta")
+        delta.maximumOperatingSystemVersionIsOK = true
         check(checker().bestValidUpdate(in: SUAppcast(items: [delta, minor]), for: updater) === minor,
               "returned a delta directly")
 
-        var driver = FixtureDriver(cachedAppcastItem: major)
+        var completions: [Bool] = []
+        let driver = installDriver(major) { success, error in completions.append(!success && error != nil) }
         check(driver.bestValidUpdate(in: regular, for: updater) === empty, "installed from a stale slice")
         let fresh = SUAppcastItem("2.0", "200", major: true)
         check(driver.bestValidUpdate(in: SUAppcast(items: [fresh]), for: updater) === fresh, "must return live item")
@@ -222,15 +330,37 @@ struct SparkleChecks {
         fresh.fileURL = major.fileURL
         fresh.isInformationOnlyUpdate = true
         check(driver.bestValidUpdate(in: SUAppcast(items: [fresh]), for: updater) === empty, "information-only install")
-        var betaDriver = FixtureDriver(cachedAppcastItem: beta)
+        let betaDriver = installDriver(beta)
         check(betaDriver.bestValidUpdate(in: SUAppcast(items: [beta]), for: updater) === empty, "beta now disabled")
-        betaDriver.includePreReleases = true
-        check(betaDriver.bestValidUpdate(in: SUAppcast(items: [beta]), for: updater) === beta, "beta enabled")
-        var completed = false
+        let enabled = installDriver(beta, prereleases: true)
+        check(enabled.bestValidUpdate(in: SUAppcast(items: [beta]), for: updater) === beta, "beta enabled")
         var acknowledged = false
-        driver.completionCallback = { success, error in completed = !success && error != nil }
         driver.showUpdateNotFoundWithError(URLError(.resourceUnavailable)) { acknowledged = true }
-        check(completed && acknowledged, "unavailable selection holds the update queue")
+        driver.dismissUpdateInstallation()
+        driver.updater(updater, didFinishUpdateCycleFor: .updates, error: URLError(.resourceUnavailable))
+        check(completions == [true] && acknowledged, "unavailable selection holds the update queue")
+
+        // Sparkle 2.8.0 bypasses showUpdaterError on cancellation. Also
+        // simulate a deferral error (normally limited to silent installs).
+        for code in [4007, 4008] {
+            let error = NSError(domain: "SUSparkleErrorDomain", code: code)
+            var results: [Int] = []
+            let operation = installDriver(major) { success, failure in
+                results.append(success ? 0 : (failure as NSError?)?.code ?? -1)
+            }
+            operation.showUpdateFound(with: major, state: SPUUserUpdateState()) {
+                check($0 == .install, "valid update before authorization")
+            }
+            operation.dismissUpdateInstallation()
+            operation.updater(updater, didFinishUpdateCycleFor: .updatesInBackground, error: error)
+            operation.updater(updater, didFinishUpdateCycleFor: .updates, error: nil)
+            check(results.isEmpty, "premature completion on dismissal or unrelated cycle")
+            operation.updater(updater, didFinishUpdateCycleFor: .updates, error: error)
+            check(results == [code], "authorization \(code) did not finish")
+            var errorAcknowledged = false
+            operation.showUpdaterError(error) { errorAcknowledged = true }
+            check(errorAcknowledged && results == [code], "duplicate completion for \(code)")
+        }
         guard failures == 0 else { exit(1) }
         print("PASS Sparkle filtered selections, callbacks and install revalidation")
     }

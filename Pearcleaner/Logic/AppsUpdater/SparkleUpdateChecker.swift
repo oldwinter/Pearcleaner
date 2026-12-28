@@ -1,4 +1,4 @@
-// Modified by oldwinter to validate feeds and select downloadable releases from each filtered appcast.
+// Modified by oldwinter to validate feeds and share OS checks across update and install callbacks.
 //
 //  SparkleUpdateChecker.swift
 //  Pearcleaner
@@ -12,13 +12,24 @@ import Foundation
 import Sparkle
 
 extension SUAppcastItem {
-    /// Pearcleaner offers an install action for every result. A missing OS
-    /// requirement is fine, but an explicit one must be numeric. Sparkle
-    /// still decides which OS versions to include, including diagnostics.
+    /// Sparkle still decides which OS versions to include in diagnostic passes.
     var hasValidDownload: Bool {
-        guard !isInformationOnlyUpdate, fileURL != nil else { return false }
-        guard let minimumSystemVersion else { return true }
-        return minimumSystemVersion.wholeMatch(of: #/[0-9]+(?:\.[0-9]+)*/#) != nil
+        guard isMacOsUpdate, !isInformationOnlyUpdate, fileURL != nil else { return false }
+        return [minimumSystemVersion, maximumSystemVersion].compactMap { $0 }.allSatisfy {
+            $0.wholeMatch(of: #/[0-9]+(?:\.[0-9]+)*/#) != nil
+        }
+    }
+
+    /// A staged item can carry OS checks recorded before a system upgrade.
+    func supportsSystem(_ system: Version) -> Bool {
+        guard minimumOperatingSystemVersionIsOK, maximumOperatingSystemVersionIsOK else { return false }
+        if let minimumSystemVersion, system < Version(versionNumber: minimumSystemVersion, buildNumber: nil) {
+            return false
+        }
+        if let maximumSystemVersion, Version(versionNumber: maximumSystemVersion, buildNumber: nil) < system {
+            return false
+        }
+        return true
     }
 
     var isPreRelease: Bool {
@@ -55,7 +66,7 @@ class SparkleUpdateChecker {
     fileprivate static let logger = UpdaterDebugLogger.shared
 
     /// Cached current macOS version (computed once per session)
-    private static let currentMacOSVersion: Version = {
+    static let currentMacOSVersion: Version = {
         let osVersion = ProcessInfo.processInfo.operatingSystemVersion
         let versionString = "\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)"
         return Version(versionNumber: versionString, buildNumber: nil)
@@ -214,12 +225,8 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
 
         // Sparkle owns the OS filters and may also ask for a diagnostic
         // selection. Only expose a compatible release in the final callback.
-        guard appcastItem.minimumOperatingSystemVersionIsOK,
-              appcastItem.maximumOperatingSystemVersionIsOK else { return nil }
-        if let minOS = appcastItem.minimumSystemVersion {
-            let minimum = Version(versionNumber: minOS, buildNumber: nil)
-            guard !minimum.isEmpty, !(currentMacOSVersion < minimum) else { return nil }
-        }
+        guard appcastItem.supportsSystem(currentMacOSVersion),
+              callback.supportsSystem(currentMacOSVersion) else { return nil }
 
         let availableVersionString = appcastItem.displayVersionString
         let buildVersionString = appcastItem.versionString
