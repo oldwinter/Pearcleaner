@@ -5,6 +5,8 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
+// Modified in this fork: coordinate scans and package operations, including confirmed uninstall attempts.
+
 import Foundation
 import AlinFoundation
 
@@ -39,15 +41,17 @@ class HomebrewManager: ObservableObject {
     // Lightweight models for Browse tab Installed section (fast streaming)
     @Published var installedFormulae: [InstalledPackage] = []
     @Published var installedCasks: [InstalledPackage] = []
-    @Published var outdatedPackagesMap: [String: OutdatedVersionInfo] = [:]
-    @Published var isLoadingOutdated: Bool = false
+    @Published private(set) var outdatedPackagesMap: [HomebrewPackageID: OutdatedVersionInfo] = [:]
+    @Published var upgrades = HomebrewUpgradeState()
+    @Published private var refreshes = HomebrewRefreshState()
+    var isLoadingPackages: Bool { refreshes.isLoadingPackages }
+    var isLoadingOutdated: Bool { refreshes.isLoadingOutdated }
 
     // Organized categories for Browse tab (matches UpdateManager pattern)
     @Published var installedByCategory: [InstalledCategory: [HomebrewSearchResult]] = [:]
     @Published var availableByCategory: [AvailableCategory: [HomebrewSearchResult]] = [:]
 
     @Published var availableTaps: [HomebrewTapInfo] = []
-    @Published var isLoadingPackages: Bool = false
     @Published var isLoadingTaps: Bool = false
     @Published var brewVersion: String = ""
     @Published var latestBrewVersion: String = ""
@@ -72,25 +76,138 @@ class HomebrewManager: ObservableObject {
         return installedFormulae + installedCasks
     }
 
-    // Calculate outdated packages by comparing installed version with JWS version
     var outdatedPackages: [InstalledPackage] {
-        return allPackages.filter { package in
-            // Use brew outdated as source of truth
-            return outdatedPackagesMap.keys.contains(package.name)
+        allPackages.filter { outdatedPackagesMap[$0.id] != nil }
+    }
+
+    func installedPackage(for id: HomebrewPackageID) -> InstalledPackage? {
+        let packages = id.isCask ? installedCasks : installedFormulae
+        return packages.first { $0.id == id }
+    }
+
+    func setPinned(_ pinned: Bool, for id: HomebrewPackageID) async throws {
+        try await startPinChange(pinned, for: id)?.value
+    }
+
+    // Reserve the row before returning from the button action. Update All can
+    // run in the same turn, before the task starts or SwiftUI redraws.
+    @discardableResult
+    func startPinChange(_ pinned: Bool, for id: HomebrewPackageID) -> Task<Void, Error>? {
+        guard !id.isCask, installedPackage(for: id) != nil,
+              upgrades.startCommand(id, upgrading: false) else { return nil }
+        return Task {
+            defer { upgrades.endCommand(id) }
+            do {
+                try await writePin(pinned, for: id)
+            } catch {
+                printOS("Failed to toggle pin for \(id.fullName): \(error)")
+                throw error
+            }
         }
     }
 
-    /// Get version information for an outdated package
-    /// Returns version info or nil if not outdated
-    func getOutdatedVersions(for packageName: String) -> OutdatedVersionInfo? {
-        // Try exact name first
-        if let versions = outdatedPackagesMap[packageName] {
-            return versions
+    // Manual changes and temporary unpin/restore share the same disk merge policy.
+    private func writePin(_ pinned: Bool, for id: HomebrewPackageID) async throws {
+        try upgrades.checkInstallation(id)
+        if pinned {
+            try await HomebrewController.shared.pinPackage(name: id.fullName)
+        } else {
+            try await HomebrewController.shared.unpinPackage(name: id.fullName)
         }
 
-        // Try short name fallback (e.g., "homebrew/cask/name" -> "name")
-        let shortName = packageName.components(separatedBy: "/").last ?? packageName
-        return outdatedPackagesMap[shortName]
+        // A removal followed by a reinstall can reuse the same package ID.
+        try upgrades.checkInstallation(id)
+        guard let index = installedFormulae.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
+        refreshes.recordPin(pinned, for: id)
+        installedFormulae[index].isPinned = pinned
+    }
+
+    func upgradePackage(_ id: HomebrewPackageID, temporarilyUnpin: Bool = false) async throws {
+        guard let package = installedPackage(for: id), upgrades.startCommand(id, upgrading: true) else {
+            throw CancellationError()
+        }
+        defer { upgrades.endCommand(id) }
+        let wasPinned = temporarilyUnpin && !id.isCask && package.isPinned
+        if wasPinned {
+            try await writePin(false, for: id)
+        }
+
+        do {
+            try await HomebrewController.shared.upgradePackage(id)
+        } catch {
+            if wasPinned { try? await writePin(true, for: id) }
+            throw error
+        }
+
+        try upgrades.checkInstallation(id)
+        // Commit the upgrade before re-pinning or starting another version check.
+        // A later full scan can supersede the targeted check while it is pending.
+        clearOutdatedStatus(for: id)
+        if wasPinned {
+            do {
+                try await writePin(true, for: id)
+            } catch {
+                try upgrades.checkInstallation(id)
+                printOS("Updated \(id.fullName) but could not restore its pin: \(error)")
+            }
+        }
+    }
+
+    func clearOutdatedStatus(for id: HomebrewPackageID) {
+        refreshes.invalidate(id)
+        outdatedPackagesMap.removeValue(forKey: id)
+        installedByCategory[.outdated]?.removeAll { $0.id == id }
+    }
+
+    func prepareUninstall(_ id: HomebrewPackageID) -> HomebrewUninstallRequest? {
+        guard let package = installedPackage(for: id) else { return nil }
+        return upgrades.prepareUninstall(package)
+    }
+
+    private func matchesInstallation(_ request: HomebrewUninstallRequest) -> Bool {
+        guard let package = installedPackage(for: request.id) else { return false }
+        return package.version == request.version
+    }
+
+    // Claim synchronously on confirmation, before another row can enqueue a command.
+    // Release before presenting errors so a dependency retry needs a fresh claim.
+    @discardableResult
+    func startUninstall(
+        _ request: HomebrewUninstallRequest,
+        operation: @escaping @MainActor (HomebrewPackageID) async throws -> Void,
+        completion: @escaping @MainActor (Result<Void, Error>) -> Void
+    ) -> Task<Void, Never>? {
+        let id = request.id
+        guard matchesInstallation(request), upgrades.beginUninstall(request) else { return nil }
+        return Task {
+            @MainActor func isCurrent() -> Bool {
+                !Task.isCancelled && upgrades.isUninstalling(id) && matchesInstallation(request)
+            }
+            let result: Result<Void, Error>
+            do {
+                guard isCurrent() else { throw CancellationError() }
+                try await operation(id)
+                guard isCurrent() else { throw CancellationError() }
+                removeInstalledPackage(id)
+                result = .success(())
+            } catch {
+                // Never offer a dependency override for a replacement installation.
+                result = .failure(isCurrent() ? error : CancellationError())
+            }
+            upgrades.endCommand(id)
+            completion(result)
+        }
+    }
+
+    func removeInstalledPackage(_ id: HomebrewPackageID) {
+        upgrades.removed(id)
+        if id.isCask {
+            installedCasks.removeAll { $0.id == id }
+        } else {
+            installedFormulae.removeAll { $0.id == id }
+        }
+        clearOutdatedStatus(for: id)
+        updateInstalledCategories()
     }
 
     func refreshAll() async {
@@ -116,211 +233,85 @@ class HomebrewManager: ObservableObject {
     }
 
     func loadInstalledPackages() async {
-        isLoadingPackages = true
-        defer { isLoadingPackages = false }
+        await refreshPackages(targets: nil)
+    }
 
-        // Clear existing arrays
-        installedFormulae.removeAll()
-        installedCasks.removeAll()
+    func refreshSpecificPackages(_ ids: [HomebrewPackageID]) async {
+        guard !ids.isEmpty else { return }
+        await refreshPackages(targets: Set(ids))
+    }
 
-        // Temporary arrays to collect all packages before updating @Published properties
-        var tempFormulae: [InstalledPackage] = []
-        var tempCasks: [InstalledPackage] = []
-
+    /// Keep the previous list visible until the requested scans have succeeded.
+    private func refreshPackages(targets: Set<HomebrewPackageID>?) async {
+        let scan = refreshes.beginScan()
+        let needsFormulae = targets?.contains { !$0.isCask } ?? true
+        let needsCasks = targets?.contains { $0.isCask } ?? true
+        let formulae: [InstalledPackage]
+        let casks: [InstalledPackage]
         do {
-            // Fast scanner - reads local files directly (~70ms total)
-            // Collect formulae with installedOnRequest from INSTALL_RECEIPT.json
-            try await HomebrewController.shared.streamInstalledPackages(cask: false) { name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest in
-                let package = InstalledPackage(
-                    name: name,
-                    displayName: displayName,
-                    description: desc,
-                    version: version,
-                    isCask: false,
-                    isPinned: isPinned,
-                    tap: tap,
-                    tapRbPath: tapRbPath,
-                    installedOnRequest: installedOnRequest
-                )
-                tempFormulae.append(package)
-            }
-
-            // Collect casks (casks are always installed on request)
-            try await HomebrewController.shared.streamInstalledPackages(cask: true) { name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest in
-                let package = InstalledPackage(
-                    name: name,
-                    displayName: displayName,
-                    description: desc,
-                    version: version,
-                    isCask: true,
-                    isPinned: isPinned,
-                    tap: tap,
-                    tapRbPath: tapRbPath,
-                    installedOnRequest: installedOnRequest  // Always true for casks
-                )
-                tempCasks.append(package)
-            }
-
-            // Update @Published properties once with all packages (sorted alphabetically by display name)
-            installedFormulae = tempFormulae.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
-            installedCasks = tempCasks.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
-
-            // Mark as loaded for this session
-            hasLoadedInstalledPackages = true
-
-            // Populate installedByCategory immediately with initial data (empty outdated for now)
-            updateInstalledCategories()
-
-            // Load outdated packages using hybrid approach (don't block UI)
-            // ~3.5x faster than `brew outdated` for core packages, accurate for tap packages
-            Task {
-                await MainActor.run { isLoadingOutdated = true }
-
-                let packages = await HomebrewController.shared.getOutdatedPackagesHybrid(
-                    formulae: tempFormulae,
-                    casks: tempCasks
-                )
-
-                await MainActor.run {
-                    outdatedPackagesMap = Dictionary(uniqueKeysWithValues: packages.map {
-                        // Strip revision suffix for casks (Sparkle updates), keep for formulae (revision tracking)
-                        let installedDisplay = $0.isCask ? $0.installedVersion.stripBrewRevisionSuffix() : $0.installedVersion
-                        let availableDisplay = $0.isCask ? $0.availableVersion.stripBrewRevisionSuffix() : $0.availableVersion
-                        return ($0.name, OutdatedVersionInfo(installed: installedDisplay, available: availableDisplay))
-                    })
-                    isLoadingOutdated = false
-                    // Update categories now that we have outdated info
-                    updateInstalledCategories()
-
-                    // Print debug log report if debug logging is enabled
-                    if UserDefaults.standard.object(forKey: "settings.updater.debugLogging") as? Bool ?? true {
-                        printOS("\n" + UpdaterDebugLogger.shared.generateDebugReport())
-                    }
-                }
-            }
+            formulae = needsFormulae ? try await scanPackages(cask: false) : []
+            casks = needsCasks ? try await scanPackages(cask: true) : []
         } catch {
+            refreshes.finish(scan)
             printOS("Error loading packages: \(error)")
-        }
-    }
-
-    /// Refresh only specific packages after install/update/uninstall operations
-    /// Much faster than full loadInstalledPackages() scan - only checks specified packages
-    func refreshSpecificPackages(_ packageNames: [String]) async {
-        guard !packageNames.isEmpty else { return }
-
-        UpdaterDebugLogger.shared.log(.homebrew, "🔄 Refreshing \(packageNames.count) specific package(s): \(packageNames.joined(separator: ", "))")
-
-        isLoadingPackages = true
-        defer { isLoadingPackages = false }
-
-        for name in packageNames {
-            // Check both Cellar (formulae) and Caskroom (casks)
-            let cellarPath = "\(HomebrewController.shared.brewPrefix)/Cellar/\(name)"
-            let caskroomPath = "\(HomebrewController.shared.brewPrefix)/Caskroom/\(name)"
-
-            if FileManager.default.fileExists(atPath: cellarPath) {
-                // Formula still installed - update its info
-                UpdaterDebugLogger.shared.log(.homebrew, "  Updating formula: \(name)")
-                await refreshSinglePackage(name: name, isCask: false)
-            } else if FileManager.default.fileExists(atPath: caskroomPath) {
-                // Cask still installed - update its info
-                UpdaterDebugLogger.shared.log(.homebrew, "  Updating cask: \(name)")
-                await refreshSinglePackage(name: name, isCask: true)
-            } else {
-                // Package uninstalled - remove from lists
-                UpdaterDebugLogger.shared.log(.homebrew, "  Package removed: \(name)")
-                installedFormulae.removeAll { $0.name == name }
-                installedCasks.removeAll { $0.name == name }
-            }
+            return
         }
 
-        // Update categories with refreshed data
+        refreshes.beginCheck(scan, targets: targets)
+        let currentFormulae = formulae.filter { refreshes.owns($0.id, scan: scan) }
+            .map { refreshes.applyingPin(to: $0, scan: scan) }
+        let currentCasks = casks.filter { refreshes.owns($0.id, scan: scan) }
+        if needsFormulae {
+            installedFormulae = replacingPackages(in: installedFormulae, with: currentFormulae, scan: scan)
+        }
+        if needsCasks {
+            installedCasks = replacingPackages(in: installedCasks, with: currentCasks, scan: scan)
+        }
+
+        // Publish the accepted disk snapshot before the network check can suspend.
         updateInstalledCategories()
-
-        // Check outdated status for these specific packages only
-        await refreshOutdatedStatus(for: packageNames)
-
-        UpdaterDebugLogger.shared.log(.homebrew, "✓ Refresh complete for \(packageNames.count) package(s)")
-    }
-
-    /// Refresh a single package's information from Cellar/Caskroom
-    private func refreshSinglePackage(name: String, isCask: Bool) async {
-        do {
-            var updatedPackage: InstalledPackage?
-
-            // Stream only this specific package
-            try await HomebrewController.shared.streamInstalledPackages(cask: isCask) { pkgName, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest in
-                if pkgName == name {
-                    updatedPackage = InstalledPackage(
-                        name: pkgName,
-                        displayName: displayName,
-                        description: desc,
-                        version: version,
-                        isCask: isCask,
-                        isPinned: isPinned,
-                        tap: tap,
-                        tapRbPath: tapRbPath,
-                        installedOnRequest: installedOnRequest
-                    )
+        if targets == nil {
+            hasLoadedInstalledPackages = true
+            // Keep the initial list responsive while the version check runs.
+            Task {
+                await checkVersions(formulae: currentFormulae, casks: currentCasks, scan: scan)
+                if UserDefaults.standard.object(forKey: "settings.updater.debugLogging") as? Bool ?? true {
+                    printOS("\n" + UpdaterDebugLogger.shared.generateDebugReport())
                 }
             }
-
-            // Update the appropriate array
-            if let updated = updatedPackage {
-                if isCask {
-                    if let index = installedCasks.firstIndex(where: { $0.name == name }) {
-                        installedCasks[index] = updated
-                    } else {
-                        installedCasks.append(updated)
-                    }
-                    // Re-sort after adding/updating to maintain alphabetical order
-                    installedCasks.sort { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
-                } else {
-                    if let index = installedFormulae.firstIndex(where: { $0.name == name }) {
-                        installedFormulae[index] = updated
-                    } else {
-                        installedFormulae.append(updated)
-                    }
-                    // Re-sort after adding/updating to maintain alphabetical order
-                    installedFormulae.sort { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
-                }
-            }
-        } catch {
-            printOS("Error refreshing package \(name): \(error)")
+        } else {
+            await checkVersions(formulae: currentFormulae, casks: currentCasks, scan: scan)
         }
     }
 
-    /// Check outdated status for specific packages only (much faster than checking all)
-    private func refreshOutdatedStatus(for packageNames: [String]) async {
-        isLoadingOutdated = true
-        defer { isLoadingOutdated = false }
-
-        // Get packages to check
-        let packagesToCheck = allPackages.filter { packageNames.contains($0.name) }
-
-        // Check outdated status using hybrid approach (only for these specific packages)
-        let updatedOutdated = await HomebrewController.shared.getOutdatedPackagesHybrid(
-            formulae: packagesToCheck.filter { !$0.isCask },
-            casks: packagesToCheck.filter { $0.isCask }
-        )
-
-        // Update outdatedPackagesMap - remove old entries for these packages, add new ones if outdated
-        for name in packageNames {
-            outdatedPackagesMap.removeValue(forKey: name)
+    private func replacingPackages(in installed: [InstalledPackage], with refreshed: [InstalledPackage], scan: Int) -> [InstalledPackage] {
+        let combined = installed.filter { !refreshes.owns($0.id, scan: scan) } + refreshed
+        let current = Set(combined.map(\.id))
+        for package in installed where !current.contains(package.id) {
+            upgrades.removed(package.id)
+            outdatedPackagesMap[package.id] = nil
         }
+        return combined.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
+    }
 
-        for package in updatedOutdated {
-            // Strip revision suffix for casks (Sparkle updates), keep for formulae (revision tracking)
-            let installedDisplay = package.isCask ? package.installedVersion.stripBrewRevisionSuffix() : package.installedVersion
-            let availableDisplay = package.isCask ? package.availableVersion.stripBrewRevisionSuffix() : package.availableVersion
-            outdatedPackagesMap[package.name] = OutdatedVersionInfo(
-                installed: installedDisplay,
-                available: availableDisplay
+    private func checkVersions(formulae: [InstalledPackage], casks: [InstalledPackage], scan: Int) async {
+        defer { refreshes.finish(scan) }
+        let outdated = await HomebrewController.shared.getOutdatedPackagesHybrid(formulae: formulae, casks: casks)
+        outdatedPackagesMap = refreshes.merging(outdated, from: scan, into: outdatedPackagesMap)
+        updateInstalledCategories()
+    }
+
+    private func scanPackages(cask: Bool) async throws -> [InstalledPackage] {
+        var packages: [HomebrewPackageID: InstalledPackage] = [:]
+        try await HomebrewController.shared.streamInstalledPackages(cask: cask) { name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest in
+            let package = InstalledPackage(
+                name: name, displayName: displayName, description: desc, version: version,
+                isCask: cask, isPinned: isPinned, tap: tap, tapRbPath: tapRbPath,
+                installedOnRequest: installedOnRequest
             )
+            packages[package.id] = package
         }
-
-        // Update categories with new outdated status
-        updateInstalledCategories()
+        return Array(packages.values)
     }
 
     // Update the installedByCategory dictionary (matches UpdateManager pattern)
@@ -334,17 +325,15 @@ class HomebrewManager: ObservableObject {
         var casks: [HomebrewSearchResult] = []
 
         for result in allConverted {
-            let isCask = installedCasks.contains(where: { $0.name == result.name })
-
             // Add to type-based category
-            if isCask {
+            if result.isCask {
                 casks.append(result)
             } else {
                 formulae.append(result)
             }
 
             // Also add to Outdated if outdated
-            if isPackageOutdated(result) {
+            if outdatedPackagesMap[result.id] != nil {
                 outdated.append(result)
             }
         }
@@ -355,32 +344,16 @@ class HomebrewManager: ObservableObject {
         installedByCategory[.casks] = casks.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
     }
 
-    private func isPackageOutdated(_ result: HomebrewSearchResult) -> Bool {
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-        return outdatedPackagesMap.keys.contains(result.name) ||
-               outdatedPackagesMap.keys.contains(shortName)
-    }
-
     private func convertToSearchResult(_ package: InstalledPackage) -> HomebrewSearchResult {
-        // Look up tap info from available packages
+        let id = package.id
         let availablePackages = package.isCask ? allAvailableCasks : allAvailableFormulae
-        let shortName = package.name.components(separatedBy: "/").last ?? package.name
-
-        // Try multiple matching strategies
-        let matchingPackage = availablePackages.first(where: {
-            if $0.name == package.name { return true }
-            if $0.name == shortName { return true }
-            let availableShortName = $0.name.components(separatedBy: "/").last ?? $0.name
-            return availableShortName == shortName
-        })
-
-        let tap = package.tap
+        let matchingPackage = id.tap == nil ? availablePackages.first { $0.name == id.name } : nil
 
         // For installed casks, prefer AppInfo name over Homebrew displayName for consistent sorting
         let finalDisplayName: String? = {
             if package.isCask {
                 // Look up app in sortedApps to get actual app name
-                if let appInfo = AppState.shared.sortedApps.first(where: { $0.cask == package.name || $0.cask == shortName }) {
+                if let appInfo = AppState.shared.sortedApps.first(where: { id.matchesCask($0.cask) }) {
                     return appInfo.appName  // Use AppInfo name (e.g., "AppCleaner")
                 }
             }
@@ -390,6 +363,7 @@ class HomebrewManager: ObservableObject {
 
         return HomebrewSearchResult(
             name: package.name,
+            isCask: package.isCask,
             displayName: finalDisplayName,
             description: package.description,
             homepage: nil,
@@ -397,8 +371,8 @@ class HomebrewManager: ObservableObject {
             version: package.version,
             dependencies: nil,
             caveats: nil,
-            tap: tap,
-            fullName: nil,
+            tap: package.tap,
+            fullName: id.fullName,
             isDeprecated: false,
             deprecationReason: nil,
             deprecationDate: nil,
@@ -501,6 +475,7 @@ class HomebrewManager: ObservableObject {
             allAvailableFormulae = formulae.map { (name, displayName, description, version, _) in
                 HomebrewSearchResult(
                     name: name,
+                    isCask: false,
                     displayName: displayName,
                     description: description,
                     homepage: nil,
@@ -539,6 +514,7 @@ class HomebrewManager: ObservableObject {
             allAvailableCasks = casks.map { (name, displayName, description, version, _) in
                 HomebrewSearchResult(
                     name: name,
+                    isCask: true,
                     displayName: displayName,
                     description: description,
                     homepage: nil,

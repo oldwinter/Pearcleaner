@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 2/6/25.
+//  Modified by oldwinter to verify ownership of app data, groups and reports during uninstall.
 //
 
 import Foundation
@@ -10,16 +11,297 @@ import AppKit
 import SwiftUI
 import AlinFoundation
 
-extension String {
-    /// Strips trailing version numbers and digits from app names
-    /// "Bartender 6" → "Bartender"
-    /// "Firefox 120.0" → "Firefox"
-    func strippingTrailingDigits() -> String {
-        return self.replacingOccurrences(
-            of: #"\s+\d+(\.\d+)*\s*$"#,
-            with: "",
-            options: .regularExpression
-        ).trimmingCharacters(in: .whitespaces)
+// Discover only direct children of known app-data directories. A search root, a
+// Spotlight hit, or a helper name from AppInfo is not evidence of ownership.
+struct AppFileOwnership {
+    enum Directory {
+        case domain(Set<String>), byHost, container, group, data, vendor, crashReporter, diagnostics
+        case steamShortcut, steamGame, steamManifest
+    }
+
+    let target: URL
+    let forced: Set<String>
+    let spotlightScopes: [URL]
+    private let excluded: Set<String>
+    private let excludedNames: [String]
+    private let excludedPaths: [String]
+    private let protectedFolders: [String]
+    private let protectedRoots: Set<String>
+    private let domain: String
+    private let names: Set<String>
+    private let dataNames: Set<String>
+    private let reportIdentifiers: Set<String>
+    private let groups: Set<String>
+    private let vendor: String?
+    private let product: String?
+    private let allowsHelpers: Bool
+    private let directories: [String: Directory]
+    private static let systemNames = Set(appSupportExclusions.union(skipDeepSearch)
+        .union(["Dock", "FileProvider", "Knowledge"]).map { $0.lowercased() })
+
+    init(app: AppInfo, locations: Locations, settings: FolderSettingsManager) {
+        let parent = app.path.deletingLastPathComponent()
+        let outer = parent.deletingLastPathComponent()
+        let wrapped = app.wrapped && parent.lastPathComponent == "Wrapper" && outer.pathExtension == "app"
+        let target = (wrapped ? outer : app.path).standardizedFileURL
+        self.target = target
+
+        // Snapshot settings before dispatching the directory workers.
+        protectedFolders = (settings.folderPaths + [target.path]).map {
+            URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path.lowercased()
+        }
+        excludedPaths = settings.fileFolderPathsApps.map { $0.pearFormat() }
+        // A web app's title may be identical to an unrelated native application.
+        let names: Set<String> = app.webApp ? [] : Set([app.appName, target.deletingPathExtension().lastPathComponent]
+            .map { $0.lowercased() }.filter { $0.filter(\.isLetter).count >= 3 })
+        self.names = names
+
+        let id = app.bundleIdentifier.lowercased()
+        let components = id.components(separatedBy: ".")
+        // Accept the product in reverse-domain IDs (io.mpv, md.obsidian) or
+        // before a two-letter suffix (notion.id). A generic prefix is not a product.
+        let label = app.appName.lowercased()
+        let genericLabels = ["com", "org", "net", "edu", "gov", "mil", "int", "biz", "info", "app", "dev"]
+        let shortID = components.count == 2 && names.contains(label) && !genericLabels.contains(label) &&
+            (components[1] == label || (components[0] == label && components[1].count == 2 && components[1].allSatisfy(\.isLetter)))
+        let qualified = components.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" } }
+        let valid = qualified && (components.count >= 3 || shortID)
+        domain = valid ? id : ""
+        allowsHelpers = !app.webApp && components.count >= 3
+        vendor = valid && components.count >= 3 ? components[1] : nil
+        product = valid && components.count == 3 ? components[2] : nil
+        // A two-part ID can identify a file by its full domain, but cannot
+        // distinguish a product folder from an entire vendor's data tree.
+        dataNames = valid && !shortID && !app.steam ? names.intersection(components.suffix(1)) : []
+
+        // Both metadata and localized display names can fall back to the filename.
+        // Corroborate a report label with the product ID or the bundle's own metadata.
+        var reports: Set<String> = valid ? [id] : []
+        if valid, names.contains(label), !Self.systemNames.contains(label) {
+            let bundle = Bundle(url: app.path)
+            let declared = ["CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"].contains { key in
+                (bundle?.infoDictionary?[key] as? String)?.lowercased() == label
+            }
+            if dataNames.contains(label) || (bundle?.bundleIdentifier?.lowercased() == id && declared) {
+                reports.insert(label)
+            }
+        }
+        reportIdentifiers = reports
+
+        // Web apps can inherit the browser's shared groups. Only derive their
+        // candidates from the full web app ID, even if a host group is signed.
+        let entitlements = app.webApp ? [] : (app.entitlements ?? [])
+        var groups = Set(entitlements.map { $0.lowercased() }.filter { $0.contains(".") })
+        if valid {
+            groups.insert(id)
+            groups.insert("group." + id)
+            if let team = app.teamIdentifier?.lowercased(), !team.isEmpty {
+                groups.insert(team + "." + id)
+            }
+        }
+        self.groups = groups
+
+        // Conditions.include also contains shared vendor and product-family
+        // keywords. Only explicit paths for this exact app may add candidates.
+        let rules = valid && !app.webApp ? conditions.filter { $0.exactBundleIdentifier == id } : []
+        func paths(_ urls: [URL]) -> Set<String> {
+            Set(urls.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path })
+        }
+        forced = paths(rules.flatMap { $0.includeForce ?? [] })
+        excluded = Set(paths(rules.flatMap { $0.excludeForce ?? [] }).map { $0.lowercased() })
+        excludedNames = rules.flatMap(\.exclude)
+
+        let available = Set(locations.apps.paths.filter { $0.hasPrefix("/") }.map { $0.lowercased() })
+        let support = (home + "/Library/Application Support").lowercased()
+        // Locations expands third-party support names as search hints. Other
+        // configured search roots and all their ancestors are never candidates.
+        var boundaries = Set<String>()
+        for path in available {
+            var parent = (path as NSString).deletingLastPathComponent
+            if parent != support { boundaries.insert(path) }
+            while !parent.isEmpty && parent != "/" && boundaries.insert(parent).inserted {
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+        }
+        protectedRoots = boundaries
+
+        var roots: [String: Directory] = [:]
+        var scopes: [URL] = []
+        func add(_ path: String, _ kind: Directory) {
+            guard available.contains(path.lowercased()) else { return }
+            let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+            guard root.path != "/", root.path != home else { return }
+            roots[root.path.lowercased()] = kind
+            // Scope metadata queries to app data, never to the whole home directory.
+            let parent = root.deletingLastPathComponent().path
+            if (parent == home + "/Library" || root.path == home + "/.config") &&
+                FileManager.default.fileExists(atPath: root.path) &&
+                root.resolvingSymlinksInPath().standardizedFileURL.path == root.path {
+                scopes.append(root)
+            }
+        }
+        for library in [home + "/Library", "/Library"] {
+            let folders: [String: Directory] = [
+                "Preferences": .domain(["plist"]), "Preferences/ByHost": .byHost,
+                "Containers": .container, "Group Containers": .group, "Application Scripts": .group,
+                "Application Support": .data, "Caches": .data, "Logs": .data,
+                "Application Support/CrashReporter": .crashReporter, "Logs/DiagnosticReports": .diagnostics,
+                "Caches/org.sparkle-project.Sparkle": .data,
+                "Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments":
+                    .domain(["sfl", "sfl2", "sfl3"]),
+                "HTTPStorages": .domain(["binarycookies"]), "Saved Application State": .domain(["savedstate"]),
+                "WebKit": .domain([]), "LaunchAgents": .domain(["plist"]), "LaunchDaemons": .domain(["plist"]),
+                "PrivilegedHelperTools": .domain([]), "Internet Plug-Ins": .domain(["plugin"]),
+                "PreferencePanes": .domain(["prefpane"]), "Services": .domain(["workflow", "service"]),
+                "Extensions": .domain(["kext", "dext"])
+            ]
+            for (folder, kind) in folders where !skipDeepSearch.contains(String(folder.prefix { $0 != "/" })) {
+                add(library + "/" + folder, kind)
+            }
+        }
+        if !app.webApp, !app.steam, let vendor, vendor != product, !Self.systemNames.contains(vendor) {
+            let cache = (home + "/Library/Caches").lowercased()
+            let vendorSupport = support + "/" + vendor
+            if roots[vendorSupport] == nil && !boundaries.contains(vendorSupport) {
+                add(vendorSupport, .vendor)
+            }
+            let vendorCache = cache + "/" + vendor
+            if roots[cache] != nil && !boundaries.contains(vendorCache) {
+                roots[vendorCache] = .vendor
+            }
+        }
+        add("/Users/Shared/Library/Application Support", .data)
+        add("/private/var/db/receipts", .domain(["bom", "plist"]))
+        add(locations.cacheDir, .domain([]))
+        add(locations.tempDir, .domain([]))
+        add(home + "/.config", .data)
+        if app.steam {
+            add(home + "/Desktop", .steamShortcut)
+            add(home + "/Library/Application Support/Steam/steamapps", .steamManifest)
+            add(home + "/Library/Application Support/Steam/steamapps/common", .steamGame)
+        }
+        directories = roots
+        spotlightScopes = scopes
+    }
+
+    func directory(at path: String) -> Directory? {
+        directories[path.lowercased()]
+    }
+
+    private func matchesDomain(_ name: String) -> Bool {
+        guard !domain.isEmpty else { return false }
+        if name == domain { return true }
+        // A sibling channel can also start with the full ID and a dot.
+        guard allowsHelpers, name.hasPrefix(domain + ".") else { return false }
+        let suffix = name.dropFirst(domain.count + 1)
+        return ["helper", "agent", "daemon", "service", "xpc", "launcher", "updater"].contains(suffix)
+    }
+
+    private static let reportDate: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(secondsFromGMT: 0)
+        format.dateFormat = "yyyy-MM-dd-HHmmss"
+        return format
+    }()
+
+    private func matchesReport(_ stem: String, ext: String) -> Bool {
+        let separator = ext == "ips" ? "-" : "_"
+        for id in reportIdentifiers where stem.hasPrefix(id + separator) {
+            let suffix = String(stem.dropFirst(id.count + 1))
+            if ext == "plist" {
+                if suffix.count == 36 && UUID(uuidString: suffix) != nil { return true }
+                continue
+            }
+            let parts = suffix.components(separatedBy: "_")
+            if ext == "crash" {
+                guard parts.count == 2, let first = parts[1].first, first.isLetter || first.isNumber,
+                      parts[1].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "." }) else { continue }
+            } else if parts.count != 1 { continue }
+            if parts[0].count == 17, let date = Self.reportDate.date(from: parts[0]),
+               Self.reportDate.string(from: date) == parts[0] {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func matches(_ url: URL, in directory: Directory, verifiedContainers: [URL]) -> Bool {
+        let name = url.lastPathComponent.lowercased()
+        let ext = url.pathExtension.lowercased()
+        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+        switch directory {
+        case .domain(let extensions):
+            return matchesDomain(name) || (extensions.contains(ext) && matchesDomain(stem))
+        case .byHost:
+            let host = (stem as NSString).pathExtension
+            return ext == "plist" && UUID(uuidString: host) != nil &&
+                matchesDomain((stem as NSString).deletingPathExtension)
+        case .container:
+            return matchesDomain(name) || forced.contains(url.path) ||
+                verifiedContainers.contains { $0.standardizedFileURL.path == url.path }
+        case .group:
+            return groups.contains(name)
+        case .data, .vendor:
+            guard !Self.systemNames.contains(name) else { return false }
+            if forced.contains(url.path) { return true }
+            let dataExtensions = ["ini", "db", "sqlite", "sqlite3", "json", "plist", "cache", "conf", "log"]
+            let base = !url.hasDirectoryPath && dataExtensions.contains(ext) ? stem : name
+            if matchesDomain(name) || matchesDomain(base) { return true }
+            guard url.path.hasPrefix(home + "/") else { return false }
+            if case .vendor = directory, let vendor, base == product, names.contains(vendor + " " + base) {
+                return true
+            }
+            return dataNames.contains(base) && (base != vendor || base == product)
+        case .crashReporter:
+            return !url.hasDirectoryPath && ext == "plist" && matchesReport(stem, ext: ext)
+        case .diagnostics:
+            return !url.hasDirectoryPath && (ext == "ips" || ext == "crash") && matchesReport(stem, ext: ext)
+        case .steamGame:
+            return names.contains(name)
+        case .steamShortcut:
+            guard ext == "app", names.contains(stem), let game = steamGameID(at: target) else { return false }
+            return steamGameID(at: url) == game
+        case .steamManifest:
+            guard let game = steamGameID(at: target) else { return false }
+            return name == "appmanifest_\(game).acf"
+        }
+    }
+
+    private func steamGameID(at bundle: URL) -> String? {
+        let script = bundle.appendingPathComponent("Contents/MacOS/run.sh")
+        guard let content = try? String(contentsOf: script, encoding: .utf8),
+              let range = content.range(of: "steam://run/") else { return nil }
+        let digits = content[range.upperBound...].prefix(while: \.isNumber)
+        return digits.isEmpty ? nil : String(digits)
+    }
+
+    func allows(_ url: URL, verifiedContainers: [URL]) -> Bool {
+        let path = url.path.lowercased()
+        if !excludedPaths.isEmpty {
+            let normalized = path.pearFormat()
+            guard !excludedPaths.contains(where: { normalized.contains($0) }) else { return false }
+        }
+        if url.path == target.path { return !target.pathComponents.contains(".Trash") }
+
+        guard let folder = directory(at: url.deletingLastPathComponent().standardizedFileURL.path),
+              directory(at: path) == nil, !protectedRoots.contains(path),
+              !excluded.contains(path), !protectedFolders.contains(where: { $0 == path || $0.hasPrefix(path + "/") }),
+              !path.contains(".app/") else { return false }
+        if url.pathExtension.lowercased() == "app" {
+            guard case .steamShortcut = folder else { return false }
+        }
+
+        let name = url.lastPathComponent.pearFormat()
+        guard !excludedNames.contains(where: name.contains) else { return false }
+        for rule in skipConditions {
+            if rule.skipPaths.contains(where: { path.hasPrefix($0.lowercased()) }) { return false }
+            if rule.skipPrefix.contains(where: name.hasPrefix) && !rule.allowPrefixes.contains(where: name.hasPrefix) {
+                return false
+            }
+        }
+
+        return matches(url, in: folder, verifiedContainers: verifiedContainers)
     }
 }
 
@@ -51,13 +333,7 @@ class AppPathFinder {
         )
     }()
 
-    // Change from lazy var to regular property initialized in init
-    private let cachedIdentifiers: (formattedBundleId: String, bundleLastTwoComponents: String, formattedAppName: String, formattedAppNameStripped: String?, appNameLettersOnly: String, pathComponentName: String, useBundleIdentifier: Bool, formattedCompanyName: String?, formattedEntitlements: [String], formattedTeamIdentifier: String?, formattedBaseBundleId: String?)
-
-    // Exclusion list for app file search (computed property to always get current list)
-    private var formattedAppExclusionList: [String] {
-        return FolderSettingsManager.shared.fileFolderPathsApps.map { $0.pearFormat() }
-    }
+    private let ownership: AppFileOwnership
 
     // Computed property to get the effective sensitivity level
     private var effectiveSensitivityLevel: SearchSensitivityLevel {
@@ -73,69 +349,13 @@ class AppPathFinder {
         self.overrideSensitivityLevel = sensitivityOverride
         self.completion = completion
 
-        // Initialize cachedIdentifiers eagerly and thread-safely
-        let formattedBundleId = appInfo.bundleIdentifier.pearFormat()
-        let bundleComponents = appInfo.bundleIdentifier
-            .components(separatedBy: ".")
-            .compactMap { $0 != "-" ? $0.lowercased() : nil }
-        let bundleLastTwoComponents = bundleComponents.suffix(2).joined()
-        let formattedAppName = appInfo.appName.pearFormat()
-        let appNameLettersOnly = formattedAppName.filter { $0.isLetter }
-        let pathComponentName = appInfo.path.lastPathComponent.replacingOccurrences(of: ".app", with: "")
-        let useBundleIdentifier = AppPathFinder.isValidBundleIdentifier(appInfo.bundleIdentifier)
-
-        // Extract company/dev name from 3-component bundle IDs (e.g., "com.knollsoft.Rectangle" -> "knollsoft")
-        let formattedCompanyName: String?
-        let rawComponents = appInfo.bundleIdentifier.components(separatedBy: ".")
-        if rawComponents.count == 3 {
-            formattedCompanyName = rawComponents[1].pearFormat()
-        } else {
-            formattedCompanyName = nil
-        }
-
-        // Pre-format entitlements once to avoid repeated formatting in the hot path
-        let formattedEntitlements: [String] = appInfo.entitlements?.compactMap { entitlement in
-            let formatted = entitlement.pearFormat()
-            return formatted.isEmpty ? nil : formatted
-        } ?? []
-
-        // Pre-format team identifier once
-        let formattedTeamIdentifier = appInfo.teamIdentifier?.pearFormat()
-
-        // Create base bundle ID by stripping common suffixes (for matching launch daemons/agents)
-        // e.g., "com.objective-see.blockblock.helper" -> "com.objective-see.blockblock"
-        let formattedBaseBundleId: String?
-        let commonSuffixes = ["helper", "agent", "daemon", "service", "xpc", "launcher", "updater", "installer", "uninstaller", "login", "extension", "plugin"]
-        if rawComponents.count >= 4 {
-            let lastComponent = rawComponents.last?.lowercased() ?? ""
-            if commonSuffixes.contains(lastComponent) {
-                // Remove last component and format
-                let baseBundleId = rawComponents.dropLast().joined(separator: ".")
-                formattedBaseBundleId = baseBundleId.pearFormat()
-            } else {
-                formattedBaseBundleId = nil
-            }
-        } else {
-            formattedBaseBundleId = nil
-        }
-
-        // Strip trailing digits from app name for Enhanced/Deep mode matching
-        // "Bartender 6" → "bartender6" (regular) + "bartender" (stripped)
-        let appNameStripped = appInfo.appName.strippingTrailingDigits()
-        let formattedAppNameStripped: String? = {
-            let stripped = appNameStripped.pearFormat()
-            // Only use if different from regular formatted name and not empty
-            return (stripped != formattedAppName && !stripped.isEmpty) ? stripped : nil
-        }()
-
-        self.cachedIdentifiers = (formattedBundleId, bundleLastTwoComponents, formattedAppName, formattedAppNameStripped, appNameLettersOnly, pathComponentName, useBundleIdentifier, formattedCompanyName, formattedEntitlements, formattedTeamIdentifier, formattedBaseBundleId)
+        self.ownership = AppFileOwnership(app: appInfo, locations: locations, settings: .shared)
     }
 
-    // Process the initial URL
     private func initialURLProcessing() {
-        if let url = URL(string: self.appInfo.path.absoluteString), !url.path.contains(".Trash") {
-            let modifiedUrl = url.path.contains("Wrapper") ? url.deletingLastPathComponent().deletingLastPathComponent() : url
-            collectionSet.insert(modifiedUrl)
+        let target = ownership.target
+        if !target.pathComponents.contains(".Trash") {
+            collectionSet.insert(target)
         }
     }
 
@@ -182,290 +402,36 @@ class AppPathFinder {
         return containers
     }
 
-    // Combined processing for directories and files
+    // The production list includes application inventory, home, and arbitrary
+    // third-party support folders. Never descend through those as general roots.
     private func processLocation(_ location: String) {
-        processLocation(location, currentDepth: 0, maxDepth: 1, isLibraryRootSearch: false)
-    }
-
-    private func processLocation(_ location: String, currentDepth: Int, maxDepth: Int, isLibraryRootSearch: Bool = false) {
-        if let contents = try? FileManager.default.contentsOfDirectory(atPath: location) {
-            var localResults: [URL] = []
-            var subdirectoriesToSearch: [URL] = []
-
-            for scannedItem in contents {
-                let scannedItemURL = URL(fileURLWithPath: location).appendingPathComponent(scannedItem)
-                let normalizedItemName: String
-                if scannedItemURL.hasDirectoryPath || scannedItemURL.pathExtension.isEmpty {
-                    // It's a directory or has no extension - don't remove anything
-                    normalizedItemName = scannedItem.pearFormat()
-                } else {
-                    // It's a file with an extension - remove the extension
-                    normalizedItemName = (scannedItem as NSString).deletingPathExtension.pearFormat()
-                }
-                var isDirectory: ObjCBool = false
-                if FileManager.default.fileExists(atPath: scannedItemURL.path, isDirectory: &isDirectory) {
-                    if shouldSkipItem(normalizedItemName, at: scannedItemURL) { continue }
-
-                    if specificCondition(normalizedItemName: normalizedItemName, scannedItemURL: scannedItemURL) {
-                        // Determine what to add: matched item or its parent (for vendor folders)
-                        let itemToAdd: URL
-
-                        // For depth=2 matches in Library root searches, check if parent is a vendor folder
-                        if isLibraryRootSearch && currentDepth == 2 {
-                            let parentURL = scannedItemURL.deletingLastPathComponent()
-                            let parentName = parentURL.lastPathComponent
-
-                            // Add parent directory if it's NOT a standard macOS directory
-                            // This captures vendor folders like /Library/Objective-See/ instead of /Library/Objective-See/LuLu/
-                            if !Locations.standardLibrarySubdirectories.contains(parentName) {
-                                itemToAdd = parentURL
-                            } else {
-                                itemToAdd = scannedItemURL
-                            }
-                        } else {
-                            itemToAdd = scannedItemURL
-                        }
-
-                        localResults.append(itemToAdd)
-                    }
-
-                    // If this is a directory and we haven't reached max depth, mark for recursive search
-                    // Skip directories in the exclusion list when doing Library root deep searches
-                    if isDirectory.boolValue && currentDepth < maxDepth {
-                        // For Library root searches at depth 0, check if directory should be excluded from deep search
-                        if isLibraryRootSearch && currentDepth == 0 {
-                            let dirName = scannedItemURL.lastPathComponent
-                            if !skipDeepSearch.contains(dirName) {
-                                subdirectoriesToSearch.append(scannedItemURL)
-                            }
-                        } else {
-                            subdirectoriesToSearch.append(scannedItemURL)
-                        }
-                    }
-                }
+        guard location.hasPrefix("/") else { return }
+        let root = URL(fileURLWithPath: location, isDirectory: true).standardizedFileURL
+        guard ownership.directory(at: root.path) != nil,
+              root.resolvingSymlinksInPath().standardizedFileURL.path == root.path,
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
+        let found = entries.compactMap { entry -> URL? in
+            let url = root.appendingPathComponent(entry)
+            // Locations expands user support folders but not vendor caches.
+            // Follow only the one approved child using its on-disk spelling.
+            if root.path == home + "/Library/Caches", case .vendor? = ownership.directory(at: url.path) {
+                processLocation(url.path)
+                return nil
             }
-
-            collectionAccessQueue.sync {
-                collectionSet.formUnion(localResults)
-            }
-
-            // Recursively search subdirectories if we haven't reached max depth
-            if currentDepth < maxDepth {
-                for subdirectory in subdirectoriesToSearch {
-                    processLocation(subdirectory.path, currentDepth: currentDepth + 1, maxDepth: maxDepth, isLibraryRootSearch: isLibraryRootSearch)
-                }
-            }
+            return ownership.allows(url, verifiedContainers: containerCollection) ? url : nil
         }
+        collectionAccessQueue.sync { collectionSet.formUnion(found) }
     }
 
-    // Asynchronous collection for GUI usage
     private func collectLocations() {
-        let dispatchGroup = DispatchGroup()
-        for location in self.locations.apps.paths {
-            dispatchGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                // Use depth=2 for Library directories to find files in vendor subdirectories
-                // Example: /Library/Objective-See/LuLu, ~/Library/Microsoft/Edge
-                let isLibRoot = self.isLibraryDirectory(location)
-                let maxDepth = isLibRoot ? 2 : 1
-                self.processLocation(location, currentDepth: 0, maxDepth: maxDepth, isLibraryRootSearch: isLibRoot)
-                dispatchGroup.leave()
-            }
+        let paths = locations.apps.paths
+        DispatchQueue.concurrentPerform(iterations: paths.count) { index in
+            processLocation(paths[index])
         }
-        dispatchGroup.wait()
     }
 
-    // Synchronous collection for CLI usage
     private func collectLocationsCLI() {
-        for location in self.locations.apps.paths {
-            // Use depth=2 for Library directories to find files in vendor subdirectories
-            let isLibRoot = isLibraryDirectory(location)
-            let maxDepth = isLibRoot ? 2 : 1
-            processLocation(location, currentDepth: 0, maxDepth: maxDepth, isLibraryRootSearch: isLibRoot)
-        }
-    }
-
-    // Helper to determine if a location is a Library directory
-    private func isLibraryDirectory(_ location: String) -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return location == "\(home)/Library" || location == "/Library"
-    }
-
-    // Skip items based on conditions and membership in collectionSet
-    private func shouldSkipItem(_ normalizedItemName: String, at scannedItemURL: URL) -> Bool {
-        var containsItem = false
-        collectionAccessQueue.sync {
-            containsItem = self.collectionSet.contains(scannedItemURL)
-        }
-        if containsItem {
-            return true
-        }
-        for skipCondition in skipConditions {
-            // Check path-based exclusions first
-            for skipPath in skipCondition.skipPaths {
-                if scannedItemURL.path.hasPrefix(skipPath) {
-                    return true
-                }
-            }
-
-            // Check prefix-based exclusions
-            if skipCondition.skipPrefix.contains(where: normalizedItemName.hasPrefix) {
-                let isAllowed = skipCondition.allowPrefixes.contains(where: normalizedItemName.hasPrefix)
-                if !isAllowed {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    // Check if an item meets specific conditions using cached identifiers
-    private func specificCondition(normalizedItemName: String, scannedItemURL: URL) -> Bool {
-        let cached = self.cachedIdentifiers
-
-        // Special handling for Steam games: also check Desktop for shortcuts
-        if scannedItemURL.path.contains("/Desktop/") && scannedItemURL.pathExtension == "app" {
-            let desktopAppName = scannedItemURL.deletingPathExtension().lastPathComponent.pearFormat()
-            if desktopAppName == cached.formattedAppName || desktopAppName == cached.appNameLettersOnly {
-                return true
-            }
-        }
-
-        // Special handling for Steam game main folder
-        if self.appInfo.steam && scannedItemURL.path.contains("/Library/Application Support/Steam/steamapps/common/") {
-            let folderName = scannedItemURL.lastPathComponent.pearFormat()
-            // Check if this folder matches the game name
-            if folderName == cached.formattedAppName || folderName == cached.appNameLettersOnly {
-                return true
-            }
-        }
-
-        // Special handling for Steam game manifest files
-        if self.appInfo.steam && scannedItemURL.path.contains("/Library/Application Support/Steam/steamapps/") &&
-           scannedItemURL.lastPathComponent.hasPrefix("appmanifest_") && scannedItemURL.pathExtension == "acf" {
-
-            // Extract the game ID from the filename (e.g., "appmanifest_1289310.acf" -> "1289310")
-            let filename = scannedItemURL.lastPathComponent
-            if let gameIdFromFile = extractGameId(from: filename) {
-                // Get the game ID from the Steam launcher's run.sh file
-                if let gameIdFromLauncher = getSteamGameId(from: self.appInfo.path) {
-                    return gameIdFromFile == gameIdFromLauncher
-                }
-            }
-        }
-
-        // Check entitlements-based matching (using pre-formatted entitlements)
-        // Strict: exact match only, Enhanced/Deep: contains match
-        for entitlementFormatted in cached.formattedEntitlements {
-            let isMatch = effectiveSensitivityLevel == .strict
-                ? normalizedItemName == entitlementFormatted
-                : normalizedItemName.contains(entitlementFormatted)
-
-            if isMatch {
-                return true
-            }
-        }
-
-        for condition in conditions {
-            if cached.useBundleIdentifier && cached.formattedBundleId.contains(condition.bundle_id) {
-                if condition.exclude.contains(where: { normalizedItemName.contains($0) }) {
-                    return false
-                }
-                if condition.include.contains(where: { normalizedItemName.contains($0) }) {
-                    return true
-                }
-            }
-        }
-        if self.appInfo.webApp {
-            return normalizedItemName.contains(cached.formattedBundleId)
-        }
-
-        let fullBundleMatch = normalizedItemName.contains(cached.formattedBundleId)
-        let sensitivity = effectiveSensitivityLevel == .strict
-
-        // Prevent false matches when cached values are empty strings
-        let appNameMatch = !cached.formattedAppName.isEmpty && (sensitivity ? normalizedItemName == cached.formattedAppName : normalizedItemName.contains(cached.formattedAppName))
-        let pathNameMatch = !cached.pathComponentName.isEmpty && (sensitivity ? normalizedItemName == cached.pathComponentName : normalizedItemName.contains(cached.pathComponentName))
-        let appNameLettersMatch = !cached.appNameLettersOnly.isEmpty && (sensitivity ? normalizedItemName == cached.appNameLettersOnly : normalizedItemName.contains(cached.appNameLettersOnly))
-
-        // Bundle ID component matching (Enhanced/Deep levels only)
-        let twoComponentMatch: Bool
-        if effectiveSensitivityLevel != .strict {
-            twoComponentMatch = normalizedItemName.contains(cached.bundleLastTwoComponents)
-        } else {
-            twoComponentMatch = false
-        }
-
-        // Company name matching (Deep level only)
-        let companyMatch: Bool
-        if effectiveSensitivityLevel == .deep, let company = cached.formattedCompanyName, !company.isEmpty {
-            companyMatch = normalizedItemName.contains(company)
-        } else {
-            companyMatch = false
-        }
-
-        // Team identifier matching (Deep level only)
-        let teamIdMatch: Bool
-        if effectiveSensitivityLevel == .deep, let teamId = cached.formattedTeamIdentifier, !teamId.isEmpty {
-            teamIdMatch = normalizedItemName.contains(teamId)
-        } else {
-            teamIdMatch = false
-        }
-
-        // Base bundle ID matching (for apps with .helper/.agent/etc. suffixes)
-        // Matches launch daemons/agents that use base bundle ID without suffix
-        let baseBundleIdMatch: Bool
-        if let baseBundleId = cached.formattedBaseBundleId, !baseBundleId.isEmpty {
-            baseBundleIdMatch = normalizedItemName.contains(baseBundleId)
-        } else {
-            baseBundleIdMatch = false
-        }
-
-        // Stripped app name matching (Enhanced/Deep only)
-        // Matches files with version-stripped names: "Bartender 6" → also matches "bartender" files
-        let strippedAppNameMatch: Bool
-        if effectiveSensitivityLevel != .strict, let stripped = cached.formattedAppNameStripped, !stripped.isEmpty {
-            strippedAppNameMatch = normalizedItemName.contains(stripped)
-        } else {
-            strippedAppNameMatch = false
-        }
-
-        return (cached.useBundleIdentifier && fullBundleMatch) || (appNameMatch || pathNameMatch || appNameLettersMatch) || twoComponentMatch || companyMatch || teamIdMatch || baseBundleIdMatch || strippedAppNameMatch
-    }
-    
-    // Helper function to extract game ID from manifest filename
-    private func extractGameId(from filename: String) -> String? {
-        // Extract from "appmanifest_1289310.acf" -> "1289310"
-        let components = filename.components(separatedBy: "_")
-        if components.count >= 2 {
-            let gameIdWithExtension = components[1]
-            return gameIdWithExtension.components(separatedBy: ".").first
-        }
-        return nil
-    }
-    
-    // Helper function to get Steam game ID from the launcher's run.sh file
-    private func getSteamGameId(from appPath: URL) -> String? {
-        let runShPath = appPath.appendingPathComponent("Contents/MacOS/run.sh")
-        
-        guard FileManager.default.fileExists(atPath: runShPath.path) else {
-            return nil
-        }
-        
-        do {
-            let content = try String(contentsOf: runShPath, encoding: .utf8)
-            // Look for "steam://run/" pattern and extract the number after it
-            if let range = content.range(of: "steam://run/") {
-                let afterRun = String(content[range.upperBound...])
-                // Extract the number (game ID) which should be at the beginning
-                let gameId = afterRun.components(separatedBy: CharacterSet.decimalDigits.inverted).first
-                return gameId?.isEmpty == false ? gameId : nil
-            }
-        } catch {
-            printOS("Error reading run.sh file: \(error)")
-        }
-        
-        return nil
+        locations.apps.paths.forEach(processLocation)
     }
 
     // Check for associated zombie files
@@ -475,15 +441,6 @@ class AppPathFinder {
         // Only return files that actually exist on disk
         // Keep associations in storage so they can be restored if file comes back
         return storedFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    // Helper method to check bundle identifier validity - now static
-    private static func isValidBundleIdentifier(_ bundleIdentifier: String) -> Bool {
-        let components = bundleIdentifier.components(separatedBy: ".")
-        if components.count == 1 {
-            return bundleIdentifier.count >= 5
-        }
-        return true
     }
 
     // Check spotlight index for leftovers missed by manual search
@@ -578,17 +535,18 @@ class AppPathFinder {
             query.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: subpredicates)
         }
 
-        query.searchScopes = [NSMetadataQueryUserHomeScope]
+        guard !ownership.spotlightScopes.isEmpty else { return [] }
+        query.searchScopes = ownership.spotlightScopes
 
         let currentRunLoop = CFRunLoopGetCurrent()
 
         let finishedNotification = NotificationCenter.default.addObserver(forName: NSNotification.Name.NSMetadataQueryDidFinishGathering, object: query, queue: nil) { _ in
             query.disableUpdates()
             query.stop()
-            results = query.results.compactMap {
-                ($0 as? NSMetadataItem)?.value(forAttribute: kMDItemPath as String)
-            }.compactMap {
-                URL(fileURLWithPath: $0 as! String)
+            results = query.results.compactMap { item in
+                guard let path = (item as? NSMetadataItem)?.value(forAttribute: kMDItemPath as String) as? String,
+                      path.hasPrefix("/") else { return nil }
+                return URL(fileURLWithPath: path)
             }
 
             // Post-filter: Only for Strict level
@@ -606,12 +564,11 @@ class AppPathFinder {
 
         query.start()
 
-        // Timeout after 5 seconds
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-            CFRunLoopStop(currentRunLoop)
+        // Bound this query's wait. A deferred stop can interrupt a later search
+        // when the worker thread and its run loop are reused.
+        if CFRunLoopRunInMode(.defaultMode, 5, false) == .timedOut {
+            query.stop()
         }
-
-        CFRunLoopRun()
 
         // Limit results to prevent excessive post-processing delays
         if results.count > 500 {
@@ -622,137 +579,56 @@ class AppPathFinder {
         return results
     }
 
-    // Finalize the collection for GUI usage
-    private func finalizeCollection() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let outliers = self.handleOutliers()
-            let outliersEx = self.handleOutliers(include: false)
-            var tempCollection: [URL] = []
-            self.collectionAccessQueue.sync {
-                tempCollection = Array(self.collectionSet)
-            }
-
+    // Both entry points must reject unsafe candidates before collapsing descendants.
+    private func associatedPaths() -> [URL] {
+        var candidates = collectionAccessQueue.sync { collectionSet }
+        if appState != nil {
+            let count = candidates.count
             Task { @MainActor in
-                GlobalConsoleManager.shared.appendOutput("Found \(tempCollection.count) files from manual search\n", source: CurrentPage.applications.title)
-            }
-
-            tempCollection.append(contentsOf: self.containerCollection)
-            tempCollection.append(contentsOf: outliers)
-
-            // Insert spotlight results before sorting and filtering
-            Task { @MainActor in
+                GlobalConsoleManager.shared.appendOutput("Found \(count) files from manual search\n", source: CurrentPage.applications.title)
                 GlobalConsoleManager.shared.appendOutput("Running Spotlight supplemental search...\n", source: CurrentPage.applications.title)
             }
-            let spotlightResults = self.spotlightSupplementalPaths()
-            let spotlightOnly = spotlightResults.filter { !self.collectionSet.contains($0) }
+        }
 
-            if spotlightOnly.count > 0 {
-                Task { @MainActor in
-                    GlobalConsoleManager.shared.appendOutput("Spotlight found \(spotlightOnly.count) additional files\n", source: CurrentPage.applications.title)
-                }
-            }
-
-            tempCollection.append(contentsOf: spotlightOnly)
-
-            let excludePaths = outliersEx.map { $0.path }
-            tempCollection.removeAll { url in
-                excludePaths.contains(url.path)
-            }
-
-            // Apply app exclusion filter to ALL discovered files (from all code paths)
-            tempCollection.removeAll { fileURL in
-                let normalizedPath = fileURL.standardizedFileURL.path.pearFormat()
-                return self.formattedAppExclusionList.contains(normalizedPath) ||
-                self.formattedAppExclusionList.contains(where: { normalizedPath.contains($0) })
-            }
-
-            let sortedCollection = tempCollection.map { $0.standardizedFileURL }.sorted(by: { $0.path < $1.path })
-            var filteredCollection: [URL] = []
-            for url in sortedCollection {
-                // Remove any existing child paths of the current URL
-                filteredCollection.removeAll { $0.path.hasPrefix(url.path + "/") }
-
-                // Only add if it's not already a subpath of an existing item
-                if !filteredCollection.contains(where: { url.path.hasPrefix($0.path + "/") }) {
-                    filteredCollection.append(url)
-                }
-            }
-
+        let supplemental = Set(containerCollection + ownership.forced.map { URL(fileURLWithPath: $0) })
+        let spotlightOnly = Set(spotlightSupplementalPaths()).subtracting(candidates).subtracting(supplemental)
+        if appState != nil && !spotlightOnly.isEmpty {
             Task { @MainActor in
-                GlobalConsoleManager.shared.appendOutput("Calculating file sizes for \(filteredCollection.count) items...\n", source: CurrentPage.applications.title)
+                GlobalConsoleManager.shared.appendOutput("Spotlight found \(spotlightOnly.count) additional files\n", source: CurrentPage.applications.title)
             }
+        }
+        candidates.formUnion(supplemental)
+        candidates.formUnion(spotlightOnly)
+        let allowed = candidates.map(\.standardizedFileURL).filter {
+            ownership.allows($0, verifiedContainers: containerCollection) &&
+                ($0.path == ownership.target.path || $0.resolvingSymlinksInPath().standardizedFileURL.path == $0.path)
+        }
 
-            self.handlePostProcessing(sortedCollection: filteredCollection)
+        var result: [URL] = []
+        for url in allowed.sorted(by: { $0.path < $1.path }) {
+            if !result.contains(where: { url.path == $0.path || url.path.hasPrefix($0.path + "/") }) {
+                result.append(url)
+            }
+        }
+        return result
+    }
+
+    private func finalizeCollection() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let paths = self.associatedPaths()
+            Task { @MainActor in
+                GlobalConsoleManager.shared.appendOutput("Calculating file sizes for \(paths.count) items...\n", source: CurrentPage.applications.title)
+            }
+            self.handlePostProcessing(sortedCollection: paths)
         }
     }
 
-    // Finalize the collection for CLI usage
     private func finalizeCollectionCLI() -> Set<URL> {
-        let outliers = handleOutliers()
-        let outliersEx = handleOutliers(include: false)
-        var tempCollection: [URL] = []
-        self.collectionAccessQueue.sync {
-            tempCollection = Array(self.collectionSet)
+        let paths = associatedPaths()
+        if paths.count == 1, let first = paths.first, first.path.contains(".Trash") {
+            return []
         }
-        tempCollection.append(contentsOf: self.containerCollection)
-        tempCollection.append(contentsOf: outliers)
-        // Insert spotlight results before sorting and filtering
-        let spotlightResults = self.spotlightSupplementalPaths()
-        let spotlightOnly = spotlightResults.filter { !self.collectionSet.contains($0) }
-        //        printOS("Spotlight index found: \(spotlightOnly.count)")
-        tempCollection.append(contentsOf: spotlightOnly)
-
-        let excludePaths = outliersEx.map { $0.path }
-        tempCollection.removeAll { url in
-            excludePaths.contains(url.path)
-        }
-
-        // Apply app exclusion filter to ALL discovered files (from all code paths)
-        tempCollection.removeAll { fileURL in
-            let normalizedPath = fileURL.standardizedFileURL.path.pearFormat()
-            return formattedAppExclusionList.contains(normalizedPath) ||
-                   formattedAppExclusionList.contains(where: { normalizedPath.contains($0) })
-        }
-
-        let sortedCollection = tempCollection.map { $0.standardizedFileURL }.sorted(by: { $0.path < $1.path })
-        var filteredCollection: [URL] = []
-        var previousUrl: URL?
-        for url in sortedCollection {
-            if let previousUrl = previousUrl, url.path.hasPrefix(previousUrl.path + "/") {
-                continue
-            }
-            filteredCollection.append(url)
-            previousUrl = url
-        }
-        if filteredCollection.count == 1, let firstURL = filteredCollection.first, firstURL.path.contains(".Trash") {
-            filteredCollection.removeAll()
-        }
-        return Set(filteredCollection)
-    }
-
-    // Handle outlier paths based on conditions
-    private func handleOutliers(include: Bool = true) -> [URL] {
-        var outliers: [URL] = []
-        let bundleIdentifier = self.appInfo.bundleIdentifier.pearFormat()
-        let matchingConditions = conditions.filter { condition in
-            bundleIdentifier.contains(condition.bundle_id)
-        }
-        for condition in matchingConditions {
-            if include {
-                if let forceIncludes = condition.includeForce {
-                    for path in forceIncludes {
-                        outliers.append(path)
-                    }
-                }
-            } else {
-                if let excludeForce = condition.excludeForce {
-                    for path in excludeForce {
-                        outliers.append(path)
-                    }
-                }
-            }
-        }
-        return outliers
+        return Set(paths)
     }
 
     // Post-processing: calculate file details, update state, and call completion

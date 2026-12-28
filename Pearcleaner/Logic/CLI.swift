@@ -1,3 +1,5 @@
+// Modified in the maintenance fork: validate orphan scans and keep preview and help read-only.
+
 import AlinFoundation
 import ArgumentParser
 import Foundation
@@ -80,33 +82,59 @@ struct PearCLI: ParsableCommand {
         }
     }
 
+    static func runOrphanCommandIfNeeded(_ arguments: [String]) {
+        let names = ["list-orphaned", "remove-orphaned"]
+        guard arguments.contains(where: names.contains) else { return }
+        do {
+            var command = try parseAsRoot(arguments)
+            if command is ListOrphaned || command is RemoveOrphaned {
+                // ArgumentParser normally accepts repeated flags and a bare terminator.
+                guard !arguments.contains("--"), arguments.filter({ $0 == "--dry-run" }).count <= 1 else {
+                    throw ValidationError("Unexpected or repeated orphan command option.")
+                }
+            } else if type(of: command).configuration.commandName != "help" {
+                // Help flags on either side of a subcommand resolve to "help".
+                // Other commands can take an orphan command name as an argument.
+                return
+            }
+            try command.run()
+            Foundation.exit(0)
+        } catch {
+            exit(withError: error)
+        }
+    }
+
+    private static func orphanedFiles() throws -> [URL] {
+        // A symlink named pear can have a different standard defaults domain.
+        // Read the GUI's saved settings without initializing the writing settings manager.
+        let settings = UserDefaults.standard.persistentDomain(forName: "com.alienator88.Pearcleaner") ?? [:]
+        let defaults = FolderSettingsManager.defaultAppPaths
+        guard let roots = (settings["settings.folders.apps"] ?? defaults) as? [String],
+              !roots.isEmpty, roots.allSatisfy({ $0.hasPrefix("/") }),
+              let exclusions = (settings["settings.folders.zombie"] ?? [String]()) as? [String] else {
+            throw ValidationError("Invalid application folders or orphan exclusions. Check Pearcleaner settings. Nothing removed.")
+        }
+
+        // Always protect the default roots, even when the GUI hides one.
+        let inventory = try OrphanInventory(
+            roots: Set(defaults + roots), userApplications: FolderSettingsManager.userApplications
+        )
+        let searcher = ReversePathsSearcher(paths: Locations.orphanPaths, exclusions: exclusions, inventory: inventory)
+        return try searcher.reversePathsSearchCLI().sorted { $0.path < $1.path }
+    }
+
     struct ListOrphaned: ParsableCommand {
         static var configuration = CommandConfiguration(
             commandName: "list-orphaned",
-            abstract: "List orphaned files available for removal"
+            abstract: "List orphan candidates after checking installed applications and exclusions"
         )
 
         func run() throws {
-            // Get installed apps for filtering
-            DispatchQueue.global(qos: .userInitiated).async {
-                let _ = getSortedApps(paths: PearCLI.fsm.folderPaths, useStreaming: false)
-            }
-
-
-            // Find orphaned files
-            let foundPaths = ReversePathsSearcher(
-                locations: PearCLI.locations,
-                fsm: PearCLI.fsm,
-                sortedApps: AppState.shared.sortedApps
-            )
-                .reversePathsSearchCLI()
-
-            // Print each path in the array to the console
+            let foundPaths = try PearCLI.orphanedFiles()
             for path in foundPaths {
                 printOS(path.path)
             }
             printOS("\nFound \(foundPaths.count) orphaned files.\n")
-            Foundation.exit(0)
         }
     }
 
@@ -203,24 +231,30 @@ struct PearCLI: ParsableCommand {
     struct RemoveOrphaned: ParsableCommand {
         static var configuration = CommandConfiguration(
             commandName: "remove-orphaned",
-            abstract:
-                "Remove ALL orphaned files (To ignore files, add them to the exception list within Pearcleaner settings)"
+            abstract: "Move all orphan candidates to Trash. Review them first with --dry-run."
         )
 
-        func run() throws {
+        @Flag(name: .long, help: "Preview paths, item count and estimated size without moving files or using the helper.")
+        var dryRun = false
 
-            // Get installed apps for filtering
-            DispatchQueue.global(qos: .userInitiated).async {
-                let _ = getSortedApps(paths: PearCLI.fsm.folderPaths, useStreaming: false)
+        func run() throws {
+            let foundPaths = try PearCLI.orphanedFiles()
+            if dryRun {
+                print("Dry run: would move these items to Trash:")
+                var bytes: Int64 = 0
+                for path in foundPaths {
+                    let size = totalSizeOnDisk(for: path)
+                    bytes += size
+                    print("\(size) bytes\t\(path.path)")
+                }
+                print("Total: \(foundPaths.count) items, approximately \(bytes) bytes. Nothing removed.")
+                return
             }
 
-            // Find orphaned files
-            let foundPaths = ReversePathsSearcher(
-                locations: PearCLI.locations,
-                fsm: PearCLI.fsm,
-                sortedApps: AppState.shared.sortedApps
-            )
-                .reversePathsSearchCLI()
+            guard !foundPaths.isEmpty else {
+                printOS("No orphaned files found. Nothing removed.")
+                return
+            }
 
             // Check if any file is protected (non-writable)
             let protectedFiles = foundPaths.filter {
@@ -229,8 +263,7 @@ struct PearCLI: ParsableCommand {
 
             // If protected files are found, echo message and exit
             if !protectedFiles.isEmpty && !HelperToolManager.shared.isHelperToolInstalled {
-                printOS("Protected files detected. Please run this command with sudo:\n")
-                printOS("sudo pearcleaner remove-orphaned")
+                printOS("Protected files detected. Nothing removed. Review with pear remove-orphaned --dry-run.")
                 printOS("\nProtected files:\n")
                 for file in protectedFiles {
                     printOS(file.path)

@@ -5,6 +5,8 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
+// Modified in this fork: share uninstall, pin and upgrade state across rows for each installation.
+
 import SwiftUI
 import AlinFoundation
 
@@ -35,8 +37,6 @@ struct SearchInstallSection: View {
     @State private var searchType: HomebrewSearchType = .installed
     @State private var installedCollapsedCategories: Set<String> = []
     @State private var availableCollapsedCategories: Set<String> = []
-    @State private var updatingPackages: Set<String> = []
-    @State private var isUpdatingAll: Bool = false
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
     @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
     @AppStorage("settings.brew.showOnlyInstalledOnRequest") private var showOnlyInstalledOnRequest: Bool = false
@@ -77,37 +77,21 @@ struct SearchInstallSection: View {
     }
 
     private func updateAllOutdated(packages: [HomebrewSearchResult]) {
+        let targets = brewManager.upgrades.begin(packages.map(\.id), outdated: brewManager.outdatedPackagesMap)
+        guard !targets.isEmpty else { return }
+
         Task { @MainActor in
-            isUpdatingAll = true
-            defer { isUpdatingAll = false }
-
-            var updatedPackageNames: [String] = []
-
-            for package in packages {
-                printOS("Starting update for: \(package.name)")
-                updatingPackages.insert(package.name)
-
+            var updatedPackages: [HomebrewPackageID] = []
+            for id in targets {
+                defer { brewManager.upgrades.finish(id) }
                 do {
-                    try await HomebrewController.shared.upgradePackage(name: package.name)
-                    printOS("Successfully updated: \(package.name)")
-                    updatedPackageNames.append(package.name)
-
-                    // Remove from outdated map and category immediately
-                    let shortName = package.name.components(separatedBy: "/").last ?? package.name
-                    brewManager.outdatedPackagesMap.removeValue(forKey: package.name)
-                    brewManager.outdatedPackagesMap.removeValue(forKey: shortName)
-                    brewManager.installedByCategory[.outdated]?.removeAll { $0.name == package.name || $0.name == shortName }
+                    try await brewManager.upgradePackage(id)
+                    updatedPackages.append(id)
                 } catch {
-                    printOS("Error updating package \(package.name): \(error)")
+                    printOS("Error updating \(id.kindFlag) \(id.fullName): \(error)")
                 }
-
-                updatingPackages.remove(package.name)
-                printOS("Finished update for: \(package.name)")
             }
-
-            printOS("All updates complete. Refreshing updated packages...")
-            // Targeted refresh - only update the packages that were upgraded (much faster than full scan)
-            await brewManager.refreshSpecificPackages(updatedPackageNames)
+            await brewManager.refreshSpecificPackages(updatedPackages)
         }
     }
 
@@ -258,7 +242,6 @@ struct SearchInstallSection: View {
                                                 },
                                                 isFirst: true,
                                                 onPackageSelected: onPackageSelected,
-                                                updatingPackages: updatingPackages,
                                                 brewManager: brewManager,
                                                 onUpdateAll: filteredOutdated.count > 1 ? {
                                                     updateAllOutdated(packages: filteredOutdated)
@@ -273,7 +256,7 @@ struct SearchInstallSection: View {
                                         let formulaePackages = brewManager.installedByCategory[.formulae] ?? []
                                         let searchFiltered = searchQuery.isEmpty ? formulaePackages : formulaePackages.filter { matchesSearchQuery($0, query: searchQuery) }
                                         let filteredFormulae = showOnlyInstalledOnRequest ? searchFiltered.filter { package in
-                                            brewManager.installedFormulae.first(where: { $0.name == package.name })?.installedOnRequest == true
+                                            brewManager.installedPackage(for: package.id)?.installedOnRequest == true
                                         } : searchFiltered
 
                                         InstalledCategoryView(
@@ -289,7 +272,6 @@ struct SearchInstallSection: View {
                                             },
                                             isFirst: !isOutdatedVisible,
                                             onPackageSelected: onPackageSelected,
-                                            updatingPackages: updatingPackages,
                                             brewManager: brewManager,
                                             onUpdateAll: nil,
                                             colorScheme: colorScheme,
@@ -314,7 +296,6 @@ struct SearchInstallSection: View {
                                             },
                                             isFirst: false,
                                             onPackageSelected: onPackageSelected,
-                                            updatingPackages: updatingPackages,
                                             brewManager: brewManager,
                                             onUpdateAll: nil,
                                             colorScheme: colorScheme,
@@ -339,8 +320,6 @@ struct SearchInstallSection: View {
                                                 },
                                                 isFirst: true,
                                                 onPackageSelected: onPackageSelected,
-                                                updatingPackages: updatingPackages,
-                                                brewManager: brewManager,
                                                 colorScheme: colorScheme
                                             )
                                         }
@@ -361,8 +340,6 @@ struct SearchInstallSection: View {
                                                 },
                                                 isFirst: false,
                                                 onPackageSelected: onPackageSelected,
-                                                updatingPackages: updatingPackages,
-                                                brewManager: brewManager,
                                                 colorScheme: colorScheme
                                             )
                                         }
@@ -421,67 +398,41 @@ struct SearchInstallSection: View {
 
 struct SearchResultRowView: View {
     let result: HomebrewSearchResult
-    let isCask: Bool
+    private var isCask: Bool { result.isCask }
     let onInfoTapped: () -> Void
-    let updatingPackages: Set<String>
     @EnvironmentObject var brewManager: HomebrewManager
     @Environment(\.colorScheme) var colorScheme
     @AppStorage("settings.general.confirmAlert") private var confirmAlert: Bool = false
     @State private var isHovered: Bool = false
     @State private var isInstalling: Bool = false
-    @State private var isUninstalling: Bool = false
+    @State private var pendingUninstall: HomebrewUninstallRequest?
     @State private var showInstallAlert: Bool = false
     @State private var showUpdateAlert: Bool = false
     @State private var showUninstallAlert: Bool = false
-    @State private var localPinState: Bool?  // Local state for immediate UI update
 
-    private var isAlreadyInstalled: Bool {
-        // Extract short name from full name (e.g., "mhaeuser/mhaeuser/battery-toolkit" -> "battery-toolkit")
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
-        if isCask {
-            return brewManager.installedCasks.contains { installedPackage in
-                installedPackage.name == result.name || installedPackage.name == shortName
-            }
-        } else {
-            return brewManager.installedFormulae.contains { installedPackage in
-                installedPackage.name == result.name || installedPackage.name == shortName
-            }
-        }
+    private var installedPackage: InstalledPackage? {
+        brewManager.installedPackage(for: result.id)
     }
 
+    private var isAlreadyInstalled: Bool { installedPackage != nil }
+
     private var isOutdated: Bool {
-        guard isAlreadyInstalled else { return false }
-
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
-        // Check if package is in the outdated set from brew outdated
-        return brewManager.outdatedPackagesMap.keys.contains(result.name) ||
-               brewManager.outdatedPackagesMap.keys.contains(shortName)
+        isAlreadyInstalled && brewManager.outdatedPackagesMap[result.id] != nil
     }
 
     private var isPinned: Bool {
-        guard !isCask && isAlreadyInstalled else { return false }
-
-        // Use local state if available (for immediate UI update)
-        if let localState = localPinState {
-            return localState
-        }
-
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
-        // Check if package is pinned in installed formulae
-        return brewManager.installedFormulae.first(where: { $0.name == result.name || $0.name == shortName })?.isPinned ?? false
+        !isCask && installedPackage?.isPinned == true
     }
 
     private var appIcon: NSImage? {
         guard isCask else { return nil }
 
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
+        let id = result.id
+        let shortName = id.name
 
         // Try 1: Find matching app in AppState.shared.sortedApps by cask name (preferred)
         if let app = AppState.shared.sortedApps.first(where: { appInfo in
-            appInfo.cask == result.name || appInfo.cask == shortName
+            id.matchesCask(appInfo.cask)
         }) {
             return app.appIcon
         }
@@ -508,11 +459,11 @@ struct SearchResultRowView: View {
     private var displayedName: String {
         // For installed casks, prefer the actual app name over the cask display name
         if isCask && isAlreadyInstalled {
-            let shortName = result.name.components(separatedBy: "/").last ?? result.name
+            let id = result.id
 
             // Find matching app in AppState.shared.sortedApps by cask name
             if let app = AppState.shared.sortedApps.first(where: { appInfo in
-                appInfo.cask == result.name || appInfo.cask == shortName
+                id.matchesCask(appInfo.cask)
             }) {
                 return app.appName  // Use the actual app name (e.g., "Yandex Disk")
             }
@@ -523,35 +474,27 @@ struct SearchResultRowView: View {
     }
 
     private func getPackageSize() -> String? {
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
-        if isCask {
-            return brewManager.installedCasks.first(where: { $0.name == result.name || $0.name == shortName })?.size
-        } else {
-            return brewManager.installedFormulae.first(where: { $0.name == result.name || $0.name == shortName })?.size
-        }
+        installedPackage?.size
     }
 
     private func calculateSize() async {
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
         if isCask {
             // Calculate cask size from AppState.sortedApps
-            let (sizeBytes, sizeFormatted) = await HomebrewController.shared.calculateCaskSize(name: result.name)
+            let (sizeBytes, sizeFormatted) = await HomebrewController.shared.calculateCaskSize(name: result.id.name)
 
             await MainActor.run {
-                if let index = brewManager.installedCasks.firstIndex(where: { $0.name == result.name || $0.name == shortName }) {
+                if let index = brewManager.installedCasks.firstIndex(where: { $0.id == result.id }) {
                     brewManager.installedCasks[index].size = sizeFormatted
                     brewManager.installedCasks[index].sizeBytes = sizeBytes
                 }
             }
         } else {
             // Calculate formula size from Cellar directory
-            guard let version = result.version else { return }
-            let (sizeBytes, sizeFormatted) = await HomebrewController.shared.calculateFormulaSize(name: result.name, version: version)
+            guard let version = installedPackage?.version else { return }
+            let (sizeBytes, sizeFormatted) = await HomebrewController.shared.calculateFormulaSize(name: result.id.name, version: version)
 
             await MainActor.run {
-                if let index = brewManager.installedFormulae.firstIndex(where: { $0.name == result.name || $0.name == shortName }) {
+                if let index = brewManager.installedFormulae.firstIndex(where: { $0.id == result.id }) {
                     brewManager.installedFormulae[index].size = sizeFormatted
                     brewManager.installedFormulae[index].sizeBytes = sizeBytes
                 }
@@ -561,15 +504,16 @@ struct SearchResultRowView: View {
 
     @ViewBuilder
     private var actionButtons: some View {
-        if isInstalling || updatingPackages.contains(result.name) {
+        let isUpdating = brewManager.upgrades.inProgress.contains(result.id)
+        if isInstalling || isUpdating {
             HStack(spacing: 6) {
                 ProgressView()
                     .scaleEffect(0.8)
-                Text("Installing...")
+                Text(isUpdating ? "Updating..." : "Installing...")
                     .font(.caption)
                     .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
             }
-        } else if isUninstalling {
+        } else if brewManager.upgrades.isUninstalling(result.id) {
             HStack(spacing: 6) {
                 ProgressView()
                     .scaleEffect(0.8)
@@ -590,11 +534,7 @@ struct SearchResultRowView: View {
                 .foregroundStyle(.orange)
 
                 Button("Uninstall") {
-                    if confirmAlert {
-                        showUninstallAlert = true
-                    } else {
-                        performUninstall()
-                    }
+                    requestUninstall()
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.red)
@@ -602,11 +542,7 @@ struct SearchResultRowView: View {
             .frame(alignment: .trailing)
         } else if isAlreadyInstalled {
             Button("Uninstall") {
-                if confirmAlert {
-                    showUninstallAlert = true
-                } else {
-                    performUninstall()
-                }
+                requestUninstall()
             }
             .buttonStyle(.plain)
             .foregroundStyle(.red)
@@ -626,7 +562,7 @@ struct SearchResultRowView: View {
     @ViewBuilder
     private var secondaryActionButtons: some View {
         // Tap indicator (custom taps only)
-        if let tap = result.tap, tap != "homebrew/core" && tap != "homebrew/cask" {
+        if let tap = result.id.tap {
             Image(systemName: "spigot")
                 .font(.system(size: 14))
                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
@@ -636,49 +572,19 @@ struct SearchResultRowView: View {
         // Pin button (formulae only, and only if installed)
         if !isCask && isAlreadyInstalled {
             Button {
-                // Capture current state before toggling
-                let currentlyPinned = isPinned
-
-                // Toggle local state immediately for instant UI feedback
-                localPinState = !currentlyPinned
-
-                // Perform actual pin/unpin in background
-                Task {
-                    do {
-                        if currentlyPinned {
-                            try await HomebrewController.shared.unpinPackage(name: result.name)
-                        } else {
-                            try await HomebrewController.shared.pinPackage(name: result.name)
-                        }
-
-                        // Update the installed formula's isPinned status
-                        await MainActor.run {
-                            let shortName = result.name.components(separatedBy: "/").last ?? result.name
-                            if let index = brewManager.installedFormulae.firstIndex(where: {
-                                $0.name == result.name || $0.name == shortName
-                            }) {
-                                var updatedFormula = brewManager.installedFormulae[index]
-                                updatedFormula.isPinned = !currentlyPinned
-                                brewManager.installedFormulae[index] = updatedFormula
-                            }
-                        }
-                    } catch {
-                        printOS("Failed to toggle pin: \(error)")
-                        // Revert local state on error
-                        localPinState = currentlyPinned
-                    }
-                }
+                brewManager.startPinChange(!isPinned, for: result.id)
             } label: {
                 Image(systemName: isPinned ? "pin.fill" : "pin")
                     .font(.system(size: 14))
                     .foregroundStyle(isPinned ? .orange : ThemeColors.shared(for: colorScheme).secondaryText)
             }
             .buttonStyle(.plain)
+            .disabled(brewManager.upgrades.isBusy(result.id))
             .help(isPinned ? "Unpin version" : "Pin version")
         }
 
         // Info button (hide for tap packages - no API available)
-        if result.tap == nil || result.tap == "homebrew/core" || result.tap == "homebrew/cask" {
+        if result.id.tap == nil {
             Button {
                 onInfoTapped()
             } label: {
@@ -720,10 +626,10 @@ struct SearchResultRowView: View {
                         .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
 
                     // Show version if available
-                    if let version = result.version {
+                    if let version = installedPackage?.version ?? result.version {
                         if isAlreadyInstalled {
                             // Installed package - check if outdated and show update arrow
-                            if let versions = brewManager.getOutdatedVersions(for: result.name) {
+                            if let versions = brewManager.outdatedPackagesMap[result.id] {
                                 // Match Updater view color scheme: orange (outdated) → green (new)
                                 (Text(verbatim: "(")
                                     .foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText) +
@@ -737,13 +643,13 @@ struct SearchResultRowView: View {
                                     .foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText))
                                     .font(.footnote)
                             } else {
-                                Text(verbatim: "(\(version.stripBrewRevisionSuffix()))")
+                                Text(verbatim: "(\(isCask ? version.stripBrewRevisionSuffix() : version))")
                                     .font(.footnote)
                                     .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                             }
                         } else {
                             // Not installed - show available version
-                            Text(verbatim: "(\(version.stripBrewRevisionSuffix()))")
+                            Text(verbatim: "(\(isCask ? version.stripBrewRevisionSuffix() : version))")
                                 .font(.footnote)
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.8))
                         }
@@ -770,7 +676,7 @@ struct SearchResultRowView: View {
                     Text("Calculating...")
                         .font(.caption)
                         .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .task(id: result.name) {
+                        .task(id: result.id) {
                             await calculateSize()
                         }
                 }
@@ -778,6 +684,7 @@ struct SearchResultRowView: View {
 
             // Install/Uninstall/Update action buttons
             actionButtons
+                .disabled(brewManager.upgrades.isBusy(result.id))
 
             // Tap indicator, Pin and Info buttons
             secondaryActionButtons
@@ -804,14 +711,7 @@ struct SearchResultRowView: View {
             // which correctly gets the app bundle size from AppInfo
             guard isAlreadyInstalled else { return }
 
-            let shortName = result.name.components(separatedBy: "/").last ?? result.name
-            let sizeBytes: Int64?
-
-            if isCask {
-                sizeBytes = brewManager.installedCasks.first(where: { $0.name == result.name || $0.name == shortName })?.sizeBytes
-            } else {
-                sizeBytes = brewManager.installedFormulae.first(where: { $0.name == result.name || $0.name == shortName })?.sizeBytes
-            }
+            let sizeBytes = installedPackage?.sizeBytes
 
             // If size is nil or 0, calculate it directly from disk
             if sizeBytes == nil || sizeBytes == 0 {
@@ -834,7 +734,7 @@ struct SearchResultRowView: View {
                         try await HomebrewController.shared.installPackage(name: result.name, cask: isCask)
 
                         // Targeted refresh - only update this newly installed package (much faster than full scan)
-                        await brewManager.refreshSpecificPackages([result.name])
+                        await brewManager.refreshSpecificPackages([result.id])
 
                         // Refresh AppState.sortedApps to include newly installed GUI app (casks only)
                         if isCask {
@@ -852,85 +752,17 @@ struct SearchResultRowView: View {
         }
         .alert("Update \(result.displayName ?? result.name)?", isPresented: $showUpdateAlert) {
             Button("Cancel", role: .cancel) { }
-            Button("Update") {
-                Task {
-                    await MainActor.run { isInstalling = true }
-                    defer { Task { @MainActor in isInstalling = false } }
-
-                    do {
-                        try await HomebrewController.shared.upgradePackage(name: result.name)
-
-                        // Targeted refresh - only update this specific package (much faster than full scan)
-                        await brewManager.refreshSpecificPackages([result.name])
-
-                        // Refresh AppState.sortedApps to reflect updated version (casks only)
-                        if isCask {
-                            // Flush bundle cache for the app before reloading (version changed)
-                            if let matchingApp = findAppByCask(result.name) {
-                                flushBundleCaches(for: [matchingApp])
-                            }
-
-                            await loadAndUpdateCaskApp(caskName: result.name)
-                        }
-                    } catch {
-                        printOS("Error updating package \(result.name): \(error)")
-                    }
-                }
-            }
+            Button("Update") { performUpdate() }
         } message: {
             Text("This will upgrade \(result.displayName ?? result.name) to the latest version using Homebrew. This may take several minutes.")
         }
-        .alert("Uninstall \(result.displayName ?? result.name)?", isPresented: $showUninstallAlert) {
-            Button("Cancel", role: .cancel) { }
-            Button("Uninstall", role: .destructive) {
-                Task {
-                    await MainActor.run { isUninstalling = true }
-                    defer { Task { @MainActor in isUninstalling = false } }
-
-                    do {
-                        try await HomebrewUninstaller.shared.uninstallPackage(name: result.name, cask: isCask, zap: true)
-
-                        // Remove from installed lists instead of full refresh
-                        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-                        if isCask {
-                            await MainActor.run {
-                                brewManager.installedCasks.removeAll { $0.name == result.name || $0.name == shortName }
-                            }
-
-                            // Refresh AppState.sortedApps to remove uninstalled app (casks only)
-                            let folderPaths = await MainActor.run { FolderSettingsManager.shared.folderPaths }
-
-                            // Optimized: Only flush bundle for the uninstalled app (if still exists)
-                            if let matchingApp = findAppByCask(result.name) {
-                                flushBundleCaches(for: [matchingApp])
-                            } else {
-                                flushBundleCaches(for: AppState.shared.sortedApps)  // Fallback
-                            }
-
-                            invalidateCaskLookupCache()
-                            await loadAppsAsync(folderPaths: folderPaths, useStreaming: false)
-                        } else {
-                            await MainActor.run {
-                                brewManager.installedFormulae.removeAll { $0.name == result.name || $0.name == shortName }
-                            }
-                        }
-                        await MainActor.run {
-                            brewManager.outdatedPackagesMap.removeValue(forKey: result.name)
-                            brewManager.outdatedPackagesMap.removeValue(forKey: shortName)
-                        }
-
-                        // Refresh categorized view to update UI (for both casks and formulae)
-                        await MainActor.run {
-                            brewManager.updateInstalledCategories()
-                        }
-                    } catch let error as HomebrewError {
-                        handleBrewUninstallError(error, packageName: result.name, brewManager: brewManager)
-                    } catch {
-                        printOS("Error uninstalling package \(result.name): \(error)")
-                    }
-                }
+        .alert("Uninstall \(result.displayName ?? result.name)?", isPresented: $showUninstallAlert, presenting: pendingUninstall) { request in
+            Button("Cancel", role: .cancel) {
+                brewManager.upgrades.cancelUninstall(request)
+                pendingUninstall = nil
             }
-        } message: {
+            Button("Uninstall", role: .destructive) { performUninstall(request) }
+        } message: { _ in
             Text("This will completely uninstall \(result.displayName ?? result.name) and remove all associated files. This action cannot be undone.")
         }
     }
@@ -946,7 +778,7 @@ struct SearchResultRowView: View {
                 try await HomebrewController.shared.installPackage(name: result.name, cask: isCask)
 
                 // Targeted refresh - only update this newly installed package (much faster than full scan)
-                await brewManager.refreshSpecificPackages([result.name])
+                await brewManager.refreshSpecificPackages([result.id])
 
                 // Refresh AppState.sortedApps to include newly installed GUI app (casks only)
                 if isCask {
@@ -959,39 +791,15 @@ struct SearchResultRowView: View {
     }
 
     private func performUpdate() {
-        Task {
-            await MainActor.run { isInstalling = true }
-            defer { Task { @MainActor in isInstalling = false } }
+        let id = result.id
+        guard !brewManager.upgrades.begin([id], outdated: brewManager.outdatedPackagesMap).isEmpty else { return }
+
+        Task { @MainActor in
+            defer { brewManager.upgrades.finish(id) }
 
             do {
-                // Check if formula is pinned before updating
-                let wasPinned = isPinned
-
-                // If pinned, unpin before updating
-                if wasPinned {
-                    try await HomebrewController.shared.unpinPackage(name: result.name)
-                }
-
-                // Perform the update
-                var updateSucceeded = false
-                do {
-                    try await HomebrewController.shared.upgradePackage(name: result.name)
-                    updateSucceeded = true
-                } catch {
-                    // Re-pin if update failed and package was originally pinned
-                    if wasPinned {
-                        try? await HomebrewController.shared.pinPackage(name: result.name)
-                    }
-                    throw error  // Re-throw to be caught by outer catch
-                }
-
-                // Re-pin at new version if update succeeded and was originally pinned
-                if wasPinned && updateSucceeded {
-                    try await HomebrewController.shared.pinPackage(name: result.name)
-                }
-
-                // Targeted refresh - only update this specific package (much faster than full scan)
-                await brewManager.refreshSpecificPackages([result.name])
+                try await brewManager.upgradePackage(id, temporarilyUnpin: true)
+                await brewManager.refreshSpecificPackages([id])
 
                 // Refresh AppState.sortedApps to reflect updated version (casks only)
                 if isCask {
@@ -1008,52 +816,39 @@ struct SearchResultRowView: View {
         }
     }
 
-    private func performUninstall() {
-        Task {
-            await MainActor.run { isUninstalling = true }
-            defer { Task { @MainActor in isUninstalling = false } }
+    private func requestUninstall() {
+        guard let request = brewManager.prepareUninstall(result.id) else { return }
+        if confirmAlert {
+            pendingUninstall = request
+            showUninstallAlert = true
+        } else {
+            performUninstall(request)
+        }
+    }
 
-            do {
-                try await HomebrewUninstaller.shared.uninstallPackage(name: result.name, cask: isCask, zap: true)
-
-                // Remove from installed lists instead of full refresh
-                let shortName = result.name.components(separatedBy: "/").last ?? result.name
-                if isCask {
-                    await MainActor.run {
-                        brewManager.installedCasks.removeAll { $0.name == result.name || $0.name == shortName }
-                    }
-
-                    // Refresh AppState.sortedApps to remove uninstalled app (casks only)
-                    let folderPaths = await MainActor.run { FolderSettingsManager.shared.folderPaths }
-
-                    // Optimized: Only flush bundle for the uninstalled app (if still exists)
-                    if let matchingApp = findAppByCask(result.name) {
+    private func performUninstall(_ request: HomebrewUninstallRequest) {
+        pendingUninstall = nil
+        let manager = brewManager
+        manager.startUninstall(request) { id in
+            try await HomebrewUninstaller.shared.uninstallPackage(name: id.fullName, cask: id.isCask, zap: true)
+        } completion: { outcome in
+            switch outcome {
+            case .success:
+                guard request.id.isCask else { return }
+                Task { @MainActor in
+                    let folderPaths = FolderSettingsManager.shared.folderPaths
+                    if let matchingApp = findAppByCask(request.id.name) {
                         flushBundleCaches(for: [matchingApp])
                     } else {
-                        flushBundleCaches(for: AppState.shared.sortedApps)  // Fallback
+                        flushBundleCaches(for: AppState.shared.sortedApps)
                     }
-
                     invalidateCaskLookupCache()
-
                     await loadAppsAsync(folderPaths: folderPaths, useStreaming: false)
-                } else {
-                    await MainActor.run {
-                        brewManager.installedFormulae.removeAll { $0.name == result.name || $0.name == shortName }
-                    }
                 }
-                await MainActor.run {
-                    brewManager.outdatedPackagesMap.removeValue(forKey: result.name)
-                    brewManager.outdatedPackagesMap.removeValue(forKey: shortName)
-                }
-
-                // Refresh categorized view to update UI (for both casks and formulae)
-                await MainActor.run {
-                    brewManager.updateInstalledCategories()
-                }
-            } catch let error as HomebrewError {
-                handleBrewUninstallError(error, packageName: result.name, brewManager: brewManager)
-            } catch {
-                printOS("Error uninstalling package \(result.name): \(error)")
+            case .failure(let error as HomebrewError):
+                handleBrewUninstallError(error, package: request.id, brewManager: manager)
+            case .failure(let error):
+                printOS("Error uninstalling package \(request.id.fullName): \(error)")
             }
         }
     }
@@ -1076,12 +871,7 @@ struct PackageDetailsDrawer: View {
     @State private var packageDetails: PackageDetailsType?  // Type-safe package details
 
     private var isAlreadyInstalled: Bool {
-        let shortName = package.name.components(separatedBy: "/").last ?? package.name
-        if isCask {
-            return brewManager.installedCasks.contains { $0.name == package.name || $0.name == shortName }
-        } else {
-            return brewManager.installedFormulae.contains { $0.name == package.name || $0.name == shortName }
-        }
+        brewManager.installedPackage(for: package.id) != nil
     }
 
     // Check if package data is incomplete (from installed package conversion)
@@ -1204,6 +994,10 @@ struct FormulaDetailsView: View {
     @State private var fileCount: Int?
     @State private var totalSize: Int64?
 
+    private var installedFormula: InstalledPackage? {
+        brewManager.installedPackage(for: HomebrewPackageID(name: formula.name, isCask: false, tap: formula.tap))
+    }
+
     var body: some View {
         ScrollView(.vertical, showsIndicators: scrollIndicators) {
             VStack(alignment: .leading, spacing: 16) {
@@ -1221,9 +1015,7 @@ struct FormulaDetailsView: View {
                                     .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
 
                                 // Show pinned icon if this formula is pinned
-                                if let installedFormula = brewManager.installedFormulae.first(where: {
-                                    $0.name == formula.name || $0.name == formula.name.components(separatedBy: "/").last
-                                }), installedFormula.isPinned {
+                                if installedFormula?.isPinned == true {
                                     Image(systemName: "pin.fill")
                                         .font(.caption)
                                         .foregroundStyle(.orange)
@@ -1319,10 +1111,8 @@ struct FormulaDetailsView: View {
             let brewPrefix = HomebrewController.shared.brewPrefix
 
             // Find the installed version from brewManager
-            if let installedFormula = brewManager.installedFormulae.first(where: {
-                $0.name == formula.name || $0.name == formula.name.components(separatedBy: "/").last
-            }), let version = installedFormula.version {
-                let cellarPath = "\(brewPrefix)/Cellar/\(formula.name)/\(version)"
+            if let installedFormula, let version = installedFormula.version {
+                let cellarPath = "\(brewPrefix)/Cellar/\(installedFormula.id.name)/\(version)"
 
                 // Calculate file count and total size
                 if let enumerator = FileManager.default.enumerator(atPath: cellarPath) {
@@ -2181,7 +1971,7 @@ struct ReplacementButton: View {
                     try await HomebrewController.shared.installPackage(name: name, cask: isCask)
 
                     // Targeted refresh - only update this newly installed package (much faster than full scan)
-                    await brewManager.refreshSpecificPackages([name])
+                    await brewManager.refreshSpecificPackages([HomebrewPackageID(name: name, isCask: isCask)])
                 } catch {
                     printOS("Failed to install replacement \(name): \(error)")
                 }
@@ -2673,7 +2463,7 @@ struct InstallButtonSection: View {
                         try await HomebrewController.shared.installPackage(name: packageName, cask: isCask)
 
                         // Targeted refresh - only update this newly installed package (much faster than full scan)
-                        await brewManager.refreshSpecificPackages([packageName])
+                        await brewManager.refreshSpecificPackages([HomebrewPackageID(name: packageName, isCask: isCask)])
 
                         // Refresh AppState.sortedApps to include newly installed GUI app (casks only)
                         if isCask {
@@ -2699,7 +2489,6 @@ struct InstalledCategoryView: View {
     let onToggle: () -> Void
     let isFirst: Bool
     let onPackageSelected: (HomebrewSearchResult, Bool) -> Void
-    let updatingPackages: Set<String>
     let brewManager: HomebrewManager
     let onUpdateAll: (() -> Void)?
     let colorScheme: ColorScheme
@@ -2714,10 +2503,8 @@ struct InstalledCategoryView: View {
             // Sort by size bytes (largest first)
             // Get size from InstalledPackage
             return packages.sorted { pkg1, pkg2 in
-                let size1 = brewManager.installedFormulae.first(where: { $0.name == pkg1.name })?.sizeBytes ??
-                           brewManager.installedCasks.first(where: { $0.name == pkg1.name })?.sizeBytes ?? 0
-                let size2 = brewManager.installedFormulae.first(where: { $0.name == pkg2.name })?.sizeBytes ??
-                           brewManager.installedCasks.first(where: { $0.name == pkg2.name })?.sizeBytes ?? 0
+                let size1 = brewManager.installedPackage(for: pkg1.id)?.sizeBytes ?? 0
+                let size2 = brewManager.installedPackage(for: pkg2.id)?.sizeBytes ?? 0
                 return size1 > size2
             }
         }
@@ -2788,7 +2575,7 @@ struct InstalledCategoryView: View {
                     .help("Sort by \(sortOption.rawValue)")
 
                     // Show "Update All" button if provided
-                    if let onUpdateAll = onUpdateAll {
+                    if let onUpdateAll, packages.contains(where: { !brewManager.upgrades.isBusy($0.id) }) {
                         Button {
                             onUpdateAll()
                         } label: {
@@ -2810,12 +2597,7 @@ struct InstalledCategoryView: View {
                     ForEach(sortedPackages) { result in
                         SearchResultRowView(
                             result: result,
-                            isCask: brewManager.installedCasks.contains(where: { $0.name == result.name }),
-                            onInfoTapped: {
-                                let isCask = brewManager.installedCasks.contains(where: { $0.name == result.name })
-                                onPackageSelected(result, isCask)
-                            },
-                            updatingPackages: updatingPackages
+                            onInfoTapped: { onPackageSelected(result, result.isCask) }
                         )
                     }
                 }
@@ -2832,8 +2614,6 @@ struct AvailableCategoryView: View {
     let onToggle: () -> Void
     let isFirst: Bool
     let onPackageSelected: (HomebrewSearchResult, Bool) -> Void
-    let updatingPackages: Set<String>
-    let brewManager: HomebrewManager
     let colorScheme: ColorScheme
 
     var body: some View {
@@ -2873,11 +2653,7 @@ struct AvailableCategoryView: View {
                     ForEach(packages) { result in
                         SearchResultRowView(
                             result: result,
-                            isCask: category == .casks,
-                            onInfoTapped: {
-                                onPackageSelected(result, category == .casks)
-                            },
-                            updatingPackages: updatingPackages
+                            onInfoTapped: { onPackageSelected(result, result.isCask) }
                         )
                     }
                 }
@@ -3002,7 +2778,7 @@ private func handleBrewInstallError(_ error: HomebrewError, packageName: String,
                 Task {
                     do {
                         try await HomebrewController.shared.installPackage(name: packageName, cask: isCask, force: true)
-                        await brewManager.refreshSpecificPackages([packageName])
+                        await brewManager.refreshSpecificPackages([HomebrewPackageID(name: packageName, isCask: isCask)])
                     } catch {
                         printOS("Error force installing \(packageName): \(error)")
                     }
@@ -3019,7 +2795,7 @@ private func handleBrewInstallError(_ error: HomebrewError, packageName: String,
                 Task {
                     do {
                         try await HomebrewController.shared.installPackage(name: packageName, cask: isCask, force: true)
-                        await brewManager.refreshSpecificPackages([packageName])
+                        await brewManager.refreshSpecificPackages([HomebrewPackageID(name: packageName, isCask: isCask)])
                     } catch {
                         printOS("Error force installing \(packageName): \(error)")
                     }
@@ -3036,27 +2812,22 @@ private func handleBrewInstallError(_ error: HomebrewError, packageName: String,
     }
 }
 
-private func handleBrewUninstallError(_ error: HomebrewError, packageName: String, brewManager: HomebrewManager) {
+@MainActor
+private func handleBrewUninstallError(_ error: HomebrewError, package: HomebrewPackageID, brewManager: HomebrewManager) {
+    let packageName = package.fullName
     switch error {
     case .dependencyConflict(_, let dependents):
+        guard let retry = brewManager.prepareUninstall(package) else { return }
         let depList = dependents.joined(separator: ", ")
         showCustomAlert(
             title: "Dependency Conflict",
             message: "Cannot uninstall \(packageName) because it is required by: \(depList). Would you like to uninstall it anyway (ignoring dependencies)?",
             style: .warning,
             onOk: {
-                Task {
-                    do {
-                        try await HomebrewController.shared.uninstallPackage(name: packageName, ignoreDependencies: true)
-                        let shortName = packageName.components(separatedBy: "/").last ?? packageName
-                        await MainActor.run {
-                            brewManager.installedCasks.removeAll { $0.name == packageName || $0.name == shortName }
-                            brewManager.installedFormulae.removeAll { $0.name == packageName || $0.name == shortName }
-                            brewManager.outdatedPackagesMap.removeValue(forKey: packageName)
-                            brewManager.outdatedPackagesMap.removeValue(forKey: shortName)
-                            brewManager.updateInstalledCategories()
-                        }
-                    } catch {
+                brewManager.startUninstall(retry) { id in
+                    try await HomebrewController.shared.uninstallPackage(id, ignoreDependencies: true)
+                } completion: { outcome in
+                    if case .failure(let error) = outcome {
                         printOS("Error uninstalling \(packageName) with --ignore-dependencies: \(error)")
                     }
                 }

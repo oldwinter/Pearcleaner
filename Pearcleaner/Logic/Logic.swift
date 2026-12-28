@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 10/31/23.
+//  Modified by oldwinter to share the Application Support exclusions with uninstall discovery.
 //
 
 import AlinFoundation
@@ -384,11 +385,6 @@ func listAppSupportDirectories() -> [String] {
     let fileManager = FileManager.default
     let home = fileManager.homeDirectoryForCurrentUser
     let appSupportLocation = home.appendingPathComponent("Library/Application Support").path
-    let exclusions = Set([
-        "MobileSync", ".DS_Store", "Xcode", "SyncServices", "networkserviceproxy", "DiskImages",
-        "CallHistoryTransactions", "App Store", "CloudDocs", "icdd", "iCloud", "Instruments",
-        "AddressBook", "FaceTime", "AskPermission", "CallHistoryDB",
-    ])
     let exclusionRegex = try! NSRegularExpression(pattern: "\\bcom\\.apple\\b", options: [])
 
     do {
@@ -409,7 +405,7 @@ func listAppSupportDirectories() -> [String] {
             exclusionRegex.firstMatch(
                 in: directoryName, options: [],
                 range: NSRange(location: 0, length: directoryName.utf16.count)) != nil
-            if exclusions.contains(directoryName) || excludeByRegex {
+            if appSupportExclusions.contains(directoryName) || excludeByRegex {
                 return nil
             }
             return directoryName
