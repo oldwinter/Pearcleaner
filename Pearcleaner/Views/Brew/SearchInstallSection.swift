@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: coordinate row actions with pending pin and upgrade commands by installation.
+// Modified in this fork: share uninstall, pin and upgrade state across rows for each installation.
 
 import SwiftUI
 import AlinFoundation
@@ -405,7 +405,7 @@ struct SearchResultRowView: View {
     @AppStorage("settings.general.confirmAlert") private var confirmAlert: Bool = false
     @State private var isHovered: Bool = false
     @State private var isInstalling: Bool = false
-    @State private var isUninstalling: Bool = false
+    @State private var pendingUninstall: HomebrewUninstallRequest?
     @State private var showInstallAlert: Bool = false
     @State private var showUpdateAlert: Bool = false
     @State private var showUninstallAlert: Bool = false
@@ -513,7 +513,7 @@ struct SearchResultRowView: View {
                     .font(.caption)
                     .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
             }
-        } else if isUninstalling {
+        } else if brewManager.upgrades.isUninstalling(result.id) {
             HStack(spacing: 6) {
                 ProgressView()
                     .scaleEffect(0.8)
@@ -534,11 +534,7 @@ struct SearchResultRowView: View {
                 .foregroundStyle(.orange)
 
                 Button("Uninstall") {
-                    if confirmAlert {
-                        showUninstallAlert = true
-                    } else {
-                        performUninstall()
-                    }
+                    requestUninstall()
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.red)
@@ -546,11 +542,7 @@ struct SearchResultRowView: View {
             .frame(alignment: .trailing)
         } else if isAlreadyInstalled {
             Button("Uninstall") {
-                if confirmAlert {
-                    showUninstallAlert = true
-                } else {
-                    performUninstall()
-                }
+                requestUninstall()
             }
             .buttonStyle(.plain)
             .foregroundStyle(.red)
@@ -764,10 +756,13 @@ struct SearchResultRowView: View {
         } message: {
             Text("This will upgrade \(result.displayName ?? result.name) to the latest version using Homebrew. This may take several minutes.")
         }
-        .alert("Uninstall \(result.displayName ?? result.name)?", isPresented: $showUninstallAlert) {
-            Button("Cancel", role: .cancel) { }
-            Button("Uninstall", role: .destructive) { performUninstall() }
-        } message: {
+        .alert("Uninstall \(result.displayName ?? result.name)?", isPresented: $showUninstallAlert, presenting: pendingUninstall) { request in
+            Button("Cancel", role: .cancel) {
+                brewManager.upgrades.cancelUninstall(request)
+                pendingUninstall = nil
+            }
+            Button("Uninstall", role: .destructive) { performUninstall(request) }
+        } message: { _ in
             Text("This will completely uninstall \(result.displayName ?? result.name) and remove all associated files. This action cannot be undone.")
         }
     }
@@ -821,34 +816,39 @@ struct SearchResultRowView: View {
         }
     }
 
-    private func performUninstall() {
-        Task {
-            await MainActor.run { isUninstalling = true }
-            defer { Task { @MainActor in isUninstalling = false } }
+    private func requestUninstall() {
+        guard let request = brewManager.prepareUninstall(result.id) else { return }
+        if confirmAlert {
+            pendingUninstall = request
+            showUninstallAlert = true
+        } else {
+            performUninstall(request)
+        }
+    }
 
-            do {
-                try await HomebrewUninstaller.shared.uninstallPackage(name: result.id.fullName, cask: isCask, zap: true)
-
-                brewManager.removeInstalledPackage(result.id)
-                if isCask {
-                    // Refresh AppState.sortedApps to remove uninstalled app (casks only)
-                    let folderPaths = await MainActor.run { FolderSettingsManager.shared.folderPaths }
-
-                    // Optimized: Only flush bundle for the uninstalled app (if still exists)
-                    if let matchingApp = findAppByCask(result.name) {
+    private func performUninstall(_ request: HomebrewUninstallRequest) {
+        pendingUninstall = nil
+        let manager = brewManager
+        manager.startUninstall(request) { id in
+            try await HomebrewUninstaller.shared.uninstallPackage(name: id.fullName, cask: id.isCask, zap: true)
+        } completion: { outcome in
+            switch outcome {
+            case .success:
+                guard request.id.isCask else { return }
+                Task { @MainActor in
+                    let folderPaths = FolderSettingsManager.shared.folderPaths
+                    if let matchingApp = findAppByCask(request.id.name) {
                         flushBundleCaches(for: [matchingApp])
                     } else {
-                        flushBundleCaches(for: AppState.shared.sortedApps)  // Fallback
+                        flushBundleCaches(for: AppState.shared.sortedApps)
                     }
-
                     invalidateCaskLookupCache()
-
                     await loadAppsAsync(folderPaths: folderPaths, useStreaming: false)
                 }
-            } catch let error as HomebrewError {
-                handleBrewUninstallError(error, package: result.id, brewManager: brewManager)
-            } catch {
-                printOS("Error uninstalling package \(result.name): \(error)")
+            case .failure(let error as HomebrewError):
+                handleBrewUninstallError(error, package: request.id, brewManager: manager)
+            case .failure(let error):
+                printOS("Error uninstalling package \(request.id.fullName): \(error)")
             }
         }
     }
@@ -2812,21 +2812,22 @@ private func handleBrewInstallError(_ error: HomebrewError, packageName: String,
     }
 }
 
+@MainActor
 private func handleBrewUninstallError(_ error: HomebrewError, package: HomebrewPackageID, brewManager: HomebrewManager) {
     let packageName = package.fullName
     switch error {
     case .dependencyConflict(_, let dependents):
+        guard let retry = brewManager.prepareUninstall(package) else { return }
         let depList = dependents.joined(separator: ", ")
         showCustomAlert(
             title: "Dependency Conflict",
             message: "Cannot uninstall \(packageName) because it is required by: \(depList). Would you like to uninstall it anyway (ignoring dependencies)?",
             style: .warning,
             onOk: {
-                Task {
-                    do {
-                        try await HomebrewController.shared.uninstallPackage(package, ignoreDependencies: true)
-                        await MainActor.run { brewManager.removeInstalledPackage(package) }
-                    } catch {
+                brewManager.startUninstall(retry) { id in
+                    try await HomebrewController.shared.uninstallPackage(id, ignoreDependencies: true)
+                } completion: { outcome in
+                    if case .failure(let error) = outcome {
                         printOS("Error uninstalling \(packageName) with --ignore-dependencies: \(error)")
                     }
                 }

@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: merge pin writes separately from version checks and publish scanned categories together.
+// Modified in this fork: coordinate scans and package operations, including confirmed uninstall attempts.
 
 import Foundation
 import AlinFoundation
@@ -157,6 +157,46 @@ class HomebrewManager: ObservableObject {
         refreshes.invalidate(id)
         outdatedPackagesMap.removeValue(forKey: id)
         installedByCategory[.outdated]?.removeAll { $0.id == id }
+    }
+
+    func prepareUninstall(_ id: HomebrewPackageID) -> HomebrewUninstallRequest? {
+        guard let package = installedPackage(for: id) else { return nil }
+        return upgrades.prepareUninstall(package)
+    }
+
+    private func matchesInstallation(_ request: HomebrewUninstallRequest) -> Bool {
+        guard let package = installedPackage(for: request.id) else { return false }
+        return package.version == request.version
+    }
+
+    // Claim synchronously on confirmation, before another row can enqueue a command.
+    // Release before presenting errors so a dependency retry needs a fresh claim.
+    @discardableResult
+    func startUninstall(
+        _ request: HomebrewUninstallRequest,
+        operation: @escaping @MainActor (HomebrewPackageID) async throws -> Void,
+        completion: @escaping @MainActor (Result<Void, Error>) -> Void
+    ) -> Task<Void, Never>? {
+        let id = request.id
+        guard matchesInstallation(request), upgrades.beginUninstall(request) else { return nil }
+        return Task {
+            @MainActor func isCurrent() -> Bool {
+                !Task.isCancelled && upgrades.isUninstalling(id) && matchesInstallation(request)
+            }
+            let result: Result<Void, Error>
+            do {
+                guard isCurrent() else { throw CancellationError() }
+                try await operation(id)
+                guard isCurrent() else { throw CancellationError() }
+                removeInstalledPackage(id)
+                result = .success(())
+            } catch {
+                // Never offer a dependency override for a replacement installation.
+                result = .failure(isCurrent() ? error : CancellationError())
+            }
+            upgrades.endCommand(id)
+            completion(result)
+        }
     }
 
     func removeInstalledPackage(_ id: HomebrewPackageID) {

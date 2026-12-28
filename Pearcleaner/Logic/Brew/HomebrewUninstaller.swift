@@ -5,6 +5,8 @@
 //  Created by Pearcleaner on 2025-10-03.
 //
 
+// Modified in this fork: require a successful native uninstall before reporting removal or running cleanup.
+
 import Foundation
 import AlinFoundation
 import ServiceManagement
@@ -95,7 +97,7 @@ class HomebrewUninstaller {
         UpdaterDebugLogger.shared.log(.homebrew, "  Running: brew \(arguments.joined(separator: " "))")
 
         // Run command
-        let result = try await HomebrewController.shared.runBrewCommand(arguments)
+        let result = try await HomebrewController.shared.runUninstallCommand(arguments, package: name)
 
         // Print full stdout and stderr
 //        if !result.output.isEmpty {

@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: coordinate scans, pin changes and upgrades by kind, name and tap.
+// Modified in this fork: coordinate scans, pin changes, upgrades and uninstall confirmations by installation.
 
 import Foundation
 
@@ -388,19 +388,52 @@ struct HomebrewRefreshState {
     }
 }
 
+/// A confirmation applies to one attempt on the installation the user saw.
+struct HomebrewUninstallRequest {
+    let id: HomebrewPackageID
+    let version: String?
+    fileprivate let token = UUID()
+}
+
 struct HomebrewUpgradeState {
     private(set) var inProgress = Set<HomebrewPackageID>()
-    private enum Command { case running, removed }
+    private enum Command { case running, uninstalling, removed }
     private var commands: [HomebrewPackageID: Command] = [:]
+    private var confirmations: [HomebrewPackageID: UUID] = [:]
 
     func isBusy(_ id: HomebrewPackageID) -> Bool {
         inProgress.contains(id) || commands[id] != nil
+    }
+
+    func isUninstalling(_ id: HomebrewPackageID) -> Bool {
+        commands[id] == .uninstalling
+    }
+
+    // Waiting for either dialog never holds a lock. A later action, removal or
+    // replacement invalidates the old confirmation, even for a reused ID.
+    mutating func prepareUninstall(_ package: InstalledPackage) -> HomebrewUninstallRequest? {
+        guard !isBusy(package.id) else { return nil }
+        let request = HomebrewUninstallRequest(id: package.id, version: package.version)
+        confirmations[package.id] = request.token
+        return request
+    }
+
+    mutating func beginUninstall(_ request: HomebrewUninstallRequest) -> Bool {
+        guard confirmations[request.id] == request.token,
+              startCommand(request.id, upgrading: false) else { return false }
+        commands[request.id] = .uninstalling
+        return true
+    }
+
+    mutating func cancelUninstall(_ request: HomebrewUninstallRequest) {
+        if confirmations[request.id] == request.token { confirmations[request.id] = nil }
     }
 
     // The list reserves upgrades (including queued batch members) synchronously.
     // Only the upgrade itself may start a command under that reservation.
     mutating func startCommand(_ id: HomebrewPackageID, upgrading: Bool) -> Bool {
         guard commands[id] == nil, upgrading || !inProgress.contains(id) else { return false }
+        confirmations[id] = nil
         commands[id] = .running
         return true
     }
@@ -410,6 +443,7 @@ struct HomebrewUpgradeState {
     }
 
     mutating func removed(_ id: HomebrewPackageID) {
+        confirmations[id] = nil
         if isBusy(id) { commands[id] = .removed }
     }
 
@@ -423,7 +457,11 @@ struct HomebrewUpgradeState {
         _ selection: [HomebrewPackageID],
         outdated: [HomebrewPackageID: OutdatedVersionInfo]
     ) -> [HomebrewPackageID] {
-        selection.filter { outdated[$0] != nil && commands[$0] == nil && inProgress.insert($0).inserted }
+        selection.filter { id in
+            guard outdated[id] != nil, commands[id] == nil, inProgress.insert(id).inserted else { return false }
+            confirmations[id] = nil
+            return true
+        }
     }
 
     mutating func finish(_ id: HomebrewPackageID) {

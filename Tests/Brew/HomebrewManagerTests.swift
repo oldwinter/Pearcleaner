@@ -1,17 +1,19 @@
-// Modified in this fork to test overlapping scans, pin changes and installation lifetimes.
+// Modified in this fork to test overlapping commands, uninstall confirmations and installation lifetimes.
 // Run from the repository root on macOS. The temporary module supplies only Combine.
 // tmp=$(mktemp -d)
-// echo '@_exported import Combine' | swiftc -emit-module -module-name AlinFoundation -emit-module-path "$tmp/AlinFoundation.swiftmodule" -
-// swiftc -I "$tmp" Pearcleaner/Logic/Brew/Homebrew{Manager,Package,Tap}.swift Tests/Brew/HomebrewManagerTests.swift -o "$tmp/check" && HOME="$tmp" CFFIXED_USER_HOME="$tmp" "$tmp/check"
+// echo '@_exported import Combine' | swiftc -j 1 -emit-module -module-name AlinFoundation -emit-module-path "$tmp/AlinFoundation.swiftmodule" -
+// swiftc -j 1 -I "$tmp" Pearcleaner/Logic/Brew/Homebrew{Manager,Package,Tap}.swift Tests/Brew/HomebrewManagerTests.swift -o "$tmp/check" && HOME="$tmp" CFFIXED_USER_HOME="$tmp" "$tmp/check"
 
 import Foundation
 
 @main @MainActor
 struct HomebrewManagerTests {
     static func main() async throws {
+        alarm(15) // A missed continuation must fail rather than hang the standalone test.
         let brew = HomebrewController.shared
         let formula = HomebrewPackageID(name: "vendor/tap/transmission", isCask: false)
         let cask = HomebrewPackageID(name: "transmission", isCask: true)
+        try await checkUninstall(formula, cask)
         try await checkPinDuringScan(formula, cask)
         try await checkCategorySnapshot(formula, cask)
         try await checkPinLifetime(formula, cask)
@@ -69,7 +71,99 @@ struct HomebrewManagerTests {
             await manager.refreshSpecificPackages([formula])
             precondition(manager.installedPackage(for: formula)?.isPinned == brew.pinned)
         }
-        print("Homebrew upgrade, retry, pin and overlapping refresh checks passed")
+        print("Homebrew uninstall, upgrade, retry, pin and overlapping refresh checks passed")
+    }
+
+    static func checkUninstall(_ formula: HomebrewPackageID, _ cask: HomebrewPackageID) async throws {
+        let brew = HomebrewController.shared
+        let other = HomebrewPackageID(name: "other/tap/transmission", isCask: false)
+        let ids = [formula, cask, other]
+        let manager = HomebrewManager()
+        brew.installed = [formula: "1", cask: "1", other: "1"]
+        await manager.refreshSpecificPackages(ids)
+
+        func reject(_ request: HomebrewUninstallRequest) {
+            let task = manager.startUninstall(request, operation: { _ in fatalError() }, completion: { _ in fatalError() })
+            precondition(task == nil, "Stale confirmation started an uninstall")
+        }
+
+        // Opening a dialog doesn't claim the package. A stale OK cannot override
+        // a cancellation, a later command or a queued batch member.
+        let cancelled = manager.prepareUninstall(formula)!
+        manager.upgrades.cancelUninstall(cancelled)
+        reject(cancelled)
+        let delayed = manager.prepareUninstall(formula)!
+        precondition(manager.upgrades.begin([formula], outdated: manager.outdatedPackagesMap) == [formula])
+        precondition(manager.prepareUninstall(formula) == nil)
+        reject(delayed)
+        manager.upgrades.finish(formula)
+        reject(delayed)
+        let beforePin = manager.prepareUninstall(formula)!
+        let pin = manager.startPinChange(true, for: formula)!
+        precondition(manager.prepareUninstall(formula) == nil)
+        reject(beforePin)
+        try await pin.value
+        reject(beforePin)
+        try await manager.setPinned(false, for: formula)
+        let oldVersion = manager.prepareUninstall(formula)!
+        brew.installed[formula] = "1_1"
+        await manager.refreshSpecificPackages([formula])
+        reject(oldVersion)
+
+        // A dependency conflict releases the first claim before offering the retry.
+        var retry: HomebrewUninstallRequest?
+        let first = manager.prepareUninstall(formula)!
+        let failed = manager.startUninstall(first) { _ in throw FixtureError.rejected } completion: { result in
+            guard case .failure(FixtureError.rejected) = result else { fatalError() }
+            retry = manager.prepareUninstall(formula)
+        }
+        await failed!.value
+        precondition(manager.installedPackage(for: formula) != nil && manager.outdatedPackagesMap.count == 3)
+        let confirmed = retry!
+        var gate: CheckedContinuation<Void, Never>?
+        let task = manager.startUninstall(confirmed) { id in
+            precondition(id == formula)
+            await withCheckedContinuation { gate = $0 }
+        } completion: { result in
+            guard case .failure(is CancellationError) = result else { fatalError() }
+        }
+        precondition(manager.upgrades.isUninstalling(formula))
+        reject(confirmed)
+        precondition(manager.prepareUninstall(formula) == nil)
+        precondition(manager.startPinChange(true, for: formula) == nil)
+        precondition(manager.upgrades.begin(ids, outdated: manager.outdatedPackagesMap) == [cask, other])
+        manager.upgrades.finish(cask)
+        manager.upgrades.finish(other)
+        await wait { gate != nil }
+        do { try await manager.upgradePackage(formula); preconditionFailure("Overlapping upgrade") }
+        catch is CancellationError {}
+        task!.cancel()
+        gate!.resume()
+        await task!.value
+        precondition(!manager.upgrades.isBusy(formula) && manager.outdatedPackagesMap.count == 3)
+
+        // Neither a delayed confirmation nor a late success can remove a reinstall.
+        let stale = manager.prepareUninstall(formula)!
+        manager.removeInstalledPackage(formula)
+        precondition(manager.prepareUninstall(formula) == nil)
+        await manager.refreshSpecificPackages([formula])
+        reject(stale)
+        let replaced = manager.startUninstall(manager.prepareUninstall(formula)!) { _ in
+            manager.removeInstalledPackage(formula)
+            await manager.refreshSpecificPackages([formula])
+        } completion: { result in
+            guard case .failure(is CancellationError) = result else { fatalError() }
+        }
+        await replaced!.value
+        precondition(manager.installedPackage(for: formula) != nil)
+        let success = manager.startUninstall(manager.prepareUninstall(formula)!) { id in
+            precondition(id == formula)
+        } completion: { result in
+            guard case .success = result else { fatalError() }
+        }
+        await success!.value
+        precondition(!manager.upgrades.isBusy(formula) && manager.installedPackage(for: formula) == nil)
+        precondition(Set(manager.outdatedPackagesMap.keys) == [cask, other])
     }
 
     static func checkPinDuringScan(_ formula: HomebrewPackageID, _ cask: HomebrewPackageID) async throws {
@@ -216,7 +310,7 @@ struct HomebrewManagerTests {
             if ready() { return }
             await Task.yield()
         }
-        preconditionFailure("Expected a version check to reach its gate")
+        preconditionFailure("Expected the operation to reach its gate")
     }
 }
 

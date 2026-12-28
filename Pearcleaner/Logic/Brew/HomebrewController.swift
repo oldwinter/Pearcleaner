@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: preserve package identity and check exit status for upgrades and pin changes.
+// Modified in this fork: preserve package identity and check exit status for upgrades, pins and uninstalls.
 
 import Foundation
 import AlinFoundation
@@ -1048,6 +1048,16 @@ class HomebrewController: ObservableObject {
         }
     }
 
+    // Both uninstall paths must reject silent nonzero exits while still letting
+    // the user decide whether to retry a dependency conflict.
+    func runUninstallCommand(_ arguments: [String], package: String) async throws -> (output: String, error: String) {
+        do {
+            return try await runBrewCommand(arguments, requireSuccess: true)
+        } catch HomebrewError.commandFailed(let message) {
+            throw parseDependencyConflict(from: message, package: package) ?? HomebrewError.commandFailed(message)
+        }
+    }
+
     func uninstallPackage(_ package: HomebrewPackageID, ignoreDependencies: Bool = false) async throws {
         let name = package.fullName
         logger.log(.homebrew, "🗑️ Uninstalling package: \(name)")
@@ -1065,7 +1075,7 @@ class HomebrewController: ObservableObject {
         }
 
         do {
-            let result = try await runBrewCommand(arguments)
+            let result = try await runUninstallCommand(arguments, package: name)
 
             if result.error.contains("Error") || result.error.contains("because it is required by") {
                 logger.log(.homebrew, "❌ Uninstall failed for \(name): \(result.error)")
