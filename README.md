@@ -10,7 +10,9 @@
 
 **Use a clean test Mac or VM.** The fork keeps the name and bundle ID of Pearcleaner. The two apps share preferences, exclusions, support files and undo history. Do not install over or alongside the original, or use an environment with its services, CLI link, cask or scheduled updates. Start with the [read-only preview](docs/orphan-cli.md). File access still depends on macOS permissions.
 
-This build omits the privileged helper, Finder extension and Sentinel monitor. Self-uninstall and the original macOS Services registration are unavailable. Deep links use `pear-ow://`. Some actions still need administrator authorization. See the [build and verification notes](docs/verification.md#unofficial-release-build) for packaging, limitations and the signed framework check.
+This build omits the privileged helper, Finder extension and Sentinel monitor. Self-uninstall and the original macOS Services registration are unavailable. Deep links use `pear-ow://`. Some actions still need administrator authorization.
+
+The CLI commands `uninstall` and `uninstall-all` only display help when dispatched. The separate `remove-orphaned` command still moves files to Trash unless you pass `--dry-run`. See the [build and verification notes](docs/verification.md#unofficial-release-build) for packaging, limitations and the signed framework check.
 
 The original author identifies [itsalin.com](https://itsalin.com) as their only website and [warns about unofficial download sites](https://www.reddit.com/r/macapps/comments/1ucstzy/psa_pearcleanercom_is_a_fake_site_pushing_macos/).
 

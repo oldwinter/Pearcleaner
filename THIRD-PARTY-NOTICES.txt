@@ -22,11 +22,112 @@ License: Apache 2.0 with Commons Clause
 
 Licensor: alienator88
 
-Upstream source credits retained in this fork include the translators
-listed in About, Steve Nygard's class-dump in the PackageKit headers,
-blacktop/ipsw in the CommerceKit and StoreFoundation headers, and Erik
-Berglund in the helper's CodesignCheck.swift. The helper is not included
-in the ad hoc app. No Apple system frameworks are distributed here.
+The original translators are listed in About. The PackageKit headers
+credit Steve Nygard's class-dump. The CommerceKit and StoreFoundation
+headers credit blacktop/ipsw. CFBundle_Private.h cites Michel Fortin's
+article at https://michelf.ca/blog/2010/killer-private-eraser/.
+These tools and Apple system frameworks are not redistributed here.
+
+The previous settings component credited Jordan Baird (Ice) and Alin
+Lupascu. For this build oldwinter replaced it with a native SwiftUI
+GroupBox using the existing settings views' header and content arguments.
+
+The following links identify the sources used to check the notices.
+Pearcleaner's adaptations may differ from these revisions.
+
+======================================================================
+ProcessEnv
+Pearcleaner/Logic/ProcessEnv.swift combines and adapts Process+Output,
+Process+Parameters and ProcessInfo+UserEnvironment, including Matthew
+Massicotte's environment lookup.
+https://github.com/ChimeHQ/ProcessEnv/blob/552f611479a4f28243a1ef2a7376a216d6899f42/LICENSE
+
+BSD 3-Clause License
+
+Copyright (c) 2020, Chime
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+======================================================================
+CodeEdit fuzzy search by Tommy Ludwig
+Pearcleaner/Logic/FuzzySearch.swift combines the models, normalization,
+prefix matching, scoring and collection search from CodeEdit's
+Features/Search/FuzzySearch with synchronous collection mapping.
+https://github.com/CodeEditApp/CodeEdit/blob/d0adbb2fea96742315f0ed030be87bb53201eb8a/LICENSE.md
+
+MIT License
+
+Copyright (c) 2022 CodeEdit
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+======================================================================
+SwiftPrivilegedHelper by Erik Berglund (source distribution only)
+PearcleanerHelper/CodesignCheck.swift adapts the certificate checks.
+The ad hoc app does not contain the privileged helper.
+https://github.com/erikberglund/SwiftPrivilegedHelper/blob/1461f37c783327b9b4d1e02ea201f4305210455b/LICENSE
+
+MIT License
+
+Copyright (c) 2018 Erik Berglund
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ======================================================================
 AlinFoundation

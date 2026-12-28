@@ -1,3 +1,7 @@
+//  Pearcleaner adaptation of Tommy Ludwig's fuzzy search in CodeEdit.
+//  Copyright (c) 2022 CodeEdit
+//  Modified by oldwinter to restore attribution. See THIRD-PARTY-NOTICES.txt for the MIT license.
+
 import Foundation
 
 /// FuzzySearchCharacters is used to normalise strings

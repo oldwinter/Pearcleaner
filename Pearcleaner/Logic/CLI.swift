@@ -1,4 +1,5 @@
-//  Modified by oldwinter for the unofficial build to omit the helper command and keep the existing askpass prompt local.
+//  Modified by oldwinter to omit the helper command, keep askpass local and
+//  identify uninstall commands that only display help in the synchronous CLI.
 // Modified in the maintenance fork: validate orphan scans and keep preview and help read-only.
 
 import AlinFoundation
@@ -150,7 +151,7 @@ struct PearCLI: ParsableCommand {
     struct Uninstall: ParsableCommand {
         static var configuration = CommandConfiguration(
             commandName: "uninstall",
-            abstract: "Uninstall only the application bundle at the specified path"
+            abstract: "Unavailable in this build. Displays help without removing any files."
         )
 
         @Argument(help: "Path to the application")
@@ -185,7 +186,7 @@ struct PearCLI: ParsableCommand {
     struct UninstallAll: ParsableCommand {
         static var configuration = CommandConfiguration(
             commandName: "uninstall-all",
-            abstract: "Uninstall application bundle and ALL related files at the specified path"
+            abstract: "Unavailable in this build. Displays help without removing any files."
         )
 
         @Argument(help: "Path to the application")

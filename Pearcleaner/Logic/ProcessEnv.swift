@@ -1,3 +1,7 @@
+//  Adapted from ChimeHQ/ProcessEnv, including Matthew Massicotte's environment lookup.
+//  Copyright (c) 2020, Chime. All rights reserved.
+//  Modified by oldwinter to restore attribution. See THIRD-PARTY-NOTICES.txt for the BSD 3-Clause terms.
+
 //
 //  ProcessEnv.swift
 //  Pearcleaner
