@@ -1,4 +1,4 @@
-// Modified by oldwinter to check each Sparkle offer against the installed bundle on disk.
+// Modified by oldwinter to validate Sparkle releases and their deltas against the installed bundle.
 //
 //  SparkleUpdateChecker.swift
 //  Pearcleaner
@@ -70,6 +70,26 @@ extension SUAppcastItem {
     func matchesOffer(_ other: SUAppcastItem) -> Bool {
         displayVersionString == other.displayVersionString && versionString == other.versionString &&
             channel == other.channel && fileURL == other.fileURL && isDeltaUpdate == other.isDeltaUpdate
+    }
+
+    /// Match the full release or its listed delta for the installed build.
+    func matchesDownload(_ item: SUAppcastItem, from build: String) -> Bool {
+        guard item.isDeltaUpdate else { return matchesOffer(item) }
+        guard versionString == item.versionString, channel == item.channel,
+              let listed = deltaUpdates?[build], listed.matchesOffer(item) else { return false }
+
+        // A resumed delta can have the same URL but different source metadata.
+        return [listed, item].allSatisfy { delta in
+            guard let enclosure = delta.propertiesDictionary["enclosure"] as? [String: Any],
+                  enclosure["sparkle:deltaFrom"] as? String == build else { return false }
+            if displayVersionString == delta.displayVersionString { return true }
+
+            // Older feeds put the short version only on the full enclosure.
+            // Sparkle 2.8 then displays the build for the delta.
+            return delta.displayVersionString == versionString &&
+                enclosure["sparkle:shortVersionString"] == nil &&
+                delta.propertiesDictionary["sparkle:shortVersionString"] == nil
+        }
     }
 }
 
@@ -252,12 +272,9 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
     private func createUpdate(from callback: SUAppcastItem, includePreReleases: Bool) -> UpdateableApp? {
         // Sparkle may pick a delta for a selected release. Keep the parent
         // for display and for matching a top-level item during installation.
-        guard callback.hasValidDownload, let appcastItem = selections.first(where: { item in
-            if !callback.isDeltaUpdate { return item.matchesOffer(callback) }
-            return item.displayVersionString == callback.displayVersionString &&
-                item.versionString == callback.versionString &&
-                item.deltaUpdates?.values.contains(where: { $0.matchesOffer(callback) }) == true
-        }) else { return nil }
+        guard callback.hasValidDownload, let build = installedVersion?.buildNumber,
+              let appcastItem = selections.first(where: { $0.matchesDownload(callback, from: build) })
+        else { return nil }
 
         // Sparkle owns the OS filters and may also ask for a diagnostic
         // selection. Only expose a compatible release in the final callback.

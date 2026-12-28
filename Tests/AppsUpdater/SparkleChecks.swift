@@ -61,6 +61,7 @@ final class SUAppcastItem {
     var isDeltaUpdate = false
     var isInformationOnlyUpdate = false
     var deltaUpdates: [String: SUAppcastItem]?
+    var propertiesDictionary: [AnyHashable: Any] = [:]
 
     init(_ display: String?, _ build: String, channel: String? = nil, minimum: String? = nil, major: Bool = false) {
         // Sparkle 2.8.0 copies versionString when shortVersionString is absent.
@@ -380,14 +381,66 @@ struct SparkleChecks {
         check(optedIn.bestValidUpdate(in: SUAppcast(items: [preview]), for: updater) === preview &&
               optedIn.offer(preview)?.isPreRelease == true, "opted-in release candidate")
 
-        let delta = SUAppcastItem("2.0", "200", major: true)
-        delta.isDeltaUpdate = true
-        delta.fileURL = URL(string: "https://example.invalid/100-200.delta")
+        func deltaItem(_ display: String?, build: String = "200", from source: String = "100") -> SUAppcastItem {
+            let item = SUAppcastItem(display, build, major: true)
+            item.isDeltaUpdate = true
+            item.fileURL = URL(string: "https://example.invalid/100-200.delta")
+            item.propertiesDictionary["enclosure"] = ["sparkle:version": build, "sparkle:deltaFrom": source]
+            item.propertiesDictionary["sparkle:shortVersionString"] = display
+            return item
+        }
+        func checkDownload(_ parent: SUAppcastItem, _ callback: SUAppcastItem, install: Bool = false, _ label: String) {
+            var offer: UpdateableApp?
+            let operation = checker { offer = $0 }
+            check(select([parent], using: operation.bestValidUpdate) === parent, "\(label) parent selection")
+            operation.showUpdateFound(with: callback, state: SPUUserUpdateState()) { _ in }
+            if install {
+                check(offer?.appcastItem === parent && offer?.availableVersion == "2.0" &&
+                      offer?.availableBuildNumber == "200", "\(label) show parent release")
+            } else {
+                check(offer == nil, "\(label) reject offer")
+            }
+            // Exercise both install paths even if the check failed.
+            let cached = offer?.appcastItem ?? parent
+            checkCallback(cached, callback, live: parent, install: install, "\(label) normal")
+            checkCallback(cached, callback, install: install, "\(label) resume")
+        }
+
+        // Only the main enclosure carries the short version in older feeds.
+        // Sparkle 2.8.0 displays the delta's own build in that case.
+        let legacyRelease = SUAppcastItem("2.0", "200")
+        legacyRelease.propertiesDictionary["enclosure"] = ["sparkle:version": "200", "sparkle:shortVersionString": "2.0"]
+        let legacyDelta = deltaItem(nil)
+        checkDownload(legacyRelease, legacyDelta, "unlisted legacy delta")
+        legacyRelease.deltaUpdates = ["100": legacyDelta]
+        checkDownload(legacyRelease, legacyDelta, install: true, "legacy enclosure delta")
+        checkDownload(legacyRelease, deltaItem(nil, from: "99"), "same URL but different delta source")
+        let wrongDownload = deltaItem(nil)
+        wrongDownload.fileURL = URL(string: "https://example.invalid/other.delta")
+        checkDownload(legacyRelease, wrongDownload, "wrong delta download")
+        checkDownload(legacyRelease, SUAppcastItem(nil, "200"), "no display fallback for full download")
+        let explicitBuild = deltaItem(nil)
+        explicitBuild.propertiesDictionary["enclosure"] = ["sparkle:version": "200", "sparkle:deltaFrom": "100",
+                                                           "sparkle:shortVersionString": "200"]
+        checkDownload(legacyRelease, explicitBuild, "explicit delta short version is not a fallback")
+        legacyRelease.deltaUpdates = ["100": explicitBuild]
+        checkDownload(legacyRelease, legacyDelta, "callback omits conflicting listed short version")
+        for invalid in [deltaItem("2.1"), deltaItem("200"), deltaItem(nil, build: "201")] {
+            legacyRelease.deltaUpdates = ["100": invalid]
+            checkDownload(legacyRelease, invalid, "conflicting delta \(invalid.displayVersionString)")
+        }
+
+        // Sparkle 2 item-level short versions apply to both enclosures.
+        major.propertiesDictionary["sparkle:shortVersionString"] = "2.0"
+        let delta = deltaItem("2.0")
         check(next.offer(delta) == nil, "unrelated delta with the same versions")
         checkCallback(major, delta, "unlisted delta")
         major.deltaUpdates = ["99": delta]
         checkCallback(major, delta, "delta for a different installed build")
+        checkDownload(major, delta, "delta listed only for a different build")
         major.deltaUpdates = ["100": delta]
+        checkDownload(major, deltaItem("2.0"), install: true, "item-level short version")
+        checkDownload(major, legacyDelta, "fallback does not match listed delta")
         check(next.offer(delta)?.appcastItem === major, "offer must retain the top-level item for a delta")
         checkCallback(major, delta, install: true, "resumed matching delta")
         let refreshed = SUAppcastItem("2.0", "200", major: true)

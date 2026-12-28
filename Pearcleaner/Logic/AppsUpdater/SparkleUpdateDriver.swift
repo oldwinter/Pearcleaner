@@ -1,4 +1,4 @@
-// Modified by oldwinter to recheck the bundle version at installation and finish the queued operation once.
+// Modified by oldwinter to recheck the selected release or delta and finish each queued operation once.
 //
 //  SparkleUpdateDriver.swift
 //  Pearcleaner
@@ -121,9 +121,7 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
         guard let installed = Version(sparkleBundle: appBundle), let build = installed.buildNumber,
               release.upgradeVersion(from: installed) != nil else { return false }
 
-        if !item.isDeltaUpdate { return release.matchesOffer(item) }
-        return release.versionString == item.versionString &&
-            release.deltaUpdates?[build]?.matchesOffer(item) == true
+        return release.matchesDownload(item, from: build)
     }
 
     // MARK: - SPUUserDriver Protocol (Auto-approve installation, track progress)
