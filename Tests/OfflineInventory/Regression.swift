@@ -35,6 +35,16 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
         return apps
     }
 
+    // Drain the reload notification before starting the next streaming observation.
+    static func reload(_ roots: [String]) async -> [AppInfo] {
+        let signals = NotificationCenter.default.notifications(named: .init("AllAppsFullyLoaded"))
+        let start = inspected.count
+        let apps = getSortedApps(paths: roots)
+        for await _ in signals { break }
+        check(inspected.count - start == apps.count, "single inspection on reload")
+        return apps
+    }
+
     static func checkCachedBundle(in root: URL) throws {
         let path = try app(root, "Installing", ["CFBundleName": "Installing"])
         guard let cached = Bundle(url: path) else { throw CocoaError(.fileReadUnknown) }
@@ -44,8 +54,9 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
         let recovered = withExtendedLifetime(cached) {
             MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: [:], atPath: path)
         }
-        check(recovered?.appVersion == "37" && recovered?.bundleIdentifier == "org.example.installing",
-              "recover missing fields from the current plist despite a primed cache")
+        check(recovered?.appVersion == "" && recovered?.bundleIdentifier == "org.example.installing"
+              && recovered.map { MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: $0) }?.appBuildNumber == "37",
+              "recover identity and build from the current plist without inventing a release")
 
         for hasID in [false, true] {
             let name = hasID ? "HasID" : "NameOnly"
@@ -67,6 +78,99 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
             check(direct?.appVersion == "2.1" && direct?.appBuildNumber == "72" && direct?.hasSparkle == true,
                   "\(name) direct full load")
         }
+
+        let late = try app(root, "Late", ["CFBundleIdentifier": "org.example.late"])
+        guard let mini = MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: [:], atPath: late) else {
+            check(false, "missing versionless app")
+            return
+        }
+        check(mini.appVersion.isEmpty, "release unavailable during phase one")
+        _ = try app(root, "Late", ["CFBundleIdentifier": "org.example.late", "CFBundleShortVersionString": "2.1",
+            "CFBundleVersion": "72", "SUFeedURL": "https://example.invalid/feed.xml"])
+        let upgraded = MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini)
+        check(upgraded.appVersion == "2.1" && upgraded.appBuildNumber == "72" && upgraded.hasSparkle,
+              "recover a release written between phases together with its build and feed")
+
+        for invalid in ["", "bad id"] {
+            let name = invalid.isEmpty ? "Empty" : "Whitespace"
+            let url = try app(root, name, ["CFBundleIdentifier": invalid])
+            guard let bundle = Bundle(url: url) else { throw CocoaError(.fileReadUnknown) }
+            _ = bundle.infoDictionary
+            _ = try app(root, name, ["CFBundleIdentifier": "org.example.tool-setapp",
+                "CFBundleShortVersionString": "3.0", "SUFeedURL": "https://example.invalid/feed.xml"])
+            let item = withExtendedLifetime(bundle) {
+                MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: [:], atPath: url)
+                    .map { MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: $0) }
+            }
+            check(item?.bundleIdentifier == "org.example.tool-setapp" && item?.hasSparkle == false,
+                  "\(name) cached ID must not override recovered Setapp exclusion")
+        }
+    }
+
+    static func checkBuildOnly(_ item: AppInfo?, _ route: String) {
+        guard let item else { check(false, "\(route) dropped build-only app"); return }
+        check(item.appVersion.isEmpty && item.appBuildNumber == "1024" && item.hasSparkle,
+              "\(route) keep build and release separate")
+        let installed = Version(versionNumber: item.appVersion, buildNumber: item.appBuildNumber)
+        check(Version(versionNumber: "", buildNumber: "1025") > installed,
+              "\(route) compare build-only Sparkle updates")
+        check(!(Version(versionNumber: "2026.1", buildNumber: "500") > installed),
+              "\(route) unknown release cannot justify a downgrade")
+    }
+
+    static func checkReloadParity(in root: URL) async throws {
+        let spark = try app(root, "Build", ["CFBundleIdentifier": "org.example.spark",
+            "CFBundleShortVersionString": " \t\n", "CFBundleVersion": "1024",
+            "SUFeedURL": "https://example.invalid/feed.xml"])
+        let store = try app(root, "Store", ["CFBundleName": "Installing"])
+        let receipt = store.appendingPathComponent("Contents/_MASReceipt")
+        try FileManager.default.createDirectory(at: receipt, withIntermediateDirectories: true)
+        try Data().write(to: receipt.appendingPathComponent("receipt"))
+        guard let primed = Bundle(url: store) else { throw CocoaError(.fileReadUnknown) }
+        defer { withExtendedLifetime(primed) {} }
+        check(primed.infoDictionary?["CFBundleIdentifier"] == nil, "prime receipt bundle without an ID")
+        _ = try app(root, "Store", ["CFBundleIdentifier": "org.example.store", "CFBundleVersion": "12"])
+        checkBuildOnly(AppInfoFetcher.getAppInfo(atPath: spark), "direct")
+        checkBuildOnly(MetadataAppInfoFetcher.getAppInfo(fromMetadata: [
+            "kMDItemCFBundleIdentifier": "org.example.spark", "kMDItemDisplayName": "Build.app"
+        ], atPath: spark), "direct metadata")
+        check(AppInfoFetcher.getAppInfo(atPath: store)?.isAppStore == true, "direct recovery preserves receipt")
+        let editor = try app(root, "Editor", ["CFBundleIdentifier": "org.example.editor",
+            "CFBundleDisplayName": "Bundle Editor", "CFBundleShortVersionString": "2.1", "CFBundleVersion": "72"])
+        let roots = [root.path]
+        let date = Date(timeIntervalSince1970: 45)
+        for mode in ["nil", "empty", "partial", "indexed"] {
+            var fields: [String: Any] = [:]
+            if mode == "partial" { fields = ["kMDItemLastUsedDate": date] }
+            if mode == "indexed" {
+                fields = ["kMDItemDisplayName": "Indexed.app", "kMDItemLogicalSize": Int64(999)]
+            }
+            metadata = mode == "nil" ? nil : [spark.path: fields, store.path: fields, editor.path: fields]
+            if mode == "indexed" {
+                metadata?[spark.path]?["kMDItemCFBundleIdentifier"] = "org.example.spark"
+                metadata?[store.path]?["kMDItemCFBundleIdentifier"] = "org.example.store"
+                metadata?[editor.path]?["kMDItemCFBundleIdentifier"] = "org.example.editor"
+            }
+            let before = measured.count
+            let streamed = await stream(roots)
+            check(AppState.shared.firstBatch[spark]?.appVersion == "", "\(mode) no build in phase-one release")
+            let refreshed = await reload(roots)
+            for (route, apps) in [("stream", streamed), ("full", refreshed)] {
+                let label = "\(mode) \(route)"
+                check(apps.count == 3, "\(label) inventory count")
+                checkBuildOnly(apps.first { $0.path == spark }, label)
+                let mas = apps.first { $0.path == store }
+                check(mas?.isAppStore == true && mas?.appBuildNumber == "12"
+                      && Version(versionNumber: mas?.appVersion, buildNumber: nil).isEmpty,
+                      "\(label) retain receipt and skip unknown App Store releases")
+                let entry = apps.first { $0.path == editor }
+                check(entry?.appName == (mode == "indexed" ? "Indexed" : "Bundle Editor")
+                      && entry?.appVersion == "2.1" && entry?.appBuildNumber == "72", "\(label) name and release")
+                check(apps.allSatisfy { $0.bundleSize == (mode == "indexed" ? 999 : 123) }, "\(label) size")
+                if mode == "partial" { check(entry?.lastUsedDate == date, "\(label) partial date") }
+            }
+            if mode == "indexed" { check(measured.count == before, "do not enumerate indexed bundle sizes") }
+        }
     }
 
     static func checkCask(_ item: AppInfo?, _ route: String) {
@@ -83,7 +187,17 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
         let root = home.appendingPathComponent("Special")
         let outer = root.appendingPathComponent("Mobile.app")
         let wrapper = outer.appendingPathComponent("Wrapper")
-        _ = try app(wrapper, "Inner", ["CFBundleIdentifier": "org.example.mobile", "CFBundleVersion": "12"])
+        let inner = wrapper.appendingPathComponent("Inner.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        let plist = inner.appendingPathComponent("Info.plist")
+        func writeFlat(_ info: [String: String]) throws {
+            try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0).write(to: plist)
+        }
+        try writeFlat(["CFBundleIdentifier": "org.example.mobile"])
+        guard let cached = Bundle(url: inner) else { throw CocoaError(.fileReadUnknown) }
+        defer { withExtendedLifetime(cached) {} }
+        check(cached.infoDictionary?["CFBundleVersion"] == nil, "prime flat wrapper")
+        try writeFlat(["CFBundleIdentifier": "org.example.mobile", "CFBundleVersion": "12"])
         try Data().write(to: wrapper.appendingPathComponent("iTunesMetadata.plist"))
         let ambiguous = root.appendingPathComponent("Ambiguous.app/Wrapper")
         _ = try app(ambiguous, "First", ["CFBundleIdentifier": "org.example.first"])
@@ -95,20 +209,35 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
         let launcher = try app(root, "Game", ["CFBundleName": "Game"])
         let game = home.appendingPathComponent("Library/Application Support/Steam/steamapps/common/Game")
         _ = try app(game, "Game", ["CFBundleIdentifier": "org.example.game"])
-        for fields in [[:], ["kMDItemFSName": "Mobile.app"]] as [[String: Any]] {
-            metadata = [outer.path: fields, launcher.path: [:],
+        let date = Date(timeIntervalSince1970: 1234)
+        for fields in [[:], ["kMDItemFSName": "Mobile.app", "kMDItemLastUsedDate": date,
+                              "kMDItemLogicalSize": Int64(987)]] as [[String: Any]] {
+            let gameFields: [String: Any] = fields.isEmpty ? [:] : ["kMDItemFSName": "Game.app"]
+            metadata = [outer.path: fields, launcher.path: gameFields,
                         ambiguous.deletingLastPathComponent().path: [:], link.deletingLastPathComponent().path: [:]]
-            let rows = await stream([root.path])
-            check(rows.count == 1 && rows.first?.bundleIdentifier == "org.example.mobile"
-                  && rows.first?.wrapped == true && rows.first?.isAppStore == true,
-                  "single wrapped payload, no inferred identity from a matching Steam folder")
+            let streamed = await stream([root.path])
+            let refreshed = await reload([root.path])
+            for rows in [streamed, refreshed] {
+                let mobile = rows.first { $0.bundleIdentifier == "org.example.mobile" }
+                check(rows.count == 1 && mobile?.wrapped == true && mobile?.isAppStore == true,
+                      "single wrapped payload, no inferred identity from a matching Steam folder")
+                check(mobile?.appVersion == "" && mobile?.appBuildNumber == "12", "flat wrapped build")
+                check(mobile?.bundleSize == (fields.isEmpty ? 123 : 987)
+                      && mobile?.lastUsedDate == (fields.isEmpty ? nil : date), "wrapper size and date")
+            }
         }
+        try writeFlat(["CFBundleIdentifier": "org.example.mobile", "CFBundleShortVersionString": "5.0",
+                       "CFBundleVersion": "500"])
         metadata = nil
         let legacy = await stream([root.path])
-        check(legacy.count == 2, "ambiguous and linked wrapper payloads are not identified")
-        check(legacy.contains { $0.steam && $0.bundleIdentifier == "org.example.game" },
-              "preserve existing Steam fallback when there is no metadata item")
-        check(legacy.contains { $0.wrapped && $0.isAppStore }, "preserve wrapper flags")
+        let full = await reload([root.path])
+        for rows in [legacy, full] {
+            check(rows.count == 2, "ambiguous and linked wrapper payloads are not identified")
+            check(rows.contains { $0.steam && $0.bundleIdentifier == "org.example.game" },
+                  "preserve existing Steam fallback when there is no metadata item")
+            check(rows.contains { $0.wrapped && $0.isAppStore && $0.appVersion == "5.0" && $0.appBuildNumber == "500" },
+                  "recover flat wrapper release and flags")
+        }
     }
 
     static func main() async throws {
@@ -150,7 +279,8 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
         check(rows[editor]?.bundleIdentifier == "org.example.editor" && rows[editor]?.appName == "Bundle Editor"
               && rows[editor]?.appVersion == "2.1", "empty metadata recovers bundle identity, name and version")
         check(rows[unknown]?.appVersion == "" && rows[unknown]?.appName == "NoVersion", "version is optional")
-        check(rows[build]?.appVersion == "42", "missing path in metadata and empty short version")
+        check(rows[build]?.appVersion == "" && mixed.first { $0.path == build }?.appBuildNumber == "42",
+              "missing path in metadata and empty short version")
         check(rows[duplicate]?.bundleIdentifier == "org.example.indexed" && rows[duplicate]?.appName == "Indexed"
               && rows[duplicate]?.bundleSize == 999 && rows[duplicate]?.lastUsedDate == date,
               "valid metadata takes priority")
@@ -162,8 +292,10 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
         let offline = await stream(roots)
         check(Set(offline.map(\.path)) == expected, "no metadata response")
         check(offline.filter { $0.bundleIdentifier == "org.example.editor" }.count == 2, "same ID at two paths")
-        check(offline.first { $0.path == build }?.appVersion == "42", "streamed build without short version")
+        check(offline.contains { $0.path == build && $0.appVersion.isEmpty && $0.appBuildNumber == "42" },
+              "streamed build without short version")
         try checkCachedBundle(in: home.appendingPathComponent("Cache"))
+        try await checkReloadParity(in: home.appendingPathComponent("Parity"))
         try await checkSpecialBundles(in: home)
 
         let casks = home.appendingPathComponent("Casks")
@@ -189,8 +321,10 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
         }
         let malformed = try app(invalidRoot, "MissingID", ["CFBundleName": "Missing"])
         check(MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: [:], atPath: malformed) == nil, "missing ID")
+        var stale: [String: [String: Any]] = [:]
         for name in ["Corrupt", "Absent"] {
             let url = invalidRoot.appendingPathComponent(name + ".app")
+            stale[url.path] = indexed
             let contents = url.appendingPathComponent("Contents")
             try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
             if name == "Corrupt" { try Data([0xff, 0x00]).write(to: contents.appendingPathComponent("Info.plist")) }
@@ -198,6 +332,10 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
                   "\(name) plist with a stale indexed ID")
         }
         check(await stream([invalidRoot.path]).isEmpty, "unidentified entries excluded from streaming")
+        metadata = stale
+        check(await stream([invalidRoot.path]).isEmpty, "stale IDs excluded from streaming")
+        check(await reload([invalidRoot.path]).isEmpty, "stale IDs excluded from full mode")
+        metadata = nil
         checkCask(getSortedApps(paths: [casks.path]).first, "full")
         let newer = try app(casks, "Newer", ["CFBundleIdentifier": "org.example.cask",
             "CFBundleShortVersionString": "2.3.0", "CFBundleVersion": "1024"])
@@ -206,8 +344,9 @@ private func app(_ root: URL, _ name: String, _ info: [String: Any]) throws -> U
               "a real release remains separate from the cask build")
         check(getSortedApps(paths: [invalidRoot.path]).isEmpty, "unidentified entries excluded from full mode")
         let full = getSortedApps(paths: roots)
-        check(Set(full.map(\.path)) == expected && full.first { $0.path == build }?.appVersion == "42",
-              "full load without an index uses the build")
+        check(Set(full.map(\.path)) == expected && full.contains {
+            $0.path == build && $0.appVersion.isEmpty && $0.appBuildNumber == "42"
+        }, "full load without an index preserves the build")
 
         // The independent, stricter inventory must still fail closed even with good apps present.
         let optional = home.appendingPathComponent("Optional").path

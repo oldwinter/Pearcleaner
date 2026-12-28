@@ -16,8 +16,10 @@ import AlinFoundation
 /// Read Info.plist directly from disk without using Bundle cache
 /// This is useful when Bundle(url:) returns nil due to macOS not yet indexing a newly installed app
 private func readInfoPlistDirect(at appPath: URL) -> [String: Any]? {
-    let infoPlistURL = appPath.appendingPathComponent("Contents/Info.plist")
-    return NSDictionary(contentsOf: infoPlistURL) as? [String: Any]
+    let contents = appPath.appendingPathComponent("Contents/Info.plist")
+    // Wrapped iOS payloads can have a flat layout. Do not bypass a corrupt macOS plist.
+    let plist = FileManager.default.fileExists(atPath: contents.path) ? contents : appPath.appendingPathComponent("Info.plist")
+    return NSDictionary(contentsOf: plist) as? [String: Any]
 }
 
 private func validBundleID(_ value: Any?) -> String? {
@@ -32,13 +34,11 @@ private func nonEmptyString(_ value: Any?) -> String? {
     return text
 }
 
-private func bundleVersion(_ info: [String: Any]?, isCask: Bool = false) -> (version: String, build: String?) {
+// Updaters compare releases and builds separately, including for build-only appcasts.
+private func bundleVersion(_ info: [String: Any]?) -> (version: String, build: String?) {
     let short = nonEmptyString(info?["CFBundleShortVersionString"])
     let build = nonEmptyString(info?["CFBundleVersion"])
-    // Casks compare the short version against the installed package release.
-    // A build alone is a tiebreaker, even if it looks like a release number.
-    if isCask { return (short ?? "", build) }
-    return (short ?? build ?? "", short == nil ? nil : build)
+    return (short ?? "", build)
 }
 
 // A partial Bundle cache can outlive installation. Read the current plist only
@@ -58,34 +58,10 @@ class MetadataAppInfoFetcher {
 
         let bundleIdentifier = metadata["kMDItemCFBundleIdentifier"] as? String ?? ""
 
-        // Get version and build number directly from bundle Info.plist instead of metadata (always up-to-date)
-        let (version, buildNumber): (String, String?) = {
-            // Try Bundle(url:) first
-            if let bundle = Bundle(url: path) {
-                // Extract marketing version (CFBundleShortVersionString), fallback to CFBundleVersion if missing
-                let shortVersion = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-                let buildVer = bundle.infoDictionary?["CFBundleVersion"] as? String ?? ""
-
-                // Use shortVersion if available, otherwise use buildVersion
-                let marketingVersion = shortVersion.isEmpty ? buildVer : shortVersion
-
-                // Build number is CFBundleVersion (only set if different from marketing version)
-                let build = shortVersion.isEmpty ? nil : buildVer
-                return (marketingVersion, build)
-            }
-
-            // Fallback: Read Info.plist directly from disk (useful for newly installed apps)
-            if let infoDict = readInfoPlistDirect(at: path) {
-                let shortVersion = infoDict["CFBundleShortVersionString"] as? String ?? ""
-                let buildVer = infoDict["CFBundleVersion"] as? String ?? ""
-
-                let marketingVersion = shortVersion.isEmpty ? buildVer : shortVersion
-                let build = shortVersion.isEmpty ? nil : buildVer
-                return (marketingVersion, build)
-            }
-
-            return ("", nil)
-        }()
+        let bundle = Bundle(url: path)
+        let cached = bundle?.infoDictionary
+        let info = needsBundleRecovery(cached) ? readInfoPlistDirect(at: path) ?? cached : cached
+        let (version, buildNumber) = bundleVersion(info)
 
         // Size
         let logicalSize = metadata["kMDItemLogicalSize"] as? Int64 ?? 0
@@ -123,8 +99,7 @@ class MetadataAppInfoFetcher {
         let teamIdentifier = getTeamIdentifier(for: path.path)
 
         // Detect update sources (done at load time for performance)
-        let bundle = Bundle(url: path)
-        let hasSparkle = AppCategoryDetector.checkForSparkle(bundle: bundle, infoDict: bundle?.infoDictionary)
+        let hasSparkle = AppCategoryDetector.checkForSparkle(bundle: bundle, infoDict: info)
         let isAppStore = AppCategoryDetector.checkForAppStore(bundle: bundle, path: path, wrapped: wrapped)
 
         // Extract App Store adamID from metadata (if available)
@@ -149,6 +124,29 @@ class MetadataAppInfoFetcher {
     }
 
     // MARK: - Phase 1: Fast Loading with AppInfoMini
+
+    // Both initial streaming and reload must apply the same identity checks.
+    static func inventoryEntry(at path: URL, metadata: [String: Any]?,
+                               fromMini: (AppInfoMini) -> AppInfo) -> AppInfo? {
+        let fields = metadata ?? [:]
+        if let mini = getAppInfoMini(fromMetadata: fields, atPath: path) {
+            return fromMini(mini)
+        }
+
+        // A wrapper may have a single identifiable payload without a WrappedBundle link.
+        // Do not broaden name-only Steam lookup to apps with an empty or partial index entry.
+        guard metadata == nil || AppInfoFetcher.isDirectoryWrapped(path: path) else { return nil }
+        let dates = (fields["kMDItemFSCreationDate"] as? Date, fields["kMDItemFSContentChangeDate"] as? Date,
+                     fields["kMDItemLastUsedDate"] as? Date, fields["kMDItemDateAdded"] as? Date)
+        guard var full = AppInfoFetcher.getAppInfo(atPath: path, dates: dates) else { return nil }
+        full.bundleSize = inventorySize(at: path, metadata: fields)
+        return full
+    }
+
+    private static func inventorySize(at path: URL, metadata: [String: Any]) -> Int64 {
+        if let size = metadata["kMDItemLogicalSize"] as? Int64, size > 0 { return size }
+        return totalSizeOnDisk(for: path)
+    }
 
     /// Fast lightweight app info loading for initial display
     /// Skips expensive operations: arch detection, entitlements, cask lookup, team identifier
@@ -192,16 +190,7 @@ class MetadataAppInfoFetcher {
         // Determine if system app
         let system = !path.path.contains(NSHomeDirectory())
 
-        // Get bundleSize - ALWAYS calculate, never 0 (required for sorting)
-        let bundleSize: Int64 = {
-            // Try mdls metadata first (fast)
-            if let mdlsSize = metadata["kMDItemLogicalSize"] as? Int64, mdlsSize > 0 {
-                return mdlsSize
-            }
-
-            // Fallback: Calculate using totalSizeOnDisk (same as AppInfoFetcher)
-            return totalSizeOnDisk(for: path)
-        }()
+        let bundleSize = inventorySize(at: path, metadata: metadata)
 
         // Extract date fields from metadata
         let creationDate = metadata["kMDItemFSCreationDate"] as? Date
@@ -262,7 +251,7 @@ class MetadataAppInfoFetcher {
         let hasSparkle = AppCategoryDetector.checkForSparkle(bundle: bundle, infoDict: infoDict)
         let isAppStore = AppCategoryDetector.checkForAppStore(bundle: bundle, path: path, wrapped: wrapped)
 
-        let version = bundleVersion(infoDict, isCask: cask != nil)
+        let version = bundleVersion(infoDict)
 
         // Steam detection (not implemented in fast path, defaults to false)
         let steam = false
@@ -275,7 +264,7 @@ class MetadataAppInfoFetcher {
             path: mini.path,
             bundleIdentifier: mini.bundleIdentifier,
             appName: mini.appName,
-            appVersion: cask == nil ? mini.appVersion : version.version,
+            appVersion: infoDict == nil ? mini.appVersion : version.version,
             appBuildNumber: version.build,
             appIcon: mini.appIcon,
             webApp: webApp,
@@ -330,8 +319,7 @@ class AppCategoryDetector {
     /// Check if app is a SetApp-managed app
     /// SetApp requires all apps to use the "-setapp" bundle ID suffix
     static func isSetAppApp(bundle: Bundle?, infoDict: [String: Any]?) -> Bool {
-        // Try to get bundle ID from bundle first, then from infoDict
-        if let bundleID = bundle?.bundleIdentifier ?? infoDict?["CFBundleIdentifier"] as? String {
+        if let bundleID = validBundleID(infoDict?["CFBundleIdentifier"]) ?? validBundleID(bundle?.bundleIdentifier) {
             return bundleID.hasSuffix("-setapp")
         }
         return false
@@ -520,7 +508,8 @@ class AppInfoFetcher {
 
     private static func createAppInfoFromBundle(atPath path: URL, wrapped: Bool, dates: (creation: Date?, contentChange: Date?, lastUsed: Date?, dateAdded: Date?)? = nil) -> AppInfo? {
         // Try Bundle(url:) first
-        if let bundle = Bundle(url: path), let bundleIdentifier = validBundleID(bundle.infoDictionary?["CFBundleIdentifier"]) {
+        let bundle = Bundle(url: path)
+        if let bundle, let bundleIdentifier = validBundleID(bundle.infoDictionary?["CFBundleIdentifier"]) {
             let appName = wrapped ? path.deletingLastPathComponent().deletingLastPathComponent().deletingPathExtension().lastPathComponent : path.localizedName()
 
             let cached = bundle.infoDictionary
@@ -536,7 +525,7 @@ class AppInfoFetcher {
             let caskInfo = getCaskInfo(for: appName, appPath: path, bundleId: bundleIdentifier)
             let cask = caskInfo?.caskName
             let autoUpdates = caskInfo?.autoUpdates
-            let (appVersion, appBuildNumber) = bundleVersion(infoDict, isCask: cask != nil)
+            let (appVersion, appBuildNumber) = bundleVersion(infoDict)
 
             let arch = checkAppBundleArchitecture(at: path.path)
 
@@ -569,7 +558,7 @@ class AppInfoFetcher {
             let caskInfo = getCaskInfo(for: appName, appPath: path, bundleId: bundleIdentifier)
             let cask = caskInfo?.caskName
             let autoUpdates = caskInfo?.autoUpdates
-            let (appVersion, appBuildNumber) = bundleVersion(infoDict, isCask: cask != nil)
+            let (appVersion, appBuildNumber) = bundleVersion(infoDict)
 
             let arch = checkAppBundleArchitecture(at: path.path)
 
@@ -579,7 +568,7 @@ class AppInfoFetcher {
 
             // Detect update sources (done at load time for performance)
             let hasSparkle = AppCategoryDetector.checkForSparkle(bundle: nil, infoDict: infoDict)
-            let isAppStore = AppCategoryDetector.checkForAppStore(bundle: nil, path: path, wrapped: wrapped)
+            let isAppStore = AppCategoryDetector.checkForAppStore(bundle: bundle, path: path, wrapped: wrapped)
 
             // adamID not available in fallback path (no mdls metadata)
             let adamID: UInt64? = nil

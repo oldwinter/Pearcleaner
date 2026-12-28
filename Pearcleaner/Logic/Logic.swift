@@ -218,11 +218,7 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
     let combinedPaths = apps.map { $0.path }
 
     // Get metadata for all collected app paths
-    var metadataDictionary: [String: [String: Any]] = [:]
-
-    if let metadata = getMDLSMetadata(for: combinedPaths) {
-        metadataDictionary = metadata
-    }
+    let metadataDictionary = getMDLSMetadata(for: combinedPaths) ?? [:]
 
     if useStreaming {
         // === STREAMING MODE: Two-phase streaming for fast initial load ===
@@ -239,21 +235,14 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                 group.enter()
                 queue.async {
                     autoreleasepool {
-                        var loaded: [AppInfo] = []
-                        let chunkMiniInfos: [AppInfoMini] = chunk.compactMap { appURL in
+                        var chunkMiniInfos: [AppInfoMini] = []
+                        let currentBatch: [AppInfo] = chunk.compactMap { appURL in
                             autoreleasepool {
-                                let metadata = metadataDictionary[appURL.path]
-                                if let mini = MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: metadata ?? [:], atPath: appURL) {
-                                    return mini
+                                MetadataAppInfoFetcher.inventoryEntry(at: appURL, metadata: metadataDictionary[appURL.path]) { mini in
+                                    // Fallback records are already complete. Only upgrade mini rows.
+                                    chunkMiniInfos.append(mini)
+                                    return mini.toAppInfo()
                                 }
-                                // A wrapper can have an identifiable payload without a
-                                // WrappedBundle link. Keep name-only Steam lookup limited
-                                // to the original no-item fallback.
-                                guard metadata == nil || AppInfoFetcher.isDirectoryWrapped(path: appURL) else { return nil }
-                                if let full = AppInfoFetcher.getAppInfo(atPath: appURL) {
-                                    loaded.append(full)
-                                }
-                                return nil
                             }
                         }
 
@@ -261,11 +250,9 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                             allMiniInfos.append(contentsOf: chunkMiniInfos)
                         }
 
-                        // Stream to UI as each chunk completes
-                        // Already complete records must not lose their wrapper or Steam
-                        // flags to a second inspection of the launcher path.
-                        let currentBatch = chunkMiniInfos.map { $0.toAppInfo() } + loaded
-                        Task { @MainActor in
+                        // Enqueue inserts before leaving the group. The same serial queue
+                        // delivers upgrades and completion in order, even for fallback-only scans.
+                        DispatchQueue.main.async {
                             AppState.shared.sortedApps.append(contentsOf: currentBatch)
                             // Sort after each addition to maintain alphabetical order
                             AppState.shared.sortedApps.sort { $0.appName.sortKey < $1.appName.sortKey }
@@ -284,7 +271,7 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                         let fullAppInfo = MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini)
 
                         // Update sorted array on main thread using path as stable identifier
-                        Task { @MainActor in
+                        DispatchQueue.main.async {
                             if let targetIndex = AppState.shared.sortedApps.firstIndex(where: { $0.path == mini.path }) {
                                 AppState.shared.sortedApps[targetIndex] = fullAppInfo
                             }
@@ -293,7 +280,7 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                 }
 
                 // Notify that all apps are fully loaded with complete AppInfo (if setting enabled)
-                Task { @MainActor in
+                DispatchQueue.main.async {
                     let loadOnStartup = UserDefaults.standard.object(forKey: "settings.updater.loadOnStartup") as? Bool ?? true
                     if loadOnStartup {
                         NotificationCenter.default.post(name: NSNotification.Name("AllAppsFullyLoaded"), object: nil)
@@ -319,15 +306,8 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                 autoreleasepool {
                     let chunkFullInfos: [AppInfo] = chunk.compactMap { appURL in
                         autoreleasepool {
-                            let appPath = appURL.path
-
-                            // Load full AppInfo with all expensive properties
-                            if let appMetadata = metadataDictionary[appPath],
-                               let mini = MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: appMetadata, atPath: appURL) {
-                                return MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini)
-                            } else {
-                                // Fallback to direct full version
-                                return AppInfoFetcher.getAppInfo(atPath: appURL)
+                            MetadataAppInfoFetcher.inventoryEntry(at: appURL, metadata: metadataDictionary[appURL.path]) { mini in
+                                MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini)
                             }
                         }
                     }
