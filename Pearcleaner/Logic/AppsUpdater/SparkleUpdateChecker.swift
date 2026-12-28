@@ -33,10 +33,10 @@ extension SUAppcastItem {
 
         let candidate = Version(versionNumber: buildOnly ? nil : display, buildNumber: build)
         guard candidate > installed else { return nil }
-        // Sparkle also requires a newer bundle build. Check before ranking
-        // so an ineligible item cannot hide another update in this pass.
+        // Sparkle compares the original enclosure version, including any
+        // leading whitespace. Apply that check before ranking offers.
         guard let current = installed.buildNumber,
-              SUStandardVersionComparator.default.compareVersion(build, toVersion: current) == .orderedDescending
+              SUStandardVersionComparator.default.compareVersion(versionString, toVersion: current) == .orderedDescending
         else { return nil }
         return candidate
     }

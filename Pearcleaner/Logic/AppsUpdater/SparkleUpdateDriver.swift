@@ -113,15 +113,17 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
         // authorized release and delta list are the ones from the check.
         guard let release = selectedRelease, !release.isDeltaUpdate,
               release.hasValidDownload, item.hasValidDownload,
-              includePreReleases || (!release.isPreRelease && !item.isPreRelease),
               release.supportsSystem(SparkleUpdateChecker.currentMacOSVersion),
               item.supportsSystem(SparkleUpdateChecker.currentMacOSVersion) else { return false }
 
         // The target may have been updated while this operation was queued.
         guard let installed = Version(sparkleBundle: appBundle), let build = installed.buildNumber,
-              release.upgradeVersion(from: installed) != nil else { return false }
+              release.upgradeVersion(from: installed) != nil,
+              release.matchesDownload(item, from: build) else { return false }
 
-        return release.matchesDownload(item, from: build)
+        // Use the same release as the checker. A verified delta can display
+        // its build (such as "200a") in place of the parent's short version.
+        return includePreReleases || !release.isPreRelease
     }
 
     // MARK: - SPUUserDriver Protocol (Auto-approve installation, track progress)

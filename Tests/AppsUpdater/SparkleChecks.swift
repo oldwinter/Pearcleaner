@@ -32,7 +32,7 @@ struct SUUpdatePermissionResponse {
 struct SPUDownloadData {}
 struct SUStandardVersionComparator {
     static let `default` = Self()
-    // The fixture only needs numeric ordering. Production validates build syntax.
+    // The tested builds differ in their numeric components, even with suffixes.
     func compareVersion(_ lhs: String, toVersion rhs: String) -> ComparisonResult {
         lhs.compare(rhs, options: .numeric)
     }
@@ -160,7 +160,8 @@ struct SparkleChecks {
                     check(false, "unexpected handoff to Sparkle's default selector")
                     return nil
                 }
-                if choice !== empty, let build = Int(choice.versionString), build > 100 { return choice }
+                if choice !== empty, SUStandardVersionComparator.default.compareVersion(
+                    choice.versionString, toVersion: "100") == .orderedDescending { return choice }
             }
             return nil
         }
@@ -381,8 +382,9 @@ struct SparkleChecks {
         check(optedIn.bestValidUpdate(in: SUAppcast(items: [preview]), for: updater) === preview &&
               optedIn.offer(preview)?.isPreRelease == true, "opted-in release candidate")
 
-        func deltaItem(_ display: String?, build: String = "200", from source: String = "100") -> SUAppcastItem {
-            let item = SUAppcastItem(display, build, major: true)
+        func deltaItem(_ display: String?, build: String = "200", from source: String = "100",
+                       channel: String? = nil) -> SUAppcastItem {
+            let item = SUAppcastItem(display, build, channel: channel, major: true)
             item.isDeltaUpdate = true
             item.fileURL = URL(string: "https://example.invalid/100-200.delta")
             item.propertiesDictionary["enclosure"] = ["sparkle:version": build, "sparkle:deltaFrom": source]
@@ -396,7 +398,8 @@ struct SparkleChecks {
             operation.showUpdateFound(with: callback, state: SPUUserUpdateState()) { _ in }
             if install {
                 check(offer?.appcastItem === parent && offer?.availableVersion == "2.0" &&
-                      offer?.availableBuildNumber == "200", "\(label) show parent release")
+                      offer?.availableBuildNumber == parent.versionString && offer?.isPreRelease == false,
+                      "\(label) show stable parent release")
             } else {
                 check(offer == nil, "\(label) reject offer")
             }
@@ -429,6 +432,39 @@ struct SparkleChecks {
             legacyRelease.deltaUpdates = ["100": invalid]
             checkDownload(legacyRelease, invalid, "conflicting delta \(invalid.displayVersionString)")
         }
+
+        // A fallback build can look like an alpha tag on a stable release.
+        for build in ["200a", "20260401a", "200.0a9f"] {
+            let release = SUAppcastItem("2.0", build)
+            release.propertiesDictionary["enclosure"] = ["sparkle:version": build, "sparkle:shortVersionString": "2.0"]
+            let patch = deltaItem(nil, build: build)
+            check(patch.isPreRelease && !release.isPreRelease, "\(build) resembles a prerelease only on the delta")
+            checkDownload(release, patch, "\(build) unlisted delta")
+            release.deltaUpdates = ["100": patch]
+            checkDownload(release, deltaItem(nil, build: build), install: true, "\(build) stable legacy delta")
+        }
+        let stableParent = SUAppcastItem("2.0", "200a")
+        for mismatch in [deltaItem(nil, build: "200a", channel: "release"), deltaItem("2.0-beta", build: "200a")] {
+            stableParent.deltaUpdates = ["100": mismatch]
+            checkDownload(stableParent, mismatch, "conflicting delta channel or short version")
+        }
+        let patch = deltaItem(nil, build: "200a")
+        let prerelease = SUAppcastItem("2.0-rc1", "200a")
+        prerelease.deltaUpdates = ["100": patch]
+        checkOffer([prerelease], expected: nil, "prerelease parent")
+        checkCallback(prerelease, patch, "resumed prerelease parent")
+        checkCallback(prerelease, patch, live: prerelease, prereleases: true, install: true, "opted-in parent")
+        stableParent.deltaUpdates = ["100": patch]
+        try writeInstalled("1.0", "101")
+        checkCallback(stableParent, patch, live: stableParent, "changed delta source at install")
+        checkCallback(stableParent, patch, "changed delta source at resume")
+        try writeInstalled("1.0", "100")
+
+        let padded = SUAppcastItem("2.0", " 200")
+        padded.fileURL = legacyRelease.fileURL
+        padded.propertiesDictionary["enclosure"] = ["sparkle:version": " 200", "sparkle:shortVersionString": "2.0"]
+        checkOffer([padded, minor], expected: minor, "padded build cannot hide another offer")
+        try checkVersion("1.0", "100", padded, install: false, "padded enclosure build")
 
         // Sparkle 2 item-level short versions apply to both enclosures.
         major.propertiesDictionary["sparkle:shortVersionString"] = "2.0"
