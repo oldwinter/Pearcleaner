@@ -6,6 +6,7 @@
 //
 
 // Modified in this fork: carry the installed Homebrew target through the update queue.
+// Modified by oldwinter to share Homebrew retry eligibility with the update controls.
 
 import Foundation
 import SwiftUI
@@ -91,6 +92,15 @@ struct UpdateableApp: Identifiable, Hashable {
 
     var canUpdate: Bool {
         source == .homebrew || source == .appStore
+    }
+
+    var canStartUpdate: Bool {
+        if case .failed = status { return source == .homebrew }
+        return status == .idle
+    }
+
+    var isEligibleForBatchUpdate: Bool {
+        isSelectedForUpdate && (source != .homebrew || canStartUpdate)
     }
 
     /// Unique identifier for tracking hidden apps

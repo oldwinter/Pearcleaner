@@ -2,6 +2,7 @@
 // Modified by oldwinter to test cask pins alongside same-name formulae.
 // Modified by oldwinter to test batch feedback and capability recovery after Refresh.
 // Modified by oldwinter to cover Stop, stale maintenance checks and offline refresh feedback.
+// Modified by oldwinter to distinguish stale reservations and confirmed actions from Stop.
 // Run from the repository root on macOS. The temporary module supplies only Combine.
 // tmp=$(mktemp -d)
 // echo '@_exported import Combine' | swiftc -j 1 -emit-module -module-name AlinFoundation -emit-module-path "$tmp/AlinFoundation.swiftmodule" -
@@ -143,6 +144,25 @@ struct HomebrewManagerTests {
         cancelled.cancel()
         _ = await cancelled.value
         precondition(brew.attempts.isEmpty && ids.allSatisfy { !manager.upgrades.isBusy($0) })
+
+        let third = HomebrewPackageID(name: "other", isCask: false)
+        let queue = ids + [third]
+        for replaced in [false, true] {
+            brew.attempts = []
+            brew.installed = [formula: "1", cask: "1", third: "1"]
+            brew.pins[cask] = false
+            await manager.refreshSpecificPackages(queue)
+            brew.holdUpgrade = true
+            let task = manager.startBatchUpgrade(queue)!
+            await wait { brew.upgradeGate != nil }
+            if replaced { manager.removeInstalledPackage(cask) } else { brew.pins[cask] = true }
+            await manager.refreshSpecificPackages([cask])
+            brew.upgradeGate?.resume()
+            brew.upgradeGate = nil
+            let summary = await task.value
+            precondition(replaced ? summary == nil : summary?.contains("Unpin version") == true)
+            precondition(brew.attempts == [formula, third] && queue.allSatisfy { !manager.upgrades.isBusy($0) })
+        }
     }
 
     static func checkVersionRefresh() async {
@@ -387,6 +407,14 @@ struct HomebrewManagerTests {
         precondition(!manager.canUpgradeInBatch(target))
         do { try await manager.upgradePackage(target); preconditionFailure("Batch ignored a pin") }
         catch is CancellationError {}
+        for version in target.isCask ? ["", "5.1.11"] : [""] {
+            let count = brew.pinCalls
+            manager.brewVersion = version
+            do { try await manager.upgradePackage(target, temporarilyUnpin: true); preconditionFailure("Lost support") }
+            catch is CancellationError {}
+            precondition(brew.pinCalls == count && brew.isPinned(target) && brew.installed[target] == "1")
+        }
+        manager.brewVersion = "5.1.12"
         brew.rejectUpgrade = true
         brew.holdUpgrade = true
         let upgrade = Task { try await manager.upgradePackage(target, temporarilyUnpin: true) }

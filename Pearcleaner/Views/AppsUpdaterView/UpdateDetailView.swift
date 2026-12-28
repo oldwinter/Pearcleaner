@@ -5,6 +5,8 @@
 //  Created by Alin Lupascu on 11/19/25.
 //
 
+// Modified by oldwinter to allow retrying a failed Homebrew command.
+
 import SwiftUI
 import AlinFoundation
 
@@ -430,8 +432,8 @@ struct UpdateDetailView: View {
         .background(Color.green)
         .foregroundStyle(.white)
         .clipShape(Capsule())
-        .disabled(app.status != .idle)
-        .opacity(app.status == .idle ? 1.0 : 0.5)
+        .disabled(!app.canStartUpdate)
+        .opacity(app.canStartUpdate ? 1.0 : 0.5)
     }
 
     private func buildExpandableActionButton(for app: UpdateableApp) -> ExpandableActionButton {
@@ -499,7 +501,7 @@ struct UpdateDetailView: View {
                 title: app.isIOSApp || isNonPrimaryRegion ? "Update in App Store" : "Update",
                 foregroundColor: .white,
                 backgroundColor: .green,
-                isDisabled: app.status != .idle,
+                isDisabled: !app.canStartUpdate,
                 action: {
                     if app.isIOSApp, let appStoreURL = app.appStoreURL {
                         openInAppStore(urlString: appStoreURL)

@@ -1,6 +1,7 @@
 // Added in this fork. Run via test_homebrew_pins.py with a synthetic prefix and executable.
 // Modified by oldwinter to cover external pins and confirmed dependency retries.
 // Modified by oldwinter to exercise app update selection, cancellation and forced removal.
+// Modified by oldwinter to cover retries, cached results, unhide and Stop during a pin change.
 import Foundation
 
 let home = ProcessInfo.processInfo.environment["HOME"]!
@@ -11,6 +12,10 @@ enum CurrentPage { case homebrew, updater; var title: String { "Brew" } }
 enum Arch { case universal }
 typealias NSImage = Int
 struct SUAppcastItem {}
+struct UserDefaults {
+    static let standard = Self()
+    func object(forKey key: String) -> Any? { false }
+}
 @MainActor final class UpdateManager {
     var updatesBySource: [UpdateSource: [UpdateableApp]] = [:]
     var hiddenUpdates: [UpdateableApp] = []
@@ -18,17 +23,46 @@ struct SUAppcastItem {}
     var ignoredApps: [String: [String: String?]] = [:]
     var totalAppsToUpdate = 0
     var isUpdatingAll = false
+    var updatingHomebrewSource = false
+    var isScanning = false
+    var currentScanTask: Task<Void, Never>?
+    var hiddenApps: [String: UpdateSource] = [:]
+    let showAutoUpdatesInHomebrew = true
+    let includeSparklePreReleases = false
+    func scanForUpdates(forceReload: Bool = false, sources: Set<UpdateSource>? = nil) async {
+        fatalError("Revisiting a valid cache should not rescan")
+    }
     var lastScanDate: Date?
     var refreshed = 0
     func refreshApps(updatedApp: AppInfo) async { refreshed += 1 }
 }
-struct AppState {
-    static let shared = Self()
-    let sortedApps: [(appName: String, cask: String?)] = []
+final class AppState {
+    static let shared = AppState()
+    var sortedApps: [AppInfo] = []
 }
-struct GlobalConsoleManager {
-    static let shared = Self()
-    func appendOutput(_ output: String, source: String) {}
+@MainActor final class GlobalConsoleManager {
+    static let shared = GlobalConsoleManager()
+    var log = ""
+    func appendOutput(_ output: String, source: String) { log += output }
+}
+enum AppStoreUpdateChecker {
+    static func checkForUpdates(apps: [AppInfo]) async -> [UpdateableApp] { fatalError() }
+}
+@MainActor enum SparkleUpdateChecker {
+    static var checks = 0
+    static var duringCheck: (() -> Void)?
+    static func checkForUpdates(apps: [AppInfo], includePreReleases: Bool) async -> [UpdateableApp] {
+        checks += 1
+        await Task.yield()
+        duringCheck?()
+        return [offer(apps[0])]
+    }
+    static func offer(_ app: AppInfo, source: UpdateSource = .sparkle) -> UpdateableApp {
+        UpdateableApp(appInfo: app, availableVersion: "2", availableBuildNumber: nil, source: source,
+                      adamID: nil, appStoreURL: nil, releaseTitle: nil, releaseDescription: nil,
+                      releaseNotesLink: nil, releaseDate: nil, isPreRelease: false, isIOSApp: false,
+                      foundInRegion: nil, appcastItem: nil)
+    }
 }
 struct UpdaterDebugLogger {
     static let shared = Self()
@@ -71,6 +105,10 @@ struct HomebrewPinTests {
             exit(23)
         }
         if files.fileExists(atPath: "reject-\(args[0])") { exit(23) }
+        if args.first == "upgrade", !isCask, files.fileExists(atPath: "hold-formula") {
+            sleep(5)
+            exit(26)
+        }
         if files.fileExists(atPath: "warn-\(args[0])") {
             FileHandle.standardError.write(Data("Warning: Error reporting is disabled\n".utf8))
         }
@@ -87,14 +125,18 @@ struct HomebrewPinTests {
         if files.fileExists(atPath: "interrupt-\(args[0])") { exit(25) }
     }
 
-    static func checkUpdater() async throws {
-        let app = AppInfo(
+    static func sampleApp(cask: String?) -> AppInfo {
+        AppInfo(
             id: UUID(), path: URL(fileURLWithPath: home + "/sample.app"), bundleIdentifier: "invalid.example.sample",
             appName: "Sample", appVersion: "1", appBuildNumber: nil, appIcon: nil, webApp: false, wrapped: false,
-            system: false, arch: .universal, cask: "sample", steam: false, hasSparkle: true, isAppStore: false,
+            system: false, arch: .universal, cask: cask, steam: false, hasSparkle: true, isAppStore: false,
             adamID: nil, autoUpdates: nil, bundleSize: 0, lipoSavings: nil, fileSize: [:], fileIcon: [:],
             creationDate: nil, contentChangeDate: nil, lastUsedDate: nil, dateAdded: nil, entitlements: nil, teamIdentifier: nil
         )
+    }
+
+    static func checkUpdater() async throws {
+        let app = sampleApp(cask: "sample")
         func scan() async -> [UpdateableApp] {
             await HomebrewUpdateChecker.checkForUpdates(apps: [app], includeFormulae: true)
         }
@@ -145,6 +187,125 @@ struct HomebrewPinTests {
         try files.removeItem(atPath: formulaPin)
         try files.removeItem(atPath: "commands")
         print("App updater scan, badge, current category, single, both queues and pinned zap passed")
+
+        var failures = [String]()
+        func expect(_ ok: Bool, _ label: String) {
+            if !ok { failures.append(label) }
+            print("\(ok ? "PASS" : "FAIL") \(label)")
+        }
+        let console = GlobalConsoleManager.shared
+        let command = "upgrade --cask vendor/apps/sample\n"
+        for route in ["single", "source", "selected"] {
+            updater.updatesBySource[.homebrew] = [offer]
+            try Data().write(to: URL(fileURLWithPath: "reject-upgrade"))
+            console.log = ""
+            await updater.updateSelectedApps()
+            expect(!console.log.contains("All selected updates completed"), "no success after failure")
+            try files.removeItem(atPath: "reject-upgrade")
+            guard case .failed? = updater.updatesBySource[.homebrew]?.first?.status else { fatalError("Missing failure") }
+            precondition(commands() == command && updater.totalUpdateCount == 1)
+            switch route {
+            case "single": await updater.updateApp(offer)
+            case "source": await updater.updateAll(source: .homebrew)
+            default: await updater.updateSelectedApps()
+            }
+            expect(commands() == command + command && updater.totalUpdateCount == 0, "retry \(route) \(commands().debugDescription)")
+            try files.removeItem(atPath: "commands")
+        }
+        for status in [UpdateStatus.checking, .downloading, .extracting, .installing, .verifying, .completed] {
+            var active = offer
+            active.status = status
+            updater.updatesBySource[.homebrew] = [active]
+            await updater.updateApp(offer)
+            await updater.updateSelectedApps()
+            await updater.updateAll(source: .homebrew)
+        }
+        updater.updatesBySource[.homebrew] = []
+        await updater.updateApp(offer)
+        expect(commands().isEmpty, "no duplicate, completed or removed upgrades")
+
+        let first = offers.first { $0.homebrewPackageID == formula }!
+        try Data().write(to: URL(fileURLWithPath: "hold-formula"))
+        for route in ["stop only", "selected", "brew"] {
+            console.log = ""
+            let manager = HomebrewManager()
+            manager.brewVersion = "5.1.12"
+            await manager.refreshSpecificPackages([formula, cask])
+            updater.updatesBySource[.homebrew] = [first, offer]
+            let task = route == "brew" ? manager.startBatchUpgrade([formula, cask])! :
+                Task<String?, Never> { await updater.updateSelectedApps(); return nil }
+            for _ in 0..<400 {
+                if commands() == "upgrade --formula sample\n" { break }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            precondition(commands() == "upgrade --formula sample\n")
+            if route == "stop only" {
+                await updater.updateSelectedApps()
+                await updater.updateApp(first)
+                precondition(commands() == "upgrade --formula sample\n", "Duplicate launch during update")
+            }
+            if route != "stop only" {
+                try files.createSymbolicLink(atPath: formulaPin, withDestinationPath: "../../../Cellar/sample/1")
+            }
+            HomebrewController.shared.cancelOperation()
+            let message = await task.value
+            expect(commands() == "upgrade --formula sample\n" && message == nil &&
+                   !console.log.contains("All selected updates completed"), "Stop \(route) \(commands().debugDescription)")
+            if route == "stop only" {
+                expect(updater.updatesBySource[.homebrew]?.map(\.status) == [.idle, .idle], "cancelled update stays retryable")
+            } else if route == "selected" {
+                expect(updater.updatesBySource[.homebrew]?.map(\.id) == [offer.id] &&
+                       !updater.isUpdatingAll && updater.totalAppsToUpdate == 0, "Stop preserves next offer")
+            } else {
+                expect(manager.installedPackage(for: formula)?.isPinned == true &&
+                       !manager.upgrades.isBusy(cask), "Stop publishes pin and releases reservations")
+            }
+            if route != "stop only" { try files.removeItem(atPath: formulaPin) }
+            try files.removeItem(atPath: "commands")
+        }
+        try files.removeItem(atPath: "hold-formula")
+
+        try pinCask()
+        console.log = ""
+        let skipped = await HomebrewUpdateChecker.checkForUpdates(apps: [app], includeFormulae: false)
+        expect(skipped.isEmpty && !console.log.contains("All Homebrew packages are up to date"), "pin-only scan")
+        var failed = offer
+        failed.status = .failed("transient")
+        updater.updatesBySource = [.homebrew: [failed], .current: [current]]
+        await updater.updateSelectedApps()
+        expect(commands().isEmpty && updater.totalUpdateCount == 0, "a failed offer cannot bypass an external pin")
+        for route in ["cache", "first load"] {
+            updater.updatesBySource = [.homebrew: [offer, first], .current: [current]]
+            updater.lastScanDate = Date()
+            if route == "cache" {
+                await visitUpdater(updater)
+            } else {
+                updater.observePins()
+                let manager = HomebrewManager()
+                await manager.loadInstalledPackages()
+                while manager.isLoadingOutdated { await Task.yield() }
+                precondition(manager.installedPackage(for: cask)?.isPinned == true)
+            }
+            expect(updater.totalUpdateCount == 1 && updater.updatesBySource[.homebrew]?.map(\.id) == [first.id] &&
+                   updater.updatesBySource[.current]?.isEmpty == true, "\(route) badge \(updater.totalUpdateCount)")
+        }
+
+        AppState.shared.sortedApps = [app]
+        let stale = SparkleUpdateChecker.offer(sampleApp(cask: nil))
+        for route in ["adopted", "during check", "unpinned"] {
+            updater.updatesBySource = [.current: [SparkleUpdateChecker.offer(stale.appInfo, source: .current)]]
+            updater.hiddenUpdates = [stale]
+            SparkleUpdateChecker.checks = 0
+            if route != "adopted" { try files.removeItem(atPath: caskPin) }
+            SparkleUpdateChecker.duringCheck = route == "during check" ? { try! pinCask() } : nil
+            await updater.unhideApp(stale)
+            expect(updater.hiddenUpdates.isEmpty && updater.totalUpdateCount == (route == "unpinned" ? 1 : 0) &&
+                   (route == "unpinned" || updater.updatesBySource[.current]?.isEmpty == true) &&
+                   SparkleUpdateChecker.checks == (route == "adopted" ? 0 : 1), "unhide \(route) badge \(updater.totalUpdateCount)")
+        }
+        AppState.shared.sortedApps = []
+        precondition(commands().isEmpty)
+        guard failures.isEmpty else { print("Failed checks: \(failures)"); exit(1) }
     }
 
     static func checkDependencyRetry(_ manager: HomebrewManager) async throws {

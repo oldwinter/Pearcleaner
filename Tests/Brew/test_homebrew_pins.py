@@ -1,6 +1,7 @@
 """Added in this fork. Run with /usr/bin/python3 -I Tests/Brew/test_homebrew_pins.py on macOS."""
 # Modified by oldwinter to include the formula scan's version dependencies.
 # Modified by oldwinter to exercise the app update queue and native zap arguments offline.
+# Modified by oldwinter to replay cached visits and unhide through the original entry points.
 
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ def updater_sources():
     updater = logic / "AppsUpdater"
     model = (updater / "Models.swift").read_text()
     manager = (updater / "UpdateManager.swift").read_text()
+    view = (logic.parent / "Views/AppsUpdaterView/AppsUpdaterView.swift").read_text()
     app = (logic / "AppState.swift").read_text()
     removal = (brew / "HomebrewUninstaller.swift").read_text()
     return (
@@ -34,14 +36,21 @@ def updater_sources():
         + section(removal, "    private func uninstallViaBrewCommand", "    // MARK: - INSTALL_RECEIPT")
         + "}\n"
         + "extension UpdateManager {\n"
+        + "    func observePins() {\n"
+        + section(manager, "        NotificationCenter.default.addObserver(\n            self, selector: #selector(homebrewPinsChanged)", "    }\n")
+        + "    }\n"
+        + section(manager, "    func scanIfNeeded(", "    var hasUpdates:")
         + "    func publish(_ source: UpdateSource, _ apps: [UpdateableApp]) async { await processSourceResults(source: source, apps: apps) }\n"
         + section(manager, "    var totalUpdateCount:", "    /// Computed property for easy access")
-        + section(manager, "    private func isSelfUpdate(", "    /// Rescan a single app")
+        + section(manager, "    private func isSelfUpdate(", "    /// Toggle selection state")
         + section(manager, "    private func processSourceResults(", "    /// Cancel the current scan")
         + section(manager, "    func removePreReleaseApps(", "        case .appStore:")
         + '        default: fatalError("Unexpected installer")\n        }\n    }\n'
         + section(manager, "    func updateAll(source:", "    /// Update the status and progress")
         + section(manager, "    private func updateStatus(", "    // REMOVED: refreshSparkleAppWithURL")
+        + "}\n"
+        + "@MainActor func visitUpdater(_ updateManager: UpdateManager) async {\n"
+        + section(view, "        .task {\n", "        }\n        .onDisappear").split("\n", 1)[1]
         + "}\n"
     )
 

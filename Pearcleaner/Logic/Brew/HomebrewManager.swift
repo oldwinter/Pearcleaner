@@ -9,6 +9,7 @@
 // Modified by oldwinter to share cask pin state and protect pinned packages during updates.
 // Modified by oldwinter to reconcile external pins, summarize batch failures and reload pin support on Refresh.
 // Modified by oldwinter to synchronize app offers, stop queued upgrades and report incomplete refreshes.
+// Modified by oldwinter to announce initial pins and separate stale queue entries from active cancellation.
 
 import Foundation
 import AlinFoundation
@@ -152,17 +153,25 @@ class HomebrewManager: ObservableObject {
             var failures: [String] = []
             for id in targets {
                 guard !Task.isCancelled else { break }
+                // A queued installation may have disappeared or been replaced.
+                // Skip it before starting a command so Stop always ends the batch.
+                guard outdatedPackagesMap[id] != nil, let package = installedPackage(for: id),
+                      upgrades.startCommand(id, upgrading: true) else { continue }
+                defer { upgrades.endCommand(id) }
                 let name = "\(id.kindFlag) \(id.fullName)"
+                if package.isPinned {
+                    failures.append(String(localized: "(Skipped \(name))") + "\n" + String(localized: "Unpin version"))
+                    continue
+                }
                 do {
-                    try await upgradePackage(id)
+                    try await performUpgrade(package, using: pinSupport)
                     updated.append(id)
+                } catch is CancellationError {
+                    // Stop cancels the active process, not the enclosing Swift task.
+                    break
                 } catch {
                     if installedPackage(for: id)?.isPinned == true {
-                        let reason = error is CancellationError ? String(localized: "Unpin version") : homebrewErrorDetail(error)
-                        failures.append(String(localized: "(Skipped \(name))") + "\n" + reason)
-                    } else if error is CancellationError {
-                        // Stop cancels the active process, not the enclosing Swift task.
-                        break
+                        failures.append(String(localized: "(Skipped \(name))") + "\n" + homebrewErrorDetail(error))
                     } else {
                         failures.append(String(localized: "Operation failed: \(name)") + "\n" + homebrewErrorDetail(error))
                     }
@@ -190,12 +199,16 @@ class HomebrewManager: ObservableObject {
         // stable even if the maintenance view reloads the version mid-upgrade.
         let support = pinSupport
         guard let package = installedPackage(for: id),
-              !package.isPinned || (temporarilyUnpin && support.allows(id)),
+              temporarilyUnpin ? support.allows(id) : !package.isPinned,
               upgrades.startCommand(id, upgrading: true) else {
             throw CancellationError()
         }
         defer { upgrades.endCommand(id) }
+        try await performUpgrade(package, using: support)
+    }
 
+    private func performUpgrade(_ package: InstalledPackage, using support: HomebrewPinSupport) async throws {
+        let id = package.id
         var upgradeError: Error?
         do {
             if package.isPinned {
@@ -349,7 +362,7 @@ class HomebrewManager: ObservableObject {
         if needsCasks {
             installedCasks = replacingPackages(in: installedCasks, with: currentCasks, scan: scan)
         }
-        if hasLoadedInstalledPackages && previousPins != Set(allPackages.filter(\.isPinned).map(\.id)) {
+        if previousPins != Set(allPackages.filter(\.isPinned).map(\.id)) {
             NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil)
         }
 

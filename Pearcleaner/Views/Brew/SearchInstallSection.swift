@@ -9,6 +9,7 @@
 // Modified by oldwinter to display cask pins and reserve pinned updates for explicit actions.
 // Modified by oldwinter to announce pin actions and report batch and uninstall retry failures.
 // Modified by oldwinter to retain the user's pin choice across update confirmation.
+// Modified by oldwinter to report lost pin support when confirming a pinned upgrade.
 
 import SwiftUI
 import AlinFoundation
@@ -808,6 +809,13 @@ struct SearchResultRowView: View {
         Task { @MainActor in
             defer { brewManager.upgrades.finish(id) }
 
+            if allowUnpin && !brewManager.pinSupport.allows(id) {
+                let reason = brewManager.pinSupport == .unknown
+                    ? String(localized: "Could not verify the Homebrew version. Pin controls are unavailable.")
+                    : String(localized: "Update Homebrew")
+                showPackageError(HomebrewError.commandFailed(reason))
+                return
+            }
             do {
                 try await brewManager.upgradePackage(id, temporarilyUnpin: allowUnpin)
             } catch is CancellationError {

@@ -1,5 +1,6 @@
 //  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
 //  Modified by oldwinter to keep Update All aligned with the available update count.
+//  Modified by oldwinter to revalidate pins when returning to cached results.
 //
 //  AppsUpdaterView.swift
 //  Pearcleaner
@@ -245,6 +246,7 @@ struct AppsUpdaterView: View {
         .task {
             // Skip scan if background scan already completed
             guard updateManager.lastScanDate == nil else {
+                updateManager.removePinnedUpdates()
                 GlobalConsoleManager.shared.appendOutput("Using cached updates from background scan\n", source: CurrentPage.updater.title)
                 return
             }
