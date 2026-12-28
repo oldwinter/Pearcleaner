@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
 //
 //  Searchbar.swift
 //  Pearcleaner
@@ -12,7 +13,6 @@ struct AppSearchView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var locations: Locations
     @EnvironmentObject var fsm: FolderSettingsManager
-    @EnvironmentObject var updater: Updater
     @EnvironmentObject var permissionManager: PermissionManager
     @Environment(\.colorScheme) var colorScheme
     @State private var search: String = ""

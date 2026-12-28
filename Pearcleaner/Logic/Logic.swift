@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to avoid modifying previously installed login items and extensions.
 //
 //  Logic.swift
 //  Pearcleaner
@@ -8,7 +9,6 @@
 
 import AlinFoundation
 import Foundation
-import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -789,17 +789,6 @@ func pruneLanguages(in appBundlePath: String, showAlert: Bool = false) async thr
     }
 }
 
-// FinderExtension Sequoia Fix
-func manageFinderPlugin(install: Bool) {
-    let task = Process()
-    task.launchPath = "/usr/bin/pluginkit"
-
-    task.arguments = ["-e", "\(install ? "use" : "ignore")", "-i", "com.alienator88.Pearcleaner.FinderOpen"]
-
-    task.launch()
-    task.waitUntilExit()
-}
-
 // Brew cleanup
 //func getBrewCleanupCommand(for caskName: String) -> String {
 //    let brewPath = isOSArm() ? "/opt/homebrew/bin/brew" : "/usr/local/bin/brew"
@@ -1332,54 +1321,6 @@ func removeApp(appState: AppState, withPath path: URL) async {
 //                                                          options: 0)
 //    try newOuterData.write(to: plistURL, options: .atomic)
 //}
-
-// --- Pearcleaner Uninstall ---
-func uninstallPearcleaner(appState: AppState, locations: Locations) {
-
-    // Unload Sentinel Monitor if running
-    launchctl(load: false)
-
-    // Get app info for Pearcleaner
-    let appInfo = AppInfoFetcher.getAppInfo(atPath: Bundle.main.bundleURL)
-
-    // Find application files for Pearcleaner
-    AppPathFinder(
-        appInfo: appInfo!, locations: locations, appState: appState,
-        completion: {
-            // Kill Pearcleaner and tell Finder to trash the files
-            let selectedItemsArray = Array(appState.selectedItems).filter {
-                !$0.path.contains(".Trash")
-            }
-            let result = FileManagerUndo.shared.deleteFiles(at: selectedItemsArray)
-
-            if result {
-                playTrashSound()
-            }
-            exit(0)
-        }
-    ).findPaths()
-}
-
-// --- Load Plist file with SMAppService ---
-func launchctl(load: Bool, completion: @escaping () -> Void = {}) {
-    let service = SMAppService.agent(plistName: "com.alienator88.PearcleanerSentinel.plist")
-
-    if load {
-        do {
-            try service.register()
-        } catch let error as NSError {
-            printOS("Error registering PearcleanerSentinel: \(error)")
-        }
-    } else {
-        do {
-            try service.unregister()
-        } catch let error as NSError {
-            printOS("Error unregistering PearcleanerSentinel: \(error)")
-        }
-    }
-
-    completion()
-}
 
 func createTarArchive(appState: AppState) {
     // Filter the array to include only paths under /Users/, /Applications/, or /Library/

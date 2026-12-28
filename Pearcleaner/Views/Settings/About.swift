@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to identify the fork and direct feedback to its pull requests.
 //
 //  About.swift
 //  Pearcleaner
@@ -25,6 +26,7 @@ struct AboutSettingsTab: View {
                     .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
                     .font(.title)
                     .bold()
+                Text(ForkRelease.label).font(.headline)
                 HStack {
                     Text("Version \(Bundle.main.version)")
                     Text("(Build \(Bundle.main.buildVersion))")
@@ -51,14 +53,14 @@ struct AboutSettingsTab: View {
                             .padding(.trailing)
 
                         VStack(alignment: .leading){
-                            Text("Submit a bug or feature request")
+                            Text("Discuss fork changes on the relevant pull request")
                                 .font(.title3)
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
 
                         }
                         Spacer()
                         Button {
-                            NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner/issues/new/choose")!)
+                            NSWorkspace.shared.open(ForkRelease.feedback)
                         } label: {
                             Text("View")
                         }

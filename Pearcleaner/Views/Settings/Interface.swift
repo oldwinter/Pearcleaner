@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
 //
 //  Interface.swift
 //  Pearcleaner
@@ -14,7 +15,6 @@ import AlinFoundation
 struct InterfaceSettingsTab: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var locations: Locations
-    @EnvironmentObject var updater: Updater
     @EnvironmentObject var permissionManager: PermissionManager
     @EnvironmentObject var fsm: FolderSettingsManager
     @Environment(\.colorScheme) var colorScheme

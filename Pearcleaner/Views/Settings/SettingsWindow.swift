@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to remove self-updates and disable helper controls.
 //
 //  SettingsWindow.swift
 //  Pearcleaner
@@ -12,7 +13,6 @@ struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var fsm: FolderSettingsManager
     @Environment(\.colorScheme) var colorScheme
-    @EnvironmentObject var updater: Updater
     @AppStorage("settings.general.glass") private var glass: Bool = false
     @AppStorage("settings.general.selectedTab") private var selectedTab: CurrentTabView = .general
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
@@ -44,7 +44,7 @@ struct SettingsView: View {
             ToolbarItemGroup {
                 Group {
                     switch selectedTab {
-                    case .helper:
+                    case .helper where HelperToolManager.isAvailable:
                         // Helper tab toolbar items
                         Button {
                             helperToolManager.openSMSettings()
@@ -214,9 +214,12 @@ struct SettingsView: View {
                 FolderSettingsTab()
             case .update:
                 UpdateSettingsTab()
-                    .environmentObject(updater)
             case .helper:
-                HelperSettingsTab()
+                if HelperToolManager.isAvailable {
+                    HelperSettingsTab()
+                } else {
+                    Text("The privileged helper is unavailable in this ad hoc build. Operations requiring it cannot run.")
+                }
             case .about:
                 AboutSettingsTab()
             }
@@ -247,7 +250,7 @@ struct SidebarItemView: View {
             Text(title)
                 .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(isSelected ? ThemeColors.shared(for: colorScheme).primaryText : ThemeColors.shared(for: colorScheme).secondaryText)
-            if !HelperToolManager.shared.isHelperToolInstalled && title.lowercased().contains("helper") {
+            if HelperToolManager.shared.shouldShowHelperBadge && title.lowercased().contains("helper") {
                 Image(systemName: "exclamationmark.triangle")
                     .resizable()
                     .aspectRatio(contentMode: .fit)

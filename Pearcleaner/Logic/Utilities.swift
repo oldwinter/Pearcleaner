@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
 //
 //  Utilities.swift
 //  Pearcleaner
@@ -48,19 +49,9 @@ func checkCLISymlink() -> Bool {
     }
 }
 
-// Fix legacy pearcleaner symlink if it exists
-func fixLegacySymlink() {
-    let legacyPath = "/usr/local/bin/pearcleaner"
-    let fileManager = FileManager.default
-    if fileManager.fileExists(atPath: legacyPath) {
-        manageSymlink(install: false, symlinkName: "pearcleaner")
-        manageSymlink(install: true, symlinkName: "pear")
-    }
-}
-
 // Install/uninstall symlink for CLI
 func manageSymlink(install: Bool, symlinkName: String = "pear") {
-    @AppStorage("settings.general.cli") var isCLISymlinked = false
+    @AppStorage("settings.general.oldwinter.cli") var isCLISymlinked = false
 
     guard let appPath = Bundle.main.executablePath else {
         printOS("Error: Unable to get the executable path.")
@@ -76,8 +67,8 @@ func manageSymlink(install: Bool, symlinkName: String = "pear") {
         return
     }
 
-    if !install && !symlinkExists {
-        printOS("Symlink does not exist at \(symlinkPath). No action needed.")
+    if !install && (!symlinkExists || !checkCLISymlink()) {
+        printOS("No CLI link owned by this copy at \(symlinkPath). No action needed.")
         return
     }
 
@@ -382,7 +373,7 @@ func killApp(appId: String) async {
 //}
 
 
-func openAppSettingsWindow(tab: CurrentTabView? = nil, updater: Updater) {
+func openAppSettingsWindow(tab: CurrentTabView? = nil) {
     // Determine which tab to open:
     // 1. If caller explicitly passes a tab (not nil), use it and save as new preference
     // 2. Otherwise, check for saved tab preference
@@ -404,7 +395,6 @@ func openAppSettingsWindow(tab: CurrentTabView? = nil, updater: Updater) {
         .environmentObject(AppState.shared)
         .environmentObject(Locations())
         .environmentObject(FolderSettingsManager.shared)
-        .environmentObject(updater)
         .environmentObject(PermissionManager.shared)
         .frame(width: 800, height: 710)
         .navigationTitle("")
@@ -730,14 +720,6 @@ extension String {
         }
         return self.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
     }
-}
-
-func sendStartNotificationFW() {
-    DistributedNotificationCenter.default().postNotificationName(Notification.Name("Pearcleaner.StartFileWatcher"), object: nil, userInfo: nil, deliverImmediately: true)
-}
-
-func sendStopNotificationFW() {
-    DistributedNotificationCenter.default().postNotificationName(Notification.Name("Pearcleaner.StopFileWatcher"), object: nil, userInfo: nil, deliverImmediately: true)
 }
 
 func formatRelativeTime(_ date: Date) -> String {

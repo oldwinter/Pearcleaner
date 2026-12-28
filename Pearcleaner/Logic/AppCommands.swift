@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
 //
 //  AppCommands.swift
 //  Pearcleaner
@@ -13,17 +14,15 @@ struct AppCommands: Commands {
     let appState: AppState
     let locations: Locations
     let fsm: FolderSettingsManager
-    let updater: Updater
     @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
     @AppStorage("settings.general.selectedTab") private var selectedTab: CurrentTabView = .general
     @State private var windowController = WindowManager()
     @ObservedObject private var debugLogger = UpdaterDebugLogger.shared
 
-    init(appState: AppState, locations: Locations, fsm: FolderSettingsManager, updater: Updater) {
+    init(appState: AppState, locations: Locations, fsm: FolderSettingsManager) {
         self.appState = appState
         self.locations = locations
         self.fsm = fsm
-        self.updater = updater
     }
 
     var body: some Commands {
@@ -32,7 +31,7 @@ struct AppCommands: Commands {
         CommandGroup(replacing: .appInfo) {
 
             Button {
-                openAppSettingsWindow(tab: .about, updater: updater)
+                openAppSettingsWindow(tab: .about)
             } label: {
                 Label("About \(Bundle.main.name)", systemImage: "info.circle.fill")
             }
@@ -40,32 +39,20 @@ struct AppCommands: Commands {
             Divider()
 
             Button {
-                openAppSettingsWindow(updater: updater)
+                openAppSettingsWindow()
             } label: {
                 Label("Settings", systemImage: "gearshape")
             }
             .keyboardShortcut(",", modifiers: .command)
 
             Button {
-                updater.checkForUpdates(sheet: true, force: true)
+                NSWorkspace.shared.open(ForkRelease.downloads)
             } label: {
-                Label("Check for Updates", systemImage: "tray.and.arrow.down.fill")
+                Label("View Fork Releases", systemImage: "tray.and.arrow.down.fill")
             }
             .keyboardShortcut("u", modifiers: .command)
 
-            Button {
-                showCustomAlert(
-                    title: "Warning!",
-                    message: "Pearcleaner and all of its files will be cleanly removed, are you sure?",
-                    okText: "Uninstall",
-                    style: .warning,
-                    onOk: {
-                        uninstallPearcleaner(appState: appState, locations: locations)
-                    }
-                )
-            } label: {
-                Label("Uninstall Pearcleaner", systemImage: "trash.fill")
-            }
+            // Self-uninstall would target the original app’s shared files as well.
 
         }
 
@@ -344,7 +331,7 @@ struct AppCommands: Commands {
             // GitHub Menu
             Button
             {
-                NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner")!)
+                NSWorkspace.shared.open(ForkRelease.repository)
             } label: {
                 Label("View Repository", systemImage: "paperplane")
             }
@@ -352,7 +339,7 @@ struct AppCommands: Commands {
 
             Button
             {
-                NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner/releases")!)
+                NSWorkspace.shared.open(ForkRelease.downloads)
             } label: {
                 Label("View Releases", systemImage: "paperplane")
             }
@@ -360,20 +347,9 @@ struct AppCommands: Commands {
 
             Button
             {
-                NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner/issues")!)
+                NSWorkspace.shared.open(ForkRelease.feedback)
             } label: {
-                Label("View Issues", systemImage: "paperplane")
-            }
-
-
-            Divider()
-
-
-            Button
-            {
-                NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner/issues/new/choose")!)
-            } label: {
-                Label("Submit New Issue", systemImage: "paperplane")
+                Label("View Fork Pull Requests", systemImage: "paperplane")
             }
         }
 

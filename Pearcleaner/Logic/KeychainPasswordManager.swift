@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to keep the Homebrew cache separate from the upstream service.
 //
 //  KeychainPasswordManager.swift
 //  Pearcleaner
@@ -12,7 +13,7 @@ import Security
 class KeychainPasswordManager {
     static let shared = KeychainPasswordManager()
 
-    private let service = "com.alienator88.Pearcleaner.SudoPassword"
+    private let service = ForkRelease.serviceNamespace + ".SudoPassword"
     private let account: String
 
     private init() {

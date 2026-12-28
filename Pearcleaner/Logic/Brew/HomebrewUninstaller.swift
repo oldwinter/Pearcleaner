@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to protect the shared Pearcleaner identity from cask removal.
 //
 //  HomebrewUninstaller.swift
 //  Pearcleaner
@@ -25,6 +26,7 @@ class HomebrewUninstaller {
     /// Uninstalls a Homebrew package directly without calling brew uninstall
     /// This replicates Homebrew's uninstall behavior using privileged helper for root operations
     func uninstallPackage(name: String, cask: Bool, zap: Bool = true) async throws {
+        try HomebrewController.shared.checkPackageTarget(HomebrewPackageID(name: name, isCask: cask))
         UpdaterDebugLogger.shared.log(.homebrew, "🗑️ Starting uninstall for \(name) (type: \(cask ? "cask" : "formula"), zap: \(zap))")
 
         do {

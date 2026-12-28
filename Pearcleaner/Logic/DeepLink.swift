@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
 //
 //  DeepLink.swift
 //  Pearcleaner
@@ -12,13 +13,11 @@ import AlinFoundation
 class DeeplinkManager {
     private var urlQueue: [URL] = []
     private var isProcessing = false
-    let updater: Updater
     let fsm: FolderSettingsManager
     @AppStorage("settings.general.oneshot") private var oneShotMode: Bool = false
     @State private var windowController = WindowManager()
 
-    init(updater: Updater, fsm: FolderSettingsManager) {
-        self.updater = updater
+    init(fsm: FolderSettingsManager) {
         self.fsm = fsm
         if AppState.shared.currentPage != .applications {
             updateOnMain {
@@ -63,7 +62,7 @@ class DeeplinkManager {
             appState.externalMode = true
         }
 
-        guard let scheme = url.scheme, scheme == "pear" else {
+        guard let scheme = url.scheme, scheme == ForkRelease.urlScheme else {
             guard !url.path.isEmpty else {
                 printOS("DLM: URL path is empty.")
                 return
@@ -106,7 +105,7 @@ class DeeplinkManager {
         // Process the next URL in the queue
         if nextURL.pathExtension == "app" {
             handleDroppedApps(url: nextURL, appState: appState, locations: locations)
-        } else if nextURL.scheme == "pear" {
+        } else if nextURL.scheme == ForkRelease.urlScheme {
             handleDeepLinkedApps(url: nextURL, appState: appState, locations: locations)
         }
 
@@ -191,7 +190,7 @@ class DeeplinkManager {
                 printOS("DLM: No valid query items for 'path' or 'name' found in the URL.")
             }
         } else {
-            printOS("DLM: URL does not match the expected scheme pear://")
+            printOS("DLM: URL does not match the expected scheme \(ForkRelease.urlScheme)://")
         }
     }
 
@@ -221,11 +220,11 @@ class DeeplinkManager {
                 let search = page.lowercased()
                 let allPages = CurrentTabView.allCases
                 if let matchedPage = allPages.first(where: { $0.title.lowercased().contains(search) }) {
-                    openAppSettingsWindow(tab: matchedPage, updater: updater)
+                    openAppSettingsWindow(tab: matchedPage)
                 }
             } else {
                 // No query parameter - open with saved preference (or general if none saved)
-                openAppSettingsWindow(updater: updater)
+                openAppSettingsWindow()
             }
             break
         case DeepLinkActions.openPermissions:
@@ -250,7 +249,7 @@ class DeeplinkManager {
             appState.currentPage = .lipo
             break
         case DeepLinkActions.checkUpdates:
-            updater.checkForUpdates(sheet: true)
+            openAppSettingsWindow(tab: .update)
             break
         case DeepLinkActions.appsPaths:
             if let actionType = queryItems.first(where: { $0.name == "add" || $0.name == "remove" })?.name,

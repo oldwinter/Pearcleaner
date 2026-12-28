@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to leave existing Sentinel processes alone.
 //
 //  FilesView.swift
 //  Pearcleaner
@@ -15,7 +16,6 @@ struct FilesView: View {
     @EnvironmentObject var locations: Locations
     @State private var showPop: Bool = false
     @State private var windowController = WindowManager()
-    @AppStorage("settings.sentinel.enable") private var sentinel: Bool = false
     @AppStorage("settings.general.brew") private var brew: Bool = false
     //    @AppStorage("settings.general.selectedSort") var selectedSortAlpha: Bool = true
     @AppStorage("settings.general.selectedSort") var selectedSort: SortOptionList = .name
@@ -211,6 +211,11 @@ struct FilesView: View {
 
     // Function to handle the uninstall action
     private func handleUninstallAction() {
+        // Dragged or deep-linked bundles can bypass the application list's name filter.
+        guard appState.appInfo.bundleIdentifier != Bundle.main.bundleIdentifier else {
+            printOS("Cannot uninstall Pearcleaner with this build.")
+            return
+        }
         showCustomAlert(
             enabled: confirmAlert, title: String(localized: "Warning"),
             message: String(localized: "Are you sure you want to remove these files?"),
@@ -220,9 +225,6 @@ struct FilesView: View {
                     GlobalConsoleManager.shared.appendOutput("Starting deletion for \(appState.appInfo.appName)...\n", source: CurrentPage.applications.title)
                     let selectedItemsArray = Array(appState.selectedItems)
                     var appWasRemoved = false
-
-                    // Stop Sentinel FileWatcher momentarily to ignore .app bundle being sent to Trash
-                    sendStopNotificationFW()
 
                     // Kill the app before proceeding
                     await killApp(appId: appState.appInfo.bundleIdentifier)
@@ -297,8 +299,6 @@ struct FilesView: View {
                     processNextExternalApp(
                         appWasRemoved: appWasRemoved, isInTrash: isInTrash)
 
-                    // Send Sentinel FileWatcher start notification
-                    sendStartNotificationFW()
                 }
             })
     }

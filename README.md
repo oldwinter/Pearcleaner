@@ -6,7 +6,11 @@
 
 <img src="https://github.com/user-attachments/assets/62cd5fcb-92d3-4d3a-9664-161a7deabd46" align="right" width="112" alt="Pearcleaner icon" />
 
-**Looking for a download?** This fork provides source code only. [Upstream releases](https://github.com/alienator88/Pearcleaner/releases) and the [Homebrew cask](https://github.com/Homebrew/homebrew-cask/blob/HEAD/Casks/p/pearcleaner.rb) distribute the original app. They do not include fork-only changes.
+**Fork downloads** are published only on [oldwinter/Pearcleaner Releases](https://github.com/oldwinter/Pearcleaner/releases). Look for `5.4.4-ow.1` (app version `5.4.4`, build `122`). This is an unofficial, ad hoc signed build without Apple notarization. Updates are manual. [Upstream releases](https://github.com/alienator88/Pearcleaner/releases) and the [Homebrew cask](https://github.com/Homebrew/homebrew-cask/blob/HEAD/Casks/p/pearcleaner.rb) distribute the original app. They do not include fork-only changes.
+
+**Use a clean test Mac or VM.** The fork keeps the name and bundle ID of Pearcleaner. The two apps share preferences, exclusions, support files and undo history. Do not install over or alongside the original, or use an environment with its services, CLI link, cask or scheduled updates. Start with the [read-only preview](docs/orphan-cli.md). File access still depends on macOS permissions.
+
+This build omits the privileged helper, Finder extension and Sentinel monitor. Self-uninstall and the original macOS Services registration are unavailable. Deep links use `pear-ow://`. Some actions still need administrator authorization. See the [build and verification notes](docs/verification.md#unofficial-release-build) for packaging, limitations and the signed framework check.
 
 The original author identifies [itsalin.com](https://itsalin.com) as their only website and [warns about unofficial download sites](https://www.reddit.com/r/macapps/comments/1ucstzy/psa_pearcleanercom_is_a_fake_site_pushing_macos/).
 
@@ -48,7 +52,7 @@ The project targets macOS 13 or later. The original app uses Full Disk Access fo
 
 ## License
 
-Pearcleaner is source-available under [Apache 2.0 with the Commons Clause](LICENSE.md). See the full terms, including the Commons Clause restriction on selling the software, in that file.
+Pearcleaner is source-available under [Apache 2.0 with the Commons Clause](LICENSE.md). See the full terms, including the Commons Clause restriction on selling the software, in that file. Retain the [third-party notices](THIRD-PARTY-NOTICES.txt) with it.
 
 ## Thanks
 

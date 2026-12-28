@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to isolate the optional schedule and protect against bulk cask upgrades.
 //
 //  HomebrewAutoUpdateManager.swift
 //  Pearcleaner
@@ -74,10 +75,10 @@ class HomebrewAutoUpdateManager: ObservableObject {
     @Published var logFileExists: Bool = false
 
     // Master toggle stored in UserDefaults (independent of schedule existence)
-    @AppStorage("settings.brew.autoUpdateEnabled") var isEnabled: Bool = false
+    @AppStorage("settings.brew.oldwinter.autoUpdateEnabled") var isEnabled: Bool = false
 
     // Store schedules when disabled (for restoration when re-enabled)
-    @AppStorage("settings.brew.autoUpdatePreservedSchedules") private var preservedSchedulesData: Data = Data()
+    @AppStorage("settings.brew.oldwinter.autoUpdatePreservedSchedules") private var preservedSchedulesData: Data = Data()
 
     // Computed property to access preserved schedules
     private var preservedSchedules: [ScheduleOccurrence] {
@@ -103,9 +104,9 @@ class HomebrewAutoUpdateManager: ObservableObject {
     var originalRunUpgrade: Bool = false
     var originalRunCleanup: Bool = false
 
-    private let plistPath = "\(NSHomeDirectory())/Library/LaunchAgents/com.alienator88.Pearcleaner.homebrew-autoupdate.plist"
-    private let label = "com.alienator88.Pearcleaner.homebrew-autoupdate"
-    let logPath = "/tmp/homebrew-autoupdate.log"
+    private let label = ForkRelease.serviceNamespace + ".homebrew-autoupdate"
+    private var plistPath: String { "\(NSHomeDirectory())/Library/LaunchAgents/\(label).plist" }
+    let logPath = "/tmp/\(ForkRelease.serviceNamespace).homebrew-autoupdate.log"
 
     private init() {
         loadSchedule()
@@ -524,7 +525,9 @@ class HomebrewAutoUpdateManager: ObservableObject {
         // Upgrade section
         if runUpgrade {
             scriptLines.append("echo \"[ Upgrading Packages ]\"")
-            scriptLines.append("OUTPUT=$(\(brewPath) upgrade --greedy 2>&1)")
+            // Check at execution time too, in case the upstream cask was installed later.
+            let cask = HomebrewController.shared.getBrewPrefix() + "/Caskroom/pearcleaner"
+            scriptLines.append("if [ -d '\(cask)' ]; then OUTPUT='Skipped bulk upgrade to protect Pearcleaner. Upgrade other packages individually.'; else OUTPUT=$(\(brewPath) upgrade --greedy 2>&1); fi")
             scriptLines.append("if [ -z \"$OUTPUT\" ]; then echo \"No action needed\"; else echo \"$OUTPUT\"; fi")
             scriptLines.append("echo \"\"")
         }
@@ -543,7 +546,7 @@ class HomebrewAutoUpdateManager: ObservableObject {
         scriptLines.append("echo \"================================\"")
 
         // Wrap in braces for single execution block and redirect to overwrite log file
-        let scriptBlock = "{ " + scriptLines.joined(separator: "; ") + "; } > /tmp/homebrew-autoupdate.log 2>&1"
+        let scriptBlock = "{ " + scriptLines.joined(separator: "; ") + "; } > \(logPath) 2>&1"
 
         // Escape XML special characters for plist
         let escapedCommand = scriptBlock

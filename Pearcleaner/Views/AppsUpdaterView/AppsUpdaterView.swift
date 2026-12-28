@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
 //
 //  AppsUpdaterView.swift
 //  Pearcleaner
@@ -11,7 +12,6 @@ import AlinFoundation
 struct AppsUpdaterView: View {
     @EnvironmentObject var updateManager: UpdateManager
     @EnvironmentObject var appState: AppState
-    @EnvironmentObject var updater: Updater
     @Environment(\.colorScheme) var colorScheme
     @ObservedObject private var consoleManager = GlobalConsoleManager.shared
     @State private var searchText = ""

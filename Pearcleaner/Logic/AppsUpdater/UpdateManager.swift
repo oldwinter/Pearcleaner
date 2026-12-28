@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to exclude Pearcleaner itself from third-party app updates.
 //
 //  UpdateManager.swift
 //  Pearcleaner
@@ -283,11 +284,16 @@ class UpdateManager: ObservableObject {
         }
     }
 
+    // A stale receipt or hidden entry must never feed this app to another updater.
+    private func isSelfUpdate(_ app: AppInfo) -> Bool {
+        app.bundleIdentifier == Bundle.main.bundleIdentifier || app.path == Bundle.main.bundleURL
+    }
+
     /// Rescan a single app to get fresh update data
     func recheckUpdate(for app: UpdateableApp) async -> UpdateableApp? {
         // Get fresh AppInfo from sortedApps (handles case where app was updated externally)
         guard let freshAppInfo = AppState.shared.sortedApps.first(where: {
-            $0.bundleIdentifier == app.uniqueIdentifier
+            $0.bundleIdentifier == app.uniqueIdentifier && !isSelfUpdate($0)
         }) else {
             return nil // App no longer exists
         }
@@ -416,7 +422,7 @@ class UpdateManager: ObservableObject {
         }
 
         // Use apps from AppState (either freshly loaded or existing)
-        let apps = AppState.shared.sortedApps
+        let apps = AppState.shared.sortedApps.filter { !isSelfUpdate($0) }
 
         // Filter out ignored apps BEFORE checking for updates
         // This prevents wasting time on HEAD requests and SPUUpdater calls for ignored apps
@@ -696,6 +702,7 @@ class UpdateManager: ObservableObject {
     }
 
     func updateApp(_ app: UpdateableApp) async {
+        guard !isSelfUpdate(app.appInfo) else { return }
         switch app.source {
         case .homebrew:
             if let package = app.homebrewPackageID {

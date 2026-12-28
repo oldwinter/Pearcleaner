@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to disable privileged helper management and XPC.
 //
 //  HelperToolManager.swift
 //  Pearcleaner
@@ -27,6 +28,8 @@ enum HelperToolAction {
 }
 
 class HelperToolManager: ObservableObject {
+    // This distribution has no signed daemon. Do not touch another installation's service.
+    static let isAvailable = false
     static let shared = HelperToolManager()
     private var helperConnection: NSXPCConnection?
     let helperToolIdentifier = "com.alienator88.Pearcleaner.PearcleanerHelper"
@@ -38,7 +41,7 @@ class HelperToolManager: ObservableObject {
     }
 
     var shouldShowHelperBadge: Bool {
-        return isInitialCheckComplete && !isHelperToolInstalled
+        return Self.isAvailable && isInitialCheckComplete && !isHelperToolInstalled
     }
 
     // Trigger overlay when operation fails due to missing helper
@@ -47,6 +50,7 @@ class HelperToolManager: ObservableObject {
     }
 
     init() {
+        guard Self.isAvailable else { return }
         Task {
             await manageHelperTool()
         }
@@ -54,6 +58,7 @@ class HelperToolManager: ObservableObject {
 
     // Function to manage the helper tool installation/uninstallation
     func manageHelperTool(action: HelperToolAction = .none) async {
+        guard Self.isAvailable else { return }
         let plistName = "\(helperToolIdentifier).plist"
         let service = SMAppService.daemon(plistName: plistName)
         var occurredError: NSError?
@@ -163,6 +168,7 @@ class HelperToolManager: ObservableObject {
 
     // Function to open Settings > Login Items
     func openSMSettings() {
+        guard Self.isAvailable else { return }
         SMAppService.openSystemSettingsLoginItems()
     }
 
@@ -233,6 +239,7 @@ class HelperToolManager: ObservableObject {
 
     // Create/reuse XPC connection
     private func getConnection() -> NSXPCConnection? {
+        guard Self.isAvailable else { return nil }
         if let connection = helperConnection {
             return connection
         }
@@ -321,6 +328,7 @@ class HelperToolManager: ObservableObject {
     /// PREREQUISITE: User must manually disable helper in System Settings > Login Items first in certain cases
     /// Uses AlinFoundation's performPrivilegedCommands() which prompts for password
     func nuclearResetHelper() async -> Bool {
+        guard Self.isAvailable else { return false }
         printOS("Starting nuclear reset of helper tool...")
 
         updateOnMain {

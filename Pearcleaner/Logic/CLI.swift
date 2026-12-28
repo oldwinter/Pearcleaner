@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to omit the helper command and keep the existing askpass prompt local.
 // Modified in the maintenance fork: validate orphan scans and keep preview and help read-only.
 
 import AlinFoundation
@@ -19,7 +20,6 @@ struct PearCLI: ParsableCommand {
             Uninstall.self,
             UninstallAll.self,
             RemoveOrphaned.self,
-            Helper.self,
             AskPassword.self,
         ]
     )
@@ -104,10 +104,19 @@ struct PearCLI: ParsableCommand {
         }
     }
 
+    // Keep direct CLI paths from targeting either copy, even through the pear symlink.
+    private static let applicationDomain = "com.alienator88.Pearcleaner"
+
+    private static func checkRemovalTarget(_ app: AppInfo) throws {
+        guard app.bundleIdentifier != applicationDomain else {
+            throw ValidationError("Cannot uninstall Pearcleaner with this build.")
+        }
+    }
+
     private static func orphanedFiles() throws -> [URL] {
         // A symlink named pear can have a different standard defaults domain.
         // Read the GUI's saved settings without initializing the writing settings manager.
-        let settings = UserDefaults.standard.persistentDomain(forName: "com.alienator88.Pearcleaner") ?? [:]
+        let settings = UserDefaults.standard.persistentDomain(forName: applicationDomain) ?? [:]
         let defaults = FolderSettingsManager.defaultAppPaths
         guard let roots = (settings["settings.folders.apps"] ?? defaults) as? [String],
               !roots.isEmpty, roots.allSatisfy({ $0.hasPrefix("/") }),
@@ -156,6 +165,7 @@ struct PearCLI: ParsableCommand {
                 printOS("Error: Invalid path or unable to fetch app info at path: \(path)\n")
                 Foundation.exit(1)
             }
+            try PearCLI.checkRemovalTarget(appInfo)
 
             // Kill app before deletion
             await killApp(appId: appInfo.bundleIdentifier)
@@ -190,6 +200,7 @@ struct PearCLI: ParsableCommand {
                 printOS("Error: Invalid path or unable to fetch app info at path: \(path)")
                 Foundation.exit(1)
             }
+            try PearCLI.checkRemovalTarget(appInfo)
 
             // Use the AppPathFinder to find paths synchronously
             let appPathFinder = AppPathFinder(appInfo: appInfo, locations: PearCLI.locations)
@@ -204,8 +215,7 @@ struct PearCLI: ParsableCommand {
 
             // If protected files are found, echo message and exit
             if !protectedFiles.isEmpty && !HelperToolManager.shared.isHelperToolInstalled {
-                printOS("Protected files detected. Please run this command with sudo:\n")
-                printOS("sudo pearcleaner uninstall-all \(path)")
+                printOS("Protected files detected. Nothing removed. The privileged helper is unavailable in this build.")
                 printOS("\nProtected files:\n")
                 for file in protectedFiles {
                     printOS(file.path)
@@ -403,8 +413,9 @@ struct PearCLI: ParsableCommand {
                 Darwin.exit(0)
             }
 
-            // Not cached, get fresh password
-            guard let password = obtainPassword() else {
+            // Use the existing local prompt. Never ask another running copy via distributed notifications.
+            _ = NSApplication.shared
+            guard let password = Self.showPasswordDialog(message: message) else {
                 Darwin.exit(1)
             }
 
@@ -416,68 +427,10 @@ struct PearCLI: ParsableCommand {
             Darwin.exit(0)
         }
 
-        // MARK: - Obtain Password
-        private func obtainPassword() -> String? {
-            // Check if Pearcleaner main app is running
-            let runningApps = NSWorkspace.shared.runningApplications
-            let pearcleanerRunning = runningApps.contains { app in
-                app.bundleIdentifier == "com.alienator88.Pearcleaner" &&
-                app.processIdentifier != ProcessInfo.processInfo.processIdentifier
-            }
-
-            if pearcleanerRunning {
-                return requestPasswordFromMainApp()
-            } else {
-                _ = NSApplication.shared
-                return Self.showPasswordDialog(message: message)
-            }
-        }
-
-        // MARK: - Request Password from Main App
-        private func requestPasswordFromMainApp() -> String? {
-            let center = DistributedNotificationCenter.default()
-            let requestId = UUID().uuidString
-            var receivedPassword: String?
-            let semaphore = DispatchSemaphore(value: 0)
-
-            let observerQueue = OperationQueue()
-            let observer = center.addObserver(
-                forName: NSNotification.Name("com.alienator88.Pearcleaner.passwordResponse"),
-                object: nil,
-                queue: observerQueue
-            ) { notification in
-                if let userInfo = notification.userInfo,
-                   let responseId = userInfo["requestId"] as? String,
-                   responseId == requestId {
-                    receivedPassword = userInfo["password"] as? String
-                    semaphore.signal()
-                }
-            }
-
-            center.postNotificationName(
-                NSNotification.Name("com.alienator88.Pearcleaner.passwordRequest"),
-                object: nil,
-                userInfo: [
-                    "requestId": requestId,
-                    "message": message
-                ],
-                deliverImmediately: true
-            )
-
-            let timeout = DispatchTime.now() + .seconds(60)
-            if semaphore.wait(timeout: timeout) == .success {
-                center.removeObserver(observer)
-                return receivedPassword?.isEmpty == false ? receivedPassword : nil
-            } else {
-                center.removeObserver(observer)
-                return nil
-            }
-        }
-
         // MARK: - Show Password Dialog
         private static func showPasswordDialog(message: String) -> String? {
             let alert = NSAlert()
-            alert.messageText = "Pearcleaner"
+            alert.messageText = "Pearcleaner (oldwinter, unofficial)"
             alert.informativeText = message
             alert.alertStyle = .informational
             alert.addButton(withTitle: "OK")

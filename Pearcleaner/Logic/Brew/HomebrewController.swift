@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to prevent replacement by the upstream cask.
 //
 //  HomebrewController.swift
 //  Pearcleaner
@@ -1115,7 +1116,15 @@ class HomebrewController: ObservableObject {
 
     // MARK: - Package Management
 
+    // The public cask replaces Pearcleaner.app with an upstream build.
+    func checkPackageTarget(_ id: HomebrewPackageID) throws {
+        if id.isCask && id.name.lowercased() == "pearcleaner" {
+            throw HomebrewError.commandFailed("This cask manages the original Pearcleaner and may overwrite or remove this build.")
+        }
+    }
+
     func installPackage(name: String, cask: Bool, force: Bool = false) async throws {
+        try checkPackageTarget(HomebrewPackageID(name: name, isCask: cask))
         logger.log(.homebrew, "📦 Installing package: \(name) (type: \(cask ? "cask" : "formula"))")
 
         var arguments = ["install"]
@@ -1161,6 +1170,7 @@ class HomebrewController: ObservableObject {
     }
 
     func adoptCask(token: String) async throws {
+        try checkPackageTarget(HomebrewPackageID(name: token, isCask: true))
         logger.log(.homebrew, "🔄 Adopting cask: \(token)")
 
         let arguments = ["install", "--cask", "--adopt", "--no-quarantine", token]
@@ -1200,6 +1210,7 @@ class HomebrewController: ObservableObject {
     }
 
     func uninstallPackage(_ package: HomebrewPackageID, ignoreDependencies: Bool = false) async throws {
+        try checkPackageTarget(package)
         let name = package.fullName
         logger.log(.homebrew, "🗑️ Uninstalling package: \(name)")
 
@@ -1256,6 +1267,7 @@ class HomebrewController: ObservableObject {
     }
 
     func upgradePackage(_ package: HomebrewPackageID) async throws {
+        try checkPackageTarget(package)
         let arguments = package.upgradeArguments
         let command = "brew " + arguments.joined(separator: " ")
         logger.log(.homebrew, "⬆️ Running \(command)")
@@ -1270,6 +1282,9 @@ class HomebrewController: ObservableObject {
     }
 
     func upgradeAllPackages() async throws {
+        guard !FileManager.default.fileExists(atPath: "\(brewPrefix)/Caskroom/pearcleaner") else {
+            throw HomebrewError.commandFailed("Pearcleaner is managed by Homebrew. Upgrade other packages individually.")
+        }
         let arguments = ["upgrade"]
         let result = try await runBrewCommand(arguments)
 
@@ -1316,7 +1331,7 @@ class HomebrewController: ObservableObject {
                 GlobalConsoleManager.shared.appendOutput("Found \(totalOutdated) outdated packages\n", source: CurrentPage.homebrew.title)
             }
 
-            // Filter out Pearcleaner (has dedicated UI banner in Updater view)
+            // Keep the upstream cask out of self-updates
             let allOutdated = coreOutdated + tapOutdated
             return allOutdated.filter { $0.id.name != "pearcleaner" }
         }
@@ -1327,7 +1342,7 @@ class HomebrewController: ObservableObject {
             GlobalConsoleManager.shared.appendOutput("Found \(coreOutdated.count) outdated packages\n", source: CurrentPage.homebrew.title)
         }
 
-        // Filter out Pearcleaner (has dedicated UI banner in Updater view)
+        // Keep the upstream cask out of self-updates
         return coreOutdated.filter { $0.id.name != "pearcleaner" }
     }
 

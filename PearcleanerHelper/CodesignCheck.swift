@@ -1,3 +1,4 @@
+//  Modified by oldwinter for the unofficial build to reject empty certificate chains.
 //
 //  CodesignCheck.swift
 //
@@ -19,7 +20,9 @@ struct CodesignCheck {
     // MARK: - Compare Functions
 
     public static func codeSigningMatches(pid: pid_t) throws -> Bool {
-        return try self.codeSigningCertificatesForSelf() == self.codeSigningCertificates(forPID: pid)
+        let certificates = try self.codeSigningCertificatesForSelf()
+        guard !certificates.isEmpty else { return false }
+        return try certificates == self.codeSigningCertificates(forPID: pid)
     }
 
     // MARK: - Public Functions
