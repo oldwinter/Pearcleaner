@@ -1,5 +1,6 @@
 // Synthetic home and service doubles for running the production AppPathFinder with macOS CLT.
 // Modified by oldwinter to exercise orphan discovery and saved associations in the same home.
+// Modified by oldwinter to model the user cache and wait for batched GUI updates.
 import SwiftUI
 
 let fixture = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
@@ -96,7 +97,10 @@ final class AppState {
     var appInfo: AppInfo?
     var selectedItems: Set<URL> = []
     var progressStep = 0
-    var showProgress = false
+    var scanFinished: (() -> Void)?
+    var showProgress = false {
+        didSet { if !showProgress { scanFinished?() } }
+    }
 }
 
 struct ZombieFile {
@@ -129,4 +133,10 @@ func createOptimalChunks(from paths: [URL]) -> [[URL]] { [paths] }
 func checkAppBundleArchitecture(at path: String) -> String { "" }
 func getIconForFileOrFolderNS(atPath path: URL) -> NSImage? { nil }
 func totalSizeOnDisk(for path: URL) -> Int64 { 0 }
-func darwinCT() -> (String, String) { (home + "/Cache", home + "/Temp") }
+func darwinCT() -> (String, String) {
+    #if SYSTEM_ORPHANS
+    return (home + "/var/folders/ab/current/C/", home + "/Temp")
+    #else
+    return (home + "/Cache", home + "/Temp")
+    #endif
+}

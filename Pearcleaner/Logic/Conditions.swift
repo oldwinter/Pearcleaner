@@ -4,7 +4,7 @@
 //
 //  Created by Alin Lupascu on 4/15/24.
 //  Modified by oldwinter to retain exact bundle IDs and share system folder exclusions.
-//  Modified by oldwinter to protect shared Shortcuts, printing and QuickLook data.
+//  Modified by oldwinter to protect Shortcuts, printing and Quick Look data across local aliases.
 //
 
 import Foundation
@@ -268,13 +268,49 @@ let skipDeepSearch: Set<String> = [
 ]
 
 
-// These system identifiers can appear without a corresponding installed app.
-// Keep punctuation and the Library root intact: pearFormat() erases both boundaries.
-enum ProtectedSystemData {
-    private static let libraries = [(home + "/Library/").lowercased(), "/library/"]
+// Keep punctuation and directory boundaries intact. These system identifiers
+// can appear even when no Shortcuts or Quick Look app is in the inventory.
+struct ProtectedSystemData {
+    // CLI discovery does not initialize Locations or start its getconf process.
+    static let userCacheDirectory: String = {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let size = confstr(_CS_DARWIN_USER_CACHE_DIR, &buffer, Int(PATH_MAX))
+        return size > 0 && size <= buffer.count ? String(cString: buffer) : ""
+    }()
 
-    static func contains(_ path: String) -> Bool {
-        let path = path.lowercased()
+    private let libraries: [String]
+    private let cache: String?
+    private let roots: [String]
+    private var checkedParents: [String: String] = [:]
+
+    init(cacheDir: String, userHome: String = home) {
+        let realHome = URL(fileURLWithPath: userHome, isDirectory: true).resolvingSymlinksInPath().path
+        let homes = Set([Self.platformPath(userHome), Self.platformPath(realHome)])
+        libraries = homes.map { $0.lowercased() + "/library/" } + ["/library/"]
+        let directory = Self.platformPath(cacheDir)
+        let cacheRoots = directory.hasPrefix("/") && directory != "/" ? [directory] : []
+        cache = cacheRoots.first.map { $0.lowercased() + "/" }
+        roots = Array(homes) + ["/Library", "/Users/Shared/Library"] + cacheRoots
+    }
+
+    // Only fold known aliases at the start of an absolute path. A similarly
+    // named folder on another volume is not an alias for the startup volume.
+    private static func platformPath(_ path: String) -> String {
+        var result = path[...]
+        let data = "/System/Volumes/Data"
+        if result.hasPrefix(data + "/") { result = result.dropFirst(data.count) }
+        if result.hasPrefix("/private/var/") || result.hasPrefix("/private/tmp/") {
+            result = result.dropFirst("/private".count)
+        }
+        while result.last == "/" && result.count > 1 { result = result.dropLast() }
+        return String(result)
+    }
+
+    func contains(_ path: String) -> Bool {
+        let path = Self.platformPath(path).lowercased()
+        if let cache, path.hasPrefix(cache) {
+            return Self.isQuickLook(path.dropFirst(cache.count).prefix { $0 != "/" })
+        }
         guard let root = libraries.first(where: path.hasPrefix) else { return false }
         let parts = path.dropFirst(root.count).split(separator: "/", maxSplits: 2)
         guard parts.count >= 2 else { return false }
@@ -286,36 +322,73 @@ enum ProtectedSystemData {
             guard name == "byhost", parts.count == 3,
                   parts[2].hasPrefix(prefix), parts[2].hasSuffix(".plist") else { return false }
             return UUID(uuidString: String(parts[2].dropFirst(prefix.count).dropLast(".plist".count))) != nil
-        case "application scripts":
-            return isShortcutsGroup(name)
-        case "group containers", "containers", "caches":
-            if parts[0] == "group containers" && isShortcutsGroup(name) { return true }
-            if name == "com.apple.quicklook.thumbnailcache" || name == "com.apple.quicklook.thumbnailsagent" {
+        case "application scripts", "group containers":
+            if ["group.is.workflow.my", "group.is.workflow.my.app", "group.is.workflow.shortcuts"].contains(name) {
                 return true
             }
-            let prefix = "com.apple.quicklook.thumbnailsagent-"
-            let suffix = name.dropFirst(prefix.count)
-            return name.hasPrefix(prefix) && !suffix.isEmpty && suffix.allSatisfy { $0.isASCII && $0.isNumber }
+            return parts[0] == "group containers" && Self.isQuickLook(name)
+        case "containers", "caches":
+            return Self.isQuickLook(name)
         default:
             return false
         }
     }
 
-    private static func isShortcutsGroup(_ name: Substring) -> Bool {
-        name == "group.is.workflow.my" || name == "group.is.workflow.shortcuts"
+    private static func isQuickLook(_ name: Substring) -> Bool {
+        if name == "com.apple.quicklook.thumbnailcache" || name == "com.apple.quicklook.thumbnailsagent" {
+            return true
+        }
+        let prefix = "com.apple.quicklook.thumbnailsagent-"
+        guard name.hasPrefix(prefix) else { return false }
+        let suffix = name.dropFirst(prefix.count)
+        return !suffix.isEmpty && suffix.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
-    // Only inspect surviving orphan candidates and saved associations. Read a
-    // link's spelling without walking its target (which may be on another volume).
-    static func allowsOrphan(_ url: URL) -> Bool {
+    // Cache parent checks for one scan only. Non-links need just one lstat
+    // after their parent is known. Saved associations use the same checks.
+    mutating func allowsOrphan(_ url: URL) -> Bool {
         let path = url.path
-        guard !contains(path) else { return false }
+        guard !contains(path), let split = path.lastIndex(of: "/") else { return false }
+        let parent = String(path[..<split])
+        guard let checked = checkedParents[parent] ?? localPath(parent) else { return false }
+        checkedParents[parent] = checked
+        let entry = checked + String(path[split...])
+        guard checked == parent || !contains(entry) else { return false }
         var info = stat()
-        guard lstat(path, &info) == 0 else { return false }
-        guard info.st_mode & S_IFMT == S_IFLNK else { return true }
-        guard let link = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { return false }
-        let target = URL(fileURLWithPath: link, isDirectory: false, relativeTo: url.deletingLastPathComponent())
-        return !contains(target.standardized.path)
+        guard lstat(entry, &info) == 0 else { return false }
+        return info.st_mode & S_IFMT != S_IFLNK || localPath(entry) != nil
+    }
+
+    // Inspect components in filesystem order, including ".." after a link.
+    // Never follow a destination outside the known roots. Broken links,
+    // cycles and inaccessible components cannot establish a safe candidate.
+    private func localPath(_ original: String) -> String? {
+        var path = Self.platformPath(original)
+        follow: for _ in 0...8 {
+            guard let root = roots.first(where: { path == $0 || path.hasPrefix($0 + "/") }) else { return nil }
+            var current = root
+            let parts = path.dropFirst(root.count).split(separator: "/")
+            for (index, part) in parts.enumerated() {
+                if part == "." { continue }
+                if part == ".." {
+                    guard current != root else { return nil }
+                    current = (current as NSString).deletingLastPathComponent
+                    continue
+                }
+                let next = current + "/" + String(part)
+                var info = stat()
+                guard !contains(next), lstat(next, &info) == 0 else { return nil }
+                if info.st_mode & S_IFMT == S_IFLNK {
+                    guard let link = try? FileManager.default.destinationOfSymbolicLink(atPath: next) else { return nil }
+                    let target = link.hasPrefix("/") ? link : current + "/" + link
+                    path = Self.platformPath(target + "/" + parts.dropFirst(index + 1).joined(separator: "/"))
+                    continue follow
+                }
+                current = next
+            }
+            return current
+        }
+        return nil
     }
 }
 

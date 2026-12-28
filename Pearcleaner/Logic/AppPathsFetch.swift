@@ -4,7 +4,7 @@
 //
 //  Created by Alin Lupascu on 2/6/25.
 //  Modified by oldwinter to verify ownership of app data, groups and reports during uninstall.
-//  Modified by oldwinter to keep shared system data out of matches and restored associations.
+//  Modified by oldwinter to check the user cache and linked parents before restoring associations.
 //
 
 import Foundation
@@ -23,6 +23,7 @@ struct AppFileOwnership {
     let target: URL
     let forced: Set<String>
     let spotlightScopes: [URL]
+    let systemData: ProtectedSystemData
     private let excluded: Set<String>
     private let excludedNames: [String]
     private let excludedPaths: [String]
@@ -46,6 +47,7 @@ struct AppFileOwnership {
         let wrapped = app.wrapped && parent.lastPathComponent == "Wrapper" && outer.pathExtension == "app"
         let target = (wrapped ? outer : app.path).standardizedFileURL
         self.target = target
+        systemData = ProtectedSystemData(cacheDir: locations.cacheDir)
 
         // Snapshot settings before dispatching the directory workers.
         protectedFolders = (settings.folderPaths + [target.path]).map {
@@ -302,7 +304,7 @@ struct AppFileOwnership {
             }
         }
 
-        return matches(url, in: folder, verifiedContainers: verifiedContainers) && !ProtectedSystemData.contains(path)
+        return matches(url, in: folder, verifiedContainers: verifiedContainers) && !systemData.contains(url.path)
     }
 }
 
@@ -439,11 +441,10 @@ class AppPathFinder {
     private func fetchAssociatedZombieFiles() -> [URL] {
         let storedFiles = ZombieFileStorage.shared.getAssociatedFiles(for: self.appInfo.path)
 
-        // Only return files that actually exist on disk
-        // Keep associations in storage so they can be restored if file comes back
-        return storedFiles.filter {
-            ProtectedSystemData.allowsOrphan($0.standardizedFileURL) && FileManager.default.fileExists(atPath: $0.path)
-        }
+        // Check the path as stored, including its parents. Keep the saved links
+        // unchanged if a file is missing, inaccessible or now points to system data.
+        var systemData = ownership.systemData
+        return storedFiles.filter { systemData.allowsOrphan($0) }
     }
 
     // Check spotlight index for leftovers missed by manual search
