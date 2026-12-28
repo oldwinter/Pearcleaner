@@ -1,9 +1,18 @@
 // Modified in the maintenance fork to check GUI startup, settings access and scan errors.
-// Modified by oldwinter to simulate a diagnostic during JSON previews.
+// Modified by oldwinter to simulate a diagnostic during JSON previews and isolate the cache root.
 // No real defaults, GUI, helper or trash.
 import SwiftUI
 
 let home = ProcessInfo.processInfo.environment["ORPHAN_FIXTURE"]!
+private let fixtureCacheDir = home + "/var/folders/ab/current/C/"
+
+// The CLI asks Darwin for this path without constructing GUI Locations.
+extension ProtectedSystemData {
+    static func confstr(_ name: Int32, _ buffer: UnsafeMutablePointer<CChar>, _ length: Int) -> Int {
+        precondition(name == _CS_DARWIN_USER_CACHE_DIR)
+        return strlcpy(buffer, fixtureCacheDir, length) + 1
+    }
+}
 
 // Inject a real Cocoa permission error without changing permissions on disk.
 extension ReversePathsSearcher {
@@ -15,7 +24,13 @@ extension ReversePathsSearcher {
             if path == home + "/Optional" && ProcessInfo.processInfo.environment["SETTINGS"] == "denied" {
                 throw CocoaError(.fileReadNoPermission)
             }
-            return try super.contentsOfDirectory(atPath: path)
+            let entries = try super.contentsOfDirectory(atPath: path)
+            // The scanner filters this link before reporting. Check the real estimator separately.
+            if entries.contains("MissingTarget") {
+                let link = URL(fileURLWithPath: path).appendingPathComponent("MissingTarget")
+                precondition(totalSizeOnDisk(for: link) == 0, "Unavailable sizes must count as zero")
+            }
+            return entries
         }
     }
 }
@@ -47,6 +62,7 @@ enum UserDefaults {
 
 struct Locations {
     static let orphanPaths = [home + "/Library/Application Support", home + "/Optional"]
+    let cacheDir = fixtureCacheDir
     struct Category { let paths = orphanPaths }
     let reverse = Category()
     init() { fatalError("GUI locations initialized") }

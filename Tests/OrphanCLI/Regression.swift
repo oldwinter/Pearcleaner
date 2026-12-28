@@ -1,5 +1,5 @@
 // Modified in the maintenance fork to cover help dispatch and incomplete directory scans.
-// Modified by oldwinter to exercise read-only JSON previews, including stderr write failures.
+// Modified by oldwinter to exercise read-only JSON previews, stderr failures and broken link protection.
 import Foundation
 
 let manager = FileManager.default
@@ -299,12 +299,16 @@ func checkJSON(_ items: [(URL, Int)], total: Int) throws {
 
 let special = support.appendingPathComponent("中文 \"quoted\"\\path\nnext.plist")
 try Data("hello".utf8).write(to: special)
-let unavailable = support.appendingPathComponent("MissingTarget")
-try manager.createSymbolicLink(at: unavailable, withDestinationURL: root.appendingPathComponent("Absent"))
-try checkJSON([(orphan, 4), (unavailable, 0), (orphanFile, 3), (special, 5)], total: 12)
-print("PASS sorted JSON, escaped paths, unavailable size, stderr failures and diagnostic ordering")
+// A zero-byte file is a candidate. A link with an unverifiable target must stay out of the report.
+let empty = support.appendingPathComponent("Empty")
+try Data().write(to: empty)
+let dangling = support.appendingPathComponent("MissingTarget")
+try manager.createSymbolicLink(at: dangling, withDestinationURL: root.appendingPathComponent("Absent"))
+try checkJSON([(orphan, 4), (empty, 0), (orphanFile, 3), (special, 5)], total: 12)
+print("PASS sorted JSON, escaped paths, zero bytes, broken link protection, stderr failures and diagnostic ordering")
 try manager.removeItem(at: special)
-try manager.removeItem(at: unavailable)
+try manager.removeItem(at: empty)
+try manager.removeItem(at: dangling)
 try manager.removeItem(at: orphan)
 try manager.removeItem(at: orphanFile)
 try checkJSON([], total: 0)
