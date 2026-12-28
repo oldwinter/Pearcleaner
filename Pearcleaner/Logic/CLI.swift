@@ -1,7 +1,7 @@
 //  Modified by oldwinter to omit the helper command, keep askpass local and
 //  identify uninstall commands that only display help in the synchronous CLI.
 // Modified in the maintenance fork: validate orphan scans and keep preview and help read-only.
-// Modified by oldwinter to add read-only JSON previews, including when stderr is closed.
+// Modified by oldwinter to keep read-only JSON previews separate from scan diagnostics.
 
 import AlinFoundation
 import ArgumentParser
@@ -166,13 +166,21 @@ struct PearCLI: ParsableCommand {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
         }
-        defer {
-            fflush(stdout)
-            dup2(output.fileDescriptor, STDOUT_FILENO)
-        }
 
-        let candidates = try orphanedFiles().map {
-            OrphanReport.Candidate(path: $0.path, bytes: totalSizeOnDisk(for: $0))
+        let candidates: [OrphanReport.Candidate]
+        do {
+            // Finish diagnostics before sending any JSON, including on scan failure.
+            // Darwin can retry buffered bytes at exit after a failed flush.
+            defer {
+                if fflush(stdout) != 0 || ferror(stdout) != 0 {
+                    fpurge(stdout)
+                    clearerr(stdout)
+                }
+                dup2(output.fileDescriptor, STDOUT_FILENO)
+            }
+            candidates = try orphanedFiles().map {
+                OrphanReport.Candidate(path: $0.path, bytes: totalSizeOnDisk(for: $0))
+            }
         }
         let report = OrphanReport(candidateCount: candidates.count,
                                   estimatedBytes: candidates.reduce(0) { $0 + $1.bytes },
