@@ -1,3 +1,4 @@
+// Modified by oldwinter to review filtered selections and copy selected paths locally.
 //
 //  ZombieView.swift
 //  Pearcleaner
@@ -26,131 +27,56 @@ struct ZombieView: View {
     @AppStorage("settings.general.confirmAlert") private var confirmAlert: Bool = false
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
     @Environment(\.colorScheme) var colorScheme
-    @State private var searchZ: String = ""
+    @State private var filter = FileReviewFilter()
     @State private var selectedZombieItemsLocal: Set<URL> = []
-    @State private var memoizedFiles: [URL] = []
+    @State private var sortedFiles: [URL] = []
     @State private var collapsedCategories: Set<FileCategory> = []
-    @State private var lastSearchTermUsed: String? = nil
-    @State private var totalSize: Int64 = 0
-    @State private var totalSizeUninstallBtn: String = ""
     @State private var infoSidebar: Bool = false
     @State private var lastRefreshDate: Date?
     @State private var isRefreshing: Bool = false
     @State private var currentSearcher: ReversePathsSearcher?
 
-    // Categorized files grouped by category
-    var categorizedZombieFiles: [GroupedFiles] {
-        // Group files by category
-        var grouped: [FileCategory: [URL]] = [:]
-        for file in memoizedFiles {
-            let category = categorizeFile(file)
-            grouped[category, default: []].append(file)
-        }
-
-        // Convert to GroupedFiles array
-        return grouped.map { category, files in
-            let totalSize = files.reduce(0) { sum, url in
-                sum + (appState.zombieFile.fileSize[url] ?? 0)
-            }
-
-            let selectedCount = files.filter { selectedZombieItemsLocal.contains($0) }.count
-
-            return GroupedFiles(
-                category: category,
-                files: files,
-                totalSize: totalSize,
-                isExpanded: !collapsedCategories.contains(category),
-                allSelected: selectedCount == files.count && files.count > 0,
-                someSelected: selectedCount > 0 && selectedCount < files.count
-            )
-        }
-        .sorted { $0.category.sortOrder < $1.category.sortOrder }
+    private var fileReview: FileReview {
+        FileReview(files: sortedFiles, sizes: appState.zombieFile.fileSize,
+                   selected: selectedZombieItemsLocal, filter: filter, home: home)
     }
 
     var body: some View {
-
+        let review = fileReview
         VStack(alignment: .center) {
             ZStack {
                     VStack(spacing: 0) {
 
-                        // Search bar
-                        HStack {
-                            Image(systemName: "magnifyingglass")
+                        FileReviewHeader(
+                            filter: $filter, review: review, lastRefresh: lastRefreshDate,
+                            showMinimumSize: true, scanning: appState.showProgress,
+                            toggleMatches: { selectedZombieItemsLocal = fileReview.togglingMatches() },
+                            expandAll: { collapsedCategories.removeAll() }
+                        )
+
+                        if appState.zombieFile.fileSize.isEmpty && !appState.showProgress {
+                            Text("No orphaned files found")
+                                .font(.title2)
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                            TextField("Search...", text: $searchZ)
-                                .onChange(of: searchZ) { newValue in
-                                    updateMemoizedFiles(for: newValue, selectedSort: selectedSort)
-                                }
-                                .textFieldStyle(.plain)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                            if !searchZ.isEmpty {
-                                Button {
-                                    searchZ = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                        .controlGroup(Capsule(style: .continuous), level: .primary)
-                        .padding(.top, 5)
-
-                        // Stats header
-                        HStack {
-                            Text("\(memoizedFiles.count) file\(memoizedFiles.count == 1 ? "" : "s")")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                            if appState.showProgress {
-                                Text("Scanning...")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                ProgressView().controlSize(.mini)
-                            }
-
-                            Spacer()
-
-                            if let lastRefresh = lastRefreshDate {
-                                TimelineView(.periodic(from: lastRefresh, by: 1.0)) { _ in
-                                    Text("Updated \(formatRelativeTime(lastRefresh))")
-                                        .font(.caption)
-                                        .monospacedDigit()
-                                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                }
-                            }
-                        }
-                        .padding(.vertical)
-
-                        if memoizedFiles.isEmpty && !appState.showProgress {
-                            VStack {
-                                Spacer()
-                                Text("No orphaned files found")
-                                    .font(.title2)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                Text("Sentinel Monitor found no orphaned files")
-                                    .font(.callout)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if review.matches.isEmpty && !appState.showProgress {
+                            FileReviewEmptyView(filter: $filter, selectionEmpty: review.selected.isEmpty)
                         } else {
                             ScrollView() {
                                 if viewMode == .simple {
                                     // Simple flat list view
                                     LazyVStack(spacing: 0) {
-                                        ForEach(Array(memoizedFiles.enumerated()), id: \.element) { index, file in
-                                            if let fileSize = appState.zombieFile.fileSize[file], let fileIcon = appState.zombieFile.fileIcon[file], let iconImage = fileIcon.map(Image.init(nsImage:)) {
+                                        ForEach(Array(review.matches.enumerated()), id: \.element) { index, file in
+                                            if let fileSize = appState.zombieFile.fileSize[file] {
                                                 VStack(spacing: 0) {
-                                                    ZombieFileDetailsItem(size: fileSize, icon: iconImage, path: file, memoizedFiles: $memoizedFiles, isSelected: self.binding(for: file))
+                                                    ZombieFileDetailsItem(
+                                                        size: fileSize,
+                                                        icon: appState.zombieFile.fileIcon[file].flatMap { $0.map(Image.init(nsImage:)) },
+                                                        path: file,
+                                                        isSelected: binding(for: file)
+                                                    )
 
-                                                    if index < memoizedFiles.count - 1 {
+                                                    if index < review.matches.count - 1 {
                                                         Divider()
                                                     }
                                                 }
@@ -158,7 +84,7 @@ struct ZombieView: View {
                                         }
                                     }
                                 } else {
-                                    // Categorized view
+                                    let categorizedZombieFiles = review.groups(sizes: appState.zombieFile.fileSize, collapsed: collapsedCategories)
                                     LazyVStack(spacing: 8) {
                                         ForEach(categorizedZombieFiles, id: \.category) { group in
                                             ZombieFileCategoryView(
@@ -169,10 +95,9 @@ struct ZombieView: View {
                                                     }
                                                 },
                                                 onToggleSelection: {
-                                                    toggleZombieCategorySelection(group)
+                                                    selectedZombieItemsLocal = fileReview.togglingMatches(in: group.files)
                                                 },
-                                                fileItemBinding: binding(for:),
-                                                memoizedFiles: $memoizedFiles
+                                                fileItemBinding: binding(for:)
                                             )
 
                                             if group.category != categorizedZombieFiles.last?.category {
@@ -207,27 +132,17 @@ struct ZombieView: View {
                                 Spacer()
 
                                 HStack(spacing: 10) {
-                                    Button(selectedZombieItemsLocal.count == memoizedFiles.count ? "Deselect All" : "Select All") {
-                                        if selectedZombieItemsLocal.count == memoizedFiles.count {
-                                            selectedZombieItemsLocal.removeAll()
-                                        } else {
-                                            selectedZombieItemsLocal = Set(memoizedFiles)
-                                        }
-                                        updateTotalSizes()
-                                    }
-                                    .buttonStyle(ControlGroupButtonStyle(
-                                        foregroundColor: ThemeColors.shared(for: colorScheme).accent,
-                                        shape: Capsule(style: .continuous),
-                                        level: .primary,
-                                        skipControlGroup: true
-                                    ))
-
-                                    Divider().frame(height: 10)
-
                                     Menu {
+                                        Button("Copy All Selected Paths (\(review.selected.count))") {
+                                            guard appState.currentPage == .orphans, !selectedZombieItemsLocal.isEmpty else { return }
+                                            copyToClipboard(text: fileReview.selectedPaths(home: home))
+                                        }
+                                        .accessibilityIdentifier("fileReview.copyPaths")
+                                        Divider()
                                         Button("Exclude \(selectedZombieItemsLocal.count) Selected") {
                                             excludeAllSelectedItems()
                                         }
+                                        .disabled(review.reviewedSelection == nil)
                                         .help("This will exclude selected items from future scans. Exclusion list can be edited from Settings > Folders tab or the sidebar in this view.")
 
                                         Menu("Link Selected to App") {
@@ -237,6 +152,7 @@ struct ZombieView: View {
                                                 }
                                             }
                                         }
+                                        .disabled(review.reviewedSelection == nil)
                                         .help("Link all selected items to the chosen app and remove from orphan scans.")
                                     } label: {
                                         Text("Actions")
@@ -259,11 +175,14 @@ struct ZombieView: View {
                                             Image(systemName: "trash")
                                         }
                                     }
+                                    .disabled(review.reviewedSelection == nil)
+                                    .accessibilityIdentifier("fileReview.delete")
                                     .buttonStyle(ControlGroupButtonStyle(
                                         foregroundColor: ThemeColors.shared(for: colorScheme).accent,
                                         shape: Capsule(style: .continuous),
                                         level: .primary,
-                                        skipControlGroup: true
+                                        skipControlGroup: true,
+                                        disabled: review.reviewedSelection == nil
                                     ))
                                 }
                                 .controlGroup(Capsule(style: .continuous), level: .primary)
@@ -276,24 +195,24 @@ struct ZombieView: View {
 
                     ZombieSidebarView(
                         infoSidebar: $infoSidebar,
-                        displaySizeTotal: displaySizeTotal,
+                        displaySizeTotal: formatByte(size: appState.zombieFile.totalSize).human,
                         selectedCount: selectedZombieItemsLocal.count,
-                        totalCount: memoizedFiles.count,
+                        totalCount: appState.zombieFile.fileSize.count,
                         fsm: fsm,
-                        memoizedFiles: $memoizedFiles,
                         onRestoreFile: restoreFileToZombieList
                     )
             }
             .animation(animationEnabled ? .spring(response: 0.35, dampingFraction: 0.8) : .none, value: infoSidebar)
             .transition(.opacity)
             .onAppear {
+                updateSortedFiles()
                 if lastRefreshDate == nil {
                     lastRefreshDate = Date()
                 }
             }
             .onChange(of: appState.zombieFile.fileSize) { _ in
-                // Update memoized files whenever new files are added
-                updateMemoizedFiles(for: searchZ, selectedSort: selectedSort, force: true)
+                selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
+                updateSortedFiles()
             }
             .sheet(isPresented: $showAlert, content: {
                     VStack(spacing: 10) {
@@ -366,7 +285,7 @@ struct ZombieView: View {
                     if let currentIndex = allOptions.firstIndex(of: selectedSort) {
                         let nextIndex = (currentIndex + 1) % allOptions.count
                         selectedSort = allOptions[nextIndex]
-                        updateMemoizedFiles(for: searchZ, selectedSort: selectedSort, force: true)
+                        updateSortedFiles()
                     }
                 } label: {
                     Label(selectedSort.title, systemImage: selectedSort.systemImage)
@@ -440,111 +359,48 @@ struct ZombieView: View {
     }
 
     private func handleUninstallAction() {
+        guard appState.currentPage == .orphans, let selection = fileReview.reviewedSelection else { return }
         showCustomAlert(enabled: confirmAlert, title: String(localized: "Warning"), message: String(localized: "Are you sure you want to remove these files?"), style: .warning, onOk: {
             Task {
+                guard appState.currentPage == .orphans, fileReview.reviewedSelection == selection else { return }
                 GlobalConsoleManager.shared.appendOutput("Starting deletion of \(selectedZombieItemsLocal.count) orphaned file(s)...\n", source: CurrentPage.orphans.title)
 
-                let selectedItemsArray = Array(selectedZombieItemsLocal)
+                let selectedItemsArray = Array(selection)
                 let bundleName = "Orphaned Files (\(selectedItemsArray.count))"
 
                 let result = FileManagerUndo.shared.deleteFiles(at: selectedItemsArray, bundleName: bundleName)
                 if result {
                     GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(selectedItemsArray.count) orphaned file(s)\n", source: CurrentPage.orphans.title)
 
-                    if selectedZombieItemsLocal.count == appState.zombieFile.fileSize.keys.count {
-                        updateOnMain {
-                            appState.zombieFile = .empty
-                            searchZ = ""
-                            withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                                appState.currentView = .empty
-                            }
-
+                    removeFromResults(selection)
+                    if appState.zombieFile.fileSize.isEmpty {
+                        filter = FileReviewFilter()
+                        withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
+                            appState.currentView = .empty
                         }
-                    } else {
-                        // Remove items from the list
-                        appState.zombieFile.fileSize = appState.zombieFile.fileSize.filter { !selectedZombieItemsLocal.contains($0.key) }
-                        appState.zombieFile.fileIcon = appState.zombieFile.fileIcon.filter { !selectedZombieItemsLocal.contains($0.key) }
-
-                        // Clear the selection
-                        selectedZombieItemsLocal.removeAll()
-
-                        // Update memoized files and total sizes
-                        updateMemoizedFiles(for: searchZ, selectedSort: selectedSort, force: true)
                     }
                 }
-
             }
-
         })
     }
 
     private func binding(for file: URL) -> Binding<Bool> {
-        Binding<Bool>(
-            get: {
-                // Only return true if the file is both selected AND still in memoizedFiles
-                self.selectedZombieItemsLocal.contains(file) && memoizedFiles.contains(file)
-            },
+        Binding(
+            get: { selectedZombieItemsLocal.contains(file) },
             set: { isSelected in
                 if isSelected {
-                    // Only allow selection if the file is in memoizedFiles
-                    if memoizedFiles.contains(file) {
-                        self.selectedZombieItemsLocal.insert(file)
-                    }
+                    guard fileReview.matches.contains(file) else { return }
+                    selectedZombieItemsLocal.insert(file)
                 } else {
-                    self.selectedZombieItemsLocal.remove(file)
+                    selectedZombieItemsLocal.remove(file)
                 }
-                updateTotalSizes()
             }
         )
     }
 
-    // The "Select All" toggle binding
-    private var selectAllBinding: Binding<Bool> {
-        Binding(
-            get: {
-                if searchZ.isEmpty {
-                    return selectedZombieItemsLocal.count == appState.zombieFile.fileSize.count
-                } else {
-                    // Only consider files that are currently in memoizedFiles
-                    let currentlyVisibleFiles = Set(memoizedFiles)
-                    let selectedVisibleFiles = selectedZombieItemsLocal.intersection(currentlyVisibleFiles)
-                    return !currentlyVisibleFiles.isEmpty && selectedVisibleFiles.count == currentlyVisibleFiles.count
-                }
-            },
-            set: { newValue in
-                if newValue {
-                    // Only select files that are currently in memoizedFiles
-                    selectedZombieItemsLocal = Set(memoizedFiles)
-                } else {
-                    // Only deselect files that are currently in memoizedFiles
-                    let filesToDeselect = Set(memoizedFiles)
-                    selectedZombieItemsLocal.subtract(filesToDeselect)
-                }
-                updateTotalSizes()
-            }
-        )
-    }
-
-
-    private func updateMemoizedFiles(for searchTerm: String, selectedSort: SortOptionList, force: Bool = false) {
-        if !force && searchTerm == lastSearchTermUsed && self.selectedSort == selectedSort {
-            return
-        }
-
-        let results = filterAndSortFiles(for: searchTerm, selectedSort: selectedSort)
-        memoizedFiles = results.files
-        totalSize = results.totalSize
-        lastSearchTermUsed = searchTerm
-        self.selectedSort = selectedSort
-        updateTotalSizes()
-    }
-
-    private func filterAndSortFiles(for searchTerm: String, selectedSort: SortOptionList) -> (files: [URL], totalSize: Int64) {
-        let fileSize = appState.zombieFile.fileSize
-
-        let filteredFiles = fileSize.filter { url, _ in searchTerm.isEmpty || url.lastPathComponent.localizedCaseInsensitiveContains(searchTerm) }
-
-        let sortedFilteredFiles = filteredFiles.sorted { (left, right) -> Bool in
+    private func updateSortedFiles() {
+        let sizes = appState.zombieFile.fileSize
+        sortedFiles = sizes.sorted { left, right in
             switch selectedSort {
             case .name:
                 return left.key.lastPathComponent.pearFormat() < right.key.lastPathComponent.pearFormat()
@@ -554,71 +410,29 @@ struct ZombieView: View {
                 return left.key.path.localizedCaseInsensitiveCompare(right.key.path) == .orderedAscending
             }
         }.map(\.key)
-
-        let totalSize = filteredFiles.values.reduce(0, +)
-
-        return (sortedFilteredFiles, totalSize)
     }
 
-    func calculateTotalSelectedZombieSize() -> String {
-        var total: Int64 = 0
-
-        for url in selectedZombieItemsLocal {
-            let size = appState.zombieFile.fileSize[url] ?? 0
-            total += size
-        }
-
-        return formatByte(size: total).human
-    }
-
-    private func updateTotalSizes() {
-        totalSizeUninstallBtn = calculateTotalSelectedZombieSize()
-    }
-
-    private var displaySizeText: String {
-        return totalSizeUninstallBtn
-    }
-
-
-    private var displaySizeTotal: String {
-        return formatByte(size: totalSize).human
+    private func removeFromResults(_ selection: Set<URL>) {
+        selectedZombieItemsLocal.subtract(selection)
+        appState.zombieFile.fileSize = appState.zombieFile.fileSize.filter { !selection.contains($0.key) }
+        appState.zombieFile.fileIcon = appState.zombieFile.fileIcon.filter { !selection.contains($0.key) }
     }
 
     private func excludeAllSelectedItems() {
-        for path in selectedZombieItemsLocal {
-            // Add to fsm path
+        guard appState.currentPage == .orphans, let selection = fileReview.reviewedSelection else { return }
+        for path in selection {
             fsm.addPathZ(path.path)
-
-            // Remove from memoizedFiles
-            memoizedFiles.removeAll { $0 == path }
-
-            // Remove from appState zombie file details
-            appState.zombieFile.fileSize.removeValue(forKey: path)
-            appState.zombieFile.fileIcon.removeValue(forKey: path)
         }
-
-        // Clear all selected items
-        selectedZombieItemsLocal.removeAll()
+        removeFromResults(selection)
     }
-    
+
     private func linkSelectedItemsToApp(_ appPath: URL) {
-        for path in selectedZombieItemsLocal {
-            // Add association (same logic as individual file linking)
+        guard appState.currentPage == .orphans, let selection = fileReview.reviewedSelection else { return }
+        for path in selection {
             ZombieFileStorage.shared.addAssociation(appPath: appPath, zombieFilePath: path)
-            
-            // Exclude from future scans (same as exclude button)
             fsm.addPathZ(path.path)
-            
-            // Remove from memoizedFiles
-            memoizedFiles.removeAll { $0 == path }
-            
-            // Remove from appState zombie file details
-            appState.zombieFile.fileSize.removeValue(forKey: path)
-            appState.zombieFile.fileIcon.removeValue(forKey: path)
         }
-        
-        // Clear all selected items
-        selectedZombieItemsLocal.removeAll()
+        removeFromResults(selection)
     }
 
     private func restoreFileToZombieList(_ fileURL: URL) {
@@ -627,14 +441,6 @@ struct ZombieView: View {
             if let fileSize = getFileSize(path: fileURL) {
                 appState.zombieFile.fileSize[fileURL] = fileSize
                 appState.zombieFile.fileIcon[fileURL] = getFileIcon(for: fileURL)
-            }
-
-            // Add back to memoized files if it matches current search
-            if (searchZ.isEmpty || fileURL.lastPathComponent.localizedCaseInsensitiveContains(searchZ)) &&
-               !memoizedFiles.contains(fileURL) {
-                memoizedFiles.append(fileURL)
-                // Re-sort to maintain proper order
-                updateMemoizedFiles(for: searchZ, selectedSort: selectedSort, force: true)
             }
         }
     }
@@ -660,27 +466,7 @@ struct ZombieView: View {
             collapsedCategories.insert(category)
         }
     }
-
-    // Helper function to toggle category selection
-    private func toggleZombieCategorySelection(_ group: GroupedFiles) {
-        if group.allSelected {
-            // Deselect all files in this category
-            for file in group.files {
-                selectedZombieItemsLocal.remove(file)
-            }
-        } else {
-            // Select all files in this category (that are in memoizedFiles)
-            let filesToSelect = group.files.filter { memoizedFiles.contains($0) }
-            for file in filesToSelect {
-                selectedZombieItemsLocal.insert(file)
-            }
-        }
-        updateTotalSizes()
-    }
-
 }
-
-
 
 struct ZombieFileDetailsItem: View {
     @EnvironmentObject var appState: AppState
@@ -688,10 +474,9 @@ struct ZombieFileDetailsItem: View {
     @Environment(\.colorScheme) var colorScheme
     @State private var isHovered = false
     @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
-    let size: Int64?
+    let size: Int64
     let icon: Image?
     let path: URL
-    @Binding var memoizedFiles: [URL]
 
     @Binding var isSelected: Bool
 
@@ -752,7 +537,7 @@ struct ZombieFileDetailsItem: View {
 
             Spacer()
 
-            Text(verbatim: "\(formatByte(size: size!).human)")
+            Text(verbatim: "\(formatByte(size: size).human)")
                 .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
         }
         .padding(.vertical, 8)
@@ -785,7 +570,6 @@ struct ZombieFileDetailsItem: View {
                             
                             // Run the same exclude code
                             fsm.addPathZ(path.path)
-                            memoizedFiles.removeAll { $0 == path }
                             appState.zombieFile.fileSize.removeValue(forKey: path)
                             appState.zombieFile.fileIcon.removeValue(forKey: path)
                             
@@ -805,12 +589,8 @@ struct ZombieFileDetailsItem: View {
             }
             Button("Exclude") {
                 fsm.addPathZ(path.path)
-                // Remove from memoizedFiles
-                memoizedFiles.removeAll { $0 == path }
-                // Also remove from selectedZombieItemsLocal if it exists
                 appState.zombieFile.fileSize.removeValue(forKey: path)
                 appState.zombieFile.fileIcon.removeValue(forKey: path)
-                // Use @EnvironmentObject to access the parent's selectedZombieItemsLocal
                 if isSelected {
                     isSelected = false
                 }

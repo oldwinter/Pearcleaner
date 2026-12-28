@@ -1,0 +1,80 @@
+// Added by oldwinter for the unofficial maintenance fork.
+import Foundation
+
+let home = "/Users/Fixture"
+let cache = URL(fileURLWithPath: home + "/Library/Caches/Sample", isDirectory: false)
+let log = URL(fileURLWithPath: home + "/Library/Logs/Sample", isDirectory: false)
+let shared = URL(fileURLWithPath: "/Library/Logs/Sample", isDirectory: false)
+let other = URL(fileURLWithPath: home + "2/Library/Logs/Sample", isDirectory: false)
+let nested = URL(fileURLWithPath: "/Backup" + home + "/Sample", isDirectory: false)
+let files = [cache, log, shared, other, nested]
+let sizes: [URL: Int64] = [cache: 999_999, log: 1_000_000, shared: 10_000_000, other: 100_000_000, nested: 0]
+
+func review(_ selected: Set<URL>, _ filter: FileReviewFilter = .init()) -> FileReview {
+    FileReview(files: files, sizes: sizes, selected: selected, filter: filter, home: home)
+}
+
+// The two lists have independent selections, even when the files overlap.
+let applications = FileReview(files: files, sizes: sizes, selected: Set(files),
+                              filter: .init(search: "library/caches"))
+precondition(applications.matches == [cache] && applications.hiddenCount == 4)
+precondition(applications.togglingMatches() == Set(files.dropFirst()))
+var filter = FileReviewFilter(search: "~/library/LOGS")
+let orphans = review([cache], filter)
+precondition(orphans.matches == [log] && !orphans.allSelected)
+precondition(orphans.hiddenCount == 1 && orphans.selectedBytes == 999_999)
+precondition(orphans.togglingMatches() == [cache, log])
+precondition(review([cache, log], filter).togglingMatches() == [cache])
+precondition(review([cache, log], filter).togglingMatches(in: [cache, log]) == [cache])
+precondition(applications.selected == Set(files))
+precondition(review([], .init(search: "~")).matches == [cache, log])
+precondition(review([], .init(search: "Sample")).matches == files)
+precondition(review([], .init(search: "/Backup")).matches == [nested])
+
+let selected: Set<URL> = [cache, log]
+filter.minimumSize = .oneMB
+precondition(review(selected, filter).matches == [log])
+filter.minimumSize = .tenMB
+let none = review(selected, filter)
+precondition(!none.canToggle && !none.allSelected && none.togglingMatches() == selected)
+precondition(none.selectedBytes == 1_999_999 && none.hiddenCount == 2)
+precondition(review([], .init(minimumSize: .oneGB)).matches.isEmpty)
+precondition(review([], .init(minimumSize: .hundredMB)).matches == [other])
+
+// Capture action payloads in memory. No remover, preferences or clipboard.
+var actions: [Set<URL>] = []
+func attempt(_ state: FileReview) {
+    if let urls = state.reviewedSelection { actions.append(urls) }
+}
+[applications, orphans, none, review([])].forEach(attempt)
+precondition(actions.isEmpty)
+filter.reviewAllSelected()
+precondition(filter.selectedOnly && filter.search.isEmpty && filter.minimumSize == .any)
+let reviewed = review(selected, filter)
+precondition(reviewed.matches == [cache, log] && reviewed.hiddenCount == 0)
+attempt(reviewed)
+precondition(actions == [selected])
+precondition(review([], filter).matches.isEmpty)
+precondition(reviewed.togglingMatches(in: [log]) == [cache])
+precondition(reviewed.togglingMatches().isEmpty)
+
+// A late batch must not widen selection. A stale row must never be approved.
+let first = FileReview(files: [cache], sizes: [cache: 999_999], selected: [cache], filter: .init())
+let later = review(first.selected)
+precondition(later.matches == files && later.selected == [cache] && !later.allSelected)
+let stale = FileReview(files: files, sizes: [log: 1_000_000], selected: selected, filter: .init())
+precondition(stale.matches == [log] && stale.reviewedSelection == nil)
+let locked = FileReview(files: files, sizes: sizes, selected: [], filter: .init(), canSelect: { $0 != cache })
+precondition(locked.togglingMatches() == Set(files.dropFirst()))
+precondition(locked.togglingMatches(in: [cache]).isEmpty)
+
+let copy = review(Set(files), .init(search: "missing")).selectedPaths(home: home)
+precondition(copy == [
+    nested.path, shared.path, "~/Library/Caches/Sample", "~/Library/Logs/Sample", other.path
+].joined(separator: "\n"))
+precondition(review([]).selectedPaths(home: home).isEmpty)
+print("PASS File review, scope, guard, streaming and path formatting")
+
+#if FILE_REVIEW_HOST
+MainActor.assumeIsolated { runHost() }
+#endif

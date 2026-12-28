@@ -1,3 +1,4 @@
+// Modified by oldwinter to guard removal with the reviewed selection.
 //  Modified by oldwinter for the unofficial build to leave existing Sentinel processes alone.
 //
 //  FilesView.swift
@@ -35,17 +36,15 @@ struct FilesView: View {
     @ObservedObject private var consoleManager = GlobalConsoleManager.shared
     @State private var permissionsSheetWindow: NSWindow?
 
+    @State private var filter = FileReviewFilter()
+
+    private var fileReview: FileReview {
+        FileReview(files: sortedFiles, sizes: appState.appInfo.fileSize, selected: appState.selectedItems,
+                   filter: filter, canSelect: { !$0.path.contains(".Trash") })
+    }
+
     var body: some View {
-
-        var totalSelectedSize: String {
-            var total: Int64 = 0
-            for url in appState.selectedItems {
-                let size = appState.appInfo.fileSize[url] ?? 0
-                total += size
-            }
-            return formatByte(size: total).human
-        }
-
+        let review = fileReview
         let displaySizeTotal = formatByte(size: appState.appInfo.totalSize).human
 
         VStack(alignment: .center) {
@@ -67,15 +66,14 @@ struct FilesView: View {
                 ZStack {
 
                     FileListView(
-                        sortedFiles: $sortedFiles,
                         infoSidebar: $infoSidebar,
-                        selectedSort: $selectedSort,
-                        viewMode: $viewMode,
+                        viewMode: viewMode,
+                        filter: $filter,
+                        review: review,
                         locations: locations,
                         windowController: windowController,
                         handleUninstallAction: handleUninstallAction,
-                        displaySizeTotal: displaySizeTotal,
-                        totalSelectedSize: totalSelectedSize,
+                        totalSelectedSize: formatByte(size: review.selectedBytes).human,
                         updateSortedFiles: updateSortedFiles,
                         removeSingleZombieAssociation: removeSingleZombieAssociation,
                         removePath: removePath
@@ -91,6 +89,11 @@ struct FilesView: View {
 
             }
 
+        }
+        .onChange(of: appState.appInfo.fileSize) { sizes in
+            guard !appState.showProgress else { return }
+            appState.selectedItems.formIntersection(sizes.keys)
+            updateSortedFiles()
         }
         .sheet(
             isPresented: $showAlert,
@@ -211,6 +214,9 @@ struct FilesView: View {
 
     // Function to handle the uninstall action
     private func handleUninstallAction() {
+        guard appState.currentPage == .applications, appState.currentView == .files,
+              let selection = fileReview.reviewedSelection else { return }
+        let appID = appState.appInfo.id
         // Dragged or deep-linked bundles can bypass the application list's name filter.
         guard appState.appInfo.bundleIdentifier != Bundle.main.bundleIdentifier else {
             printOS("Cannot uninstall Pearcleaner with this build.")
@@ -222,13 +228,17 @@ struct FilesView: View {
             style: .warning,
             onOk: {
                 Task {
+                    guard appState.currentPage == .applications, appState.currentView == .files,
+                          appState.appInfo.id == appID, fileReview.reviewedSelection == selection else { return }
                     GlobalConsoleManager.shared.appendOutput("Starting deletion for \(appState.appInfo.appName)...\n", source: CurrentPage.applications.title)
-                    let selectedItemsArray = Array(appState.selectedItems)
+                    let selectedItemsArray = Array(selection)
                     var appWasRemoved = false
 
                     // Kill the app before proceeding
                     await killApp(appId: appState.appInfo.bundleIdentifier)
 
+                    guard appState.currentPage == .applications, appState.currentView == .files,
+                          appState.appInfo.id == appID, fileReview.reviewedSelection == selection else { return }
                     // Trash the files
                     let _ = moveFilesToTrash(appState: appState, at: selectedItemsArray)
 

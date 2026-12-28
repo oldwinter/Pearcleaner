@@ -1,3 +1,4 @@
+// Modified by oldwinter to restore excluded paths through the scan results.
 //
 //  ZombieSidebarView.swift
 //  Pearcleaner
@@ -17,7 +18,6 @@ struct ZombieSidebarView: View {
     let selectedCount: Int
     let totalCount: Int
     @ObservedObject var fsm: FolderSettingsManager
-    @Binding var memoizedFiles: [URL]
     let onRestoreFile: (URL) -> Void
     @Environment(\.colorScheme) var colorScheme
 
@@ -29,7 +29,7 @@ struct ZombieSidebarView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     ZombieSizeInfoSection(displaySizeTotal: displaySizeTotal, selectedCount: selectedCount, totalCount: totalCount)
                     Divider()
-                    ZombieExcludedPathsSection(fsm: fsm, memoizedFiles: $memoizedFiles, onRestoreFile: onRestoreFile)
+                    ZombieExcludedPathsSection(fsm: fsm, onRestoreFile: onRestoreFile)
                     Spacer()
                     ZombieSidebarFooter()
                 }
@@ -78,7 +78,6 @@ struct ZombieSizeInfoSection: View {
 // Excluded paths section component
 struct ZombieExcludedPathsSection: View {
     @ObservedObject var fsm: FolderSettingsManager
-    @Binding var memoizedFiles: [URL]
     let onRestoreFile: (URL) -> Void
     @Environment(\.colorScheme) var colorScheme
     
@@ -102,7 +101,7 @@ struct ZombieExcludedPathsSection: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(sortedExcludedPaths, id: \.self) { path in
-                            ZombieExcludedPathRow(path: path, fsm: fsm, memoizedFiles: $memoizedFiles, onRestoreFile: onRestoreFile)
+                            ZombieExcludedPathRow(path: path, fsm: fsm, onRestoreFile: onRestoreFile)
                         }
                     }
                 }
@@ -117,7 +116,6 @@ struct ZombieExcludedPathRow: View {
     @Environment(\.colorScheme) var colorScheme
     let path: String
     @ObservedObject var fsm: FolderSettingsManager
-    @Binding var memoizedFiles: [URL]
     let onRestoreFile: (URL) -> Void
     @State private var isHovered = false
     
@@ -195,7 +193,7 @@ struct ZombieExcludedPathRow: View {
                     }
                 }
                 
-                // Restore file to memoized list
+                // Restore the file to the results.
                 onRestoreFile(pathURL)
             } label: {
                 Image(systemName: "minus.circle")

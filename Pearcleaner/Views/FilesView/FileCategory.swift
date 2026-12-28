@@ -1,3 +1,4 @@
+// Modified by oldwinter to group matching rows and keep rows without icons visible.
 //
 //  FileCategory.swift
 //  Pearcleaner
@@ -152,6 +153,23 @@ struct GroupedFiles {
     var someSelected: Bool     // Some (but not all) files selected
 }
 
+extension FileReview {
+    func groups(sizes: [URL: Int64], collapsed: Set<FileCategory>) -> [GroupedFiles] {
+        Dictionary(grouping: matches, by: categorizeFile).map { category, files in
+            let scope = selectable.intersection(files)
+            let allSelected = !scope.isEmpty && scope.isSubset(of: selected)
+            return GroupedFiles(
+                category: category,
+                files: files,
+                totalSize: files.reduce(0) { $0 + (sizes[$1] ?? 0) },
+                isExpanded: !collapsed.contains(category),
+                allSelected: allSelected,
+                someSelected: !allSelected && !selected.isDisjoint(with: files)
+            )
+        }.sorted { $0.category.sortOrder < $1.category.sortOrder }
+    }
+}
+
 // MARK: - FileCategoryView Component
 
 struct FileCategoryView: View {
@@ -249,7 +267,6 @@ struct ZombieFileCategoryView: View {
     let onToggleExpand: () -> Void
     let onToggleSelection: () -> Void
     let fileItemBinding: (URL) -> Binding<Bool>
-    @Binding var memoizedFiles: [URL]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -305,14 +322,11 @@ struct ZombieFileCategoryView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(group.files.enumerated()), id: \.element) { index, path in
                         VStack(spacing: 0) {
-                            if let fileSize = appState.zombieFile.fileSize[path],
-                               let fileIcon = appState.zombieFile.fileIcon[path],
-                               let iconImage = fileIcon.map(Image.init(nsImage:)) {
+                            if let fileSize = appState.zombieFile.fileSize[path] {
                                 ZombieFileDetailsItem(
                                     size: fileSize,
-                                    icon: iconImage,
+                                    icon: appState.zombieFile.fileIcon[path].flatMap { $0.map(Image.init(nsImage:)) },
                                     path: path,
-                                    memoizedFiles: $memoizedFiles,
                                     isSelected: fileItemBinding(path)
                                 )
                                 .padding(.leading, 35) // Indent files under category
