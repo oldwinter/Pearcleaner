@@ -4,6 +4,7 @@
 //
 //  Created by Alin Lupascu on 4/15/24.
 //  Modified by oldwinter to retain exact bundle IDs and share system folder exclusions.
+//  Modified by oldwinter to protect Shortcuts, printing and Quick Look data across local aliases.
 //
 
 import Foundation
@@ -266,6 +267,130 @@ let skipDeepSearch: Set<String> = [
     "com.apple.familycircled", "com.apple.iTunesCloud", "com.apple.internal.ck"
 ]
 
+
+// Keep punctuation and directory boundaries intact. These system identifiers
+// can appear even when no Shortcuts or Quick Look app is in the inventory.
+struct ProtectedSystemData {
+    // CLI discovery does not initialize Locations or start its getconf process.
+    static let userCacheDirectory: String = {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let size = confstr(_CS_DARWIN_USER_CACHE_DIR, &buffer, Int(PATH_MAX))
+        return size > 0 && size <= buffer.count ? String(cString: buffer) : ""
+    }()
+
+    private let libraries: [String]
+    private let cache: String?
+    private let roots: [String]
+    private var checkedParents: [String: String] = [:]
+
+    init(cacheDir: String, userHome: String = home) {
+        let realHome = URL(fileURLWithPath: userHome, isDirectory: true).resolvingSymlinksInPath().path
+        let homes = Set([Self.platformPath(userHome), Self.platformPath(realHome)])
+        libraries = homes.map { $0.lowercased() + "/library/" } + ["/library/"]
+        let directory = Self.platformPath(cacheDir)
+        let cacheRoots = directory.hasPrefix("/") && directory != "/" ? [directory] : []
+        cache = cacheRoots.first.map { $0.lowercased() + "/" }
+        roots = Array(homes) + ["/Library", "/Users/Shared/Library"] + cacheRoots
+    }
+
+    // Only fold known aliases at the start of an absolute path. A similarly
+    // named folder on another volume is not an alias for the startup volume.
+    private static func platformPath(_ path: String) -> String {
+        var result = path[...]
+        let data = "/System/Volumes/Data"
+        if result.hasPrefix(data + "/") { result = result.dropFirst(data.count) }
+        if result.hasPrefix("/private/var/") || result.hasPrefix("/private/tmp/") {
+            result = result.dropFirst("/private".count)
+        }
+        while result.last == "/" && result.count > 1 { result = result.dropLast() }
+        return String(result)
+    }
+
+    func contains(_ path: String) -> Bool {
+        let path = Self.platformPath(path).lowercased()
+        if let cache, path.hasPrefix(cache) {
+            return Self.isQuickLook(path.dropFirst(cache.count).prefix { $0 != "/" })
+        }
+        guard let root = libraries.first(where: path.hasPrefix) else { return false }
+        let parts = path.dropFirst(root.count).split(separator: "/", maxSplits: 2)
+        guard parts.count >= 2 else { return false }
+        let name = parts[1]
+        switch parts[0] {
+        case "preferences":
+            if name == "org.cups.printingprefs" || name == "org.cups.printingprefs.plist" { return true }
+            let prefix = "org.cups.printingprefs."
+            guard name == "byhost", parts.count == 3,
+                  parts[2].hasPrefix(prefix), parts[2].hasSuffix(".plist") else { return false }
+            return UUID(uuidString: String(parts[2].dropFirst(prefix.count).dropLast(".plist".count))) != nil
+        case "application scripts", "group containers":
+            if ["group.is.workflow.my", "group.is.workflow.my.app", "group.is.workflow.shortcuts"].contains(name) {
+                return true
+            }
+            return parts[0] == "group containers" && Self.isQuickLook(name)
+        case "containers", "caches":
+            return Self.isQuickLook(name)
+        default:
+            return false
+        }
+    }
+
+    private static func isQuickLook(_ name: Substring) -> Bool {
+        if name == "com.apple.quicklook.thumbnailcache" || name == "com.apple.quicklook.thumbnailsagent" {
+            return true
+        }
+        let prefix = "com.apple.quicklook.thumbnailsagent-"
+        guard name.hasPrefix(prefix) else { return false }
+        let suffix = name.dropFirst(prefix.count)
+        return !suffix.isEmpty && suffix.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    // Cache parent checks for one scan only. Non-links need just one lstat
+    // after their parent is known. Saved associations use the same checks.
+    mutating func allowsOrphan(_ url: URL) -> Bool {
+        let path = url.path
+        guard !contains(path), let split = path.lastIndex(of: "/") else { return false }
+        let parent = String(path[..<split])
+        guard let checked = checkedParents[parent] ?? localPath(parent) else { return false }
+        checkedParents[parent] = checked
+        let entry = checked + String(path[split...])
+        guard checked == parent || !contains(entry) else { return false }
+        var info = stat()
+        guard lstat(entry, &info) == 0 else { return false }
+        return info.st_mode & S_IFMT != S_IFLNK || localPath(entry) != nil
+    }
+
+    // Inspect components in filesystem order, including ".." after a link.
+    // Never follow a destination outside the known roots. Broken links,
+    // cycles and inaccessible components cannot establish a safe candidate.
+    private func localPath(_ original: String) -> String? {
+        var path = Self.platformPath(original)
+        follow: for _ in 0...8 {
+            guard let root = roots.first(where: { path == $0 || path.hasPrefix($0 + "/") }) else { return nil }
+            var current = root
+            let parts = path.dropFirst(root.count).split(separator: "/")
+            for (index, part) in parts.enumerated() {
+                if part == "." { continue }
+                if part == ".." {
+                    guard current != root else { return nil }
+                    current = (current as NSString).deletingLastPathComponent
+                    continue
+                }
+                let next = current + "/" + String(part)
+                var info = stat()
+                guard !contains(next), lstat(next, &info) == 0 else { return nil }
+                if info.st_mode & S_IFMT == S_IFLNK {
+                    guard let link = try? FileManager.default.destinationOfSymbolicLink(atPath: next) else { return nil }
+                    let target = link.hasPrefix("/") ? link : current + "/" + link
+                    path = Self.platformPath(target + "/" + parts.dropFirst(index + 1).joined(separator: "/"))
+                    continue follow
+                }
+                current = next
+            }
+            return current
+        }
+        return nil
+    }
+}
 
 // Skip files/folders during orphaned file search
 let skipReverse = ["apple", "temporary", "btserver", "proapps", "scripteditor", "ilife", "livefsd", "siritoday", "addressbook", "animoji", "appstore", "askpermission", "callhistory", "clouddocs", "diskimages", "dock", "facetime", "fileprovider", "instruments", "knowledge", "mobilesync", "syncservices", "homeenergyd", "icloud", "icdd", "networkserviceproxy", "familycircle", "geoservices", "installation", "passkit", "sharedimagecache", "desktop", "mbuseragent", "swiftpm", "baseband", "coresimulator", "photoslegacyupgrade", "photosupgrade", "siritts", "ipod", "globalpreferences", "apmanalytics", "apmexperiment", "avatarcache", "byhost", "contextstoreagent", "mobilemeaccounts", "mobiledocuments", "mobile", "intentbuilderc", "loginwindow", "momc", "replayd", "sharedfilelistd", "clang", "audiocomponent", "csexattrcryptoservice", "livetranscriptionagent", "sandboxhelper", "statuskitagent", "betaenrollmentd", "contentlinkingd", "diagnosticextensionsd", "gamed", "heard", "homed", "itunescloudd", "lldb", "mds", "mediaanalysisd", "metrickitd", "mobiletimerd", "proactived", "ptpcamerad", "studentd", "talagent", "watchlistd", "apptranslocation", "xcrun", "ds_store", "caches", "crashreporter", "trash", "pearcleaner", "amsdatamigratortool", "arfilecache", "assistant", "chromium", "cloudkit", "webkit", "databases", "diagnostic", "cache", "gamekit", "homebrew", "logi", "microsoft", "mozilla", "sync", "google", "sentinel", "hexnode", "sentry", "tvappservices", "reminders", "pbs", "notarytool", "differentialprivacy", "storeassetd", "webpush", "storedownloadd", "fsck", "crash", "python", "discrecording", "photossearch", "pylint", "jamf", "scopedbookmarkagent", "anonymous", "identifier", "isolated", "nobackup", "privacypreservingmeasurement", "symbols", "stickersd", "privatecloudcomputed", "tipsd", "controlcenter", "contactsd", "staticcheck", "index", "segment", "sparkle", "summaryevents", "launchdarkly", "identityservicesd", "embeddedbinaryvalidationutility", "comalienator88", "aaprofilepicture", "minilauncher", "jna", "automator", "locationaccessstored", "spotlight", "cef"]

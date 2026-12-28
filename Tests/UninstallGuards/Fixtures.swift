@@ -1,4 +1,6 @@
 // Synthetic home and service doubles for running the production AppPathFinder with macOS CLT.
+// Modified by oldwinter to exercise orphan discovery and saved associations in the same home.
+// Modified by oldwinter to model the user cache and wait for batched GUI updates.
 import SwiftUI
 
 let fixture = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
@@ -69,10 +71,12 @@ struct NSMetadataItem {
     }
 }
 
+#if !SYSTEM_ORPHANS
 // Only change the test runner's scheduling priority on hosts throttling background work.
 func Task(priority: TaskPriority, operation: @escaping () async -> Void) {
     _Concurrency.Task(priority: .userInitiated, operation: operation)
 }
+#endif
 #endif
 
 struct AppInfo {
@@ -89,32 +93,50 @@ struct AppInfo {
 }
 
 final class AppState {
+    var zombieFile = ZombieFile.empty
     var appInfo: AppInfo?
     var selectedItems: Set<URL> = []
     var progressStep = 0
-    var showProgress = false
+    var scanFinished: (() -> Void)?
+    var showProgress = false {
+        didSet { if !showProgress { scanFinished?() } }
+    }
+}
+
+struct ZombieFile {
+    static let empty = ZombieFile()
+    var fileSize: [URL: Int64] = [:]
+    var fileIcon: [URL: NSImage?] = [:]
 }
 
 final class FolderSettingsManager {
     static let shared = FolderSettingsManager()
     var fileFolderPathsApps: [String] = []
+    var fileFolderPathsZ: [String] = []
     var folderPaths = [home + "/Applications", home + "/Documents/Tools", home + "/Custom/Editor", home + "/.config/EDITOR/"]
 }
 
 struct ZombieFileStorage {
-    static let shared = ZombieFileStorage()
-    func getAssociatedFiles(for path: URL) -> [URL] { [] }
+    static var shared = ZombieFileStorage()
+    var associations: [URL: [URL]] = [:]
+    func getAssociatedFiles(for path: URL) -> [URL] { associations[path] ?? [] }
 }
 
 @MainActor struct GlobalConsoleManager {
     static let shared = GlobalConsoleManager()
     func appendOutput(_ message: String, source: String) {}
 }
-enum CurrentPage { case applications; var title: String { "" } }
+enum CurrentPage { case applications, orphans; var title: String { "" } }
 func printOS(_ message: String) {}
 func updateOnMain(_ work: @escaping () -> Void) { DispatchQueue.main.async(execute: work) }
 func createOptimalChunks(from paths: [URL]) -> [[URL]] { [paths] }
 func checkAppBundleArchitecture(at path: String) -> String { "" }
 func getIconForFileOrFolderNS(atPath path: URL) -> NSImage? { nil }
 func totalSizeOnDisk(for path: URL) -> Int64 { 0 }
-func darwinCT() -> (String, String) { (home + "/Cache", home + "/Temp") }
+func darwinCT() -> (String, String) {
+    #if SYSTEM_ORPHANS
+    return (home + "/var/folders/ab/current/C/", home + "/Temp")
+    #else
+    return (home + "/Cache", home + "/Temp")
+    #endif
+}

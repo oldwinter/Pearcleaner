@@ -5,6 +5,7 @@
 //  Created by Alin Lupascu on 3/20/24.
 //  Modified in the maintenance fork: require a complete CLI inventory, verify linked
 //  directories against actual traversal and stop on unreadable search locations.
+//  Modified by oldwinter to share local system data checks and reuse verified scan parents.
 //
 
 import Foundation
@@ -139,10 +140,12 @@ class ReversePathsSearcher {
 
     private let formattedExclusionList: [String]
     private let cachedAppIdentifiers: [OrphanAppIdentity]
+    private var systemData: ProtectedSystemData
 
     init(appState: AppState? = nil, locations: Locations, fsm: FolderSettingsManager, sortedApps: [AppInfo], streamingMode: Bool = true) {
         self.appState = appState
         paths = locations.reverse.paths
+        systemData = ProtectedSystemData(cacheDir: locations.cacheDir)
         formattedExclusionList = fsm.fileFolderPathsZ.map { $0.pearFormat() }
         cachedAppIdentifiers = sortedApps.map {
             OrphanAppIdentity(bundleID: $0.bundleIdentifier, names: [$0.appName], entitlements: $0.entitlements)
@@ -150,7 +153,9 @@ class ReversePathsSearcher {
         self.streamingMode = streamingMode
     }
 
-    init(paths: [String], exclusions: [String], inventory: OrphanInventory) {
+    init(paths: [String], exclusions: [String], inventory: OrphanInventory,
+         cacheDir: String = ProtectedSystemData.userCacheDirectory) {
+        systemData = ProtectedSystemData(cacheDir: cacheDir)
         appState = nil
         self.paths = paths
         formattedExclusionList = exclusions.map { $0.pearFormat() }
@@ -214,34 +219,20 @@ class ReversePathsSearcher {
     private func processLocationStreaming(_ location: String, batch: inout [(url: URL, size: Int64, icon: NSImage?)], batchSize: Int) async {
         do {
             let contents = try fileManager.contentsOfDirectory(atPath: location)
+            let directory = URL(fileURLWithPath: location, isDirectory: true)
             for scannedItemName in contents {
                 if shouldStop {
                     return
                 }
-                let scannedItemURL = URL(fileURLWithPath: location).appendingPathComponent(scannedItemName)
-                await processItemStreaming(scannedItemName, scannedItemURL: scannedItemURL, batch: &batch, batchSize: batchSize)
+                guard let item = orphanCandidate(scannedItemName, in: directory) else { continue }
+                await processItemStreaming(item, batch: &batch, batchSize: batchSize)
             }
         } catch {
             printOS("Error processing location: \(location), error: \(error)")
         }
     }
 
-    private func processItemStreaming(_ scannedItemName: String, scannedItemURL: URL, batch: inout [(url: URL, size: Int64, icon: NSImage?)], batchSize: Int) async {
-        let normalizedItemPath = scannedItemURL.standardizedFileURL.path.pearFormat()
-
-        if formattedExclusionList.contains(normalizedItemPath) || normalizedItemPath.contains("dsstore") || normalizedItemPath.contains("daemonnameoridentifierhere") || formattedExclusionList.first(where: { normalizedItemPath.contains($0) }) != nil {
-            return
-        }
-
-        let normalizedItemName = scannedItemName.pearFormat()
-        guard !isUUIDFormatted(normalizedItemName),
-              !skipReverse.contains(where: { normalizedItemName.contains($0) }),
-              isSupportedFileType(at: scannedItemURL.path),
-              !isRelatedToInstalledApp(scannedItemURL: scannedItemURL),
-        !isExcludedByConditions(normalizedItemPath: normalizedItemPath) else {
-            return
-        }
-
+    private func processItemStreaming(_ scannedItemURL: URL, batch: inout [(url: URL, size: Int64, icon: NSImage?)], batchSize: Int) async {
         // Calculate file details immediately
         let size = totalSizeOnDisk(for: scannedItemURL)
         let icon = getIconForFileOrFolderNS(atPath: scannedItemURL)
@@ -312,29 +303,28 @@ class ReversePathsSearcher {
     }
 
     private func processLocation(_ location: String) throws {
+        let directory = URL(fileURLWithPath: location, isDirectory: true)
         for name in try fileManager.contentsOfDirectory(atPath: location) {
-            processItem(name, scannedItemURL: URL(fileURLWithPath: location).appendingPathComponent(name))
+            if let item = orphanCandidate(name, in: directory) { collection.append(item) }
         }
     }
 
-    private func processItem(_ scannedItemName: String, scannedItemURL: URL) {
-        let normalizedItemPath = scannedItemURL.standardizedFileURL.path.pearFormat()
-
-        if formattedExclusionList.contains(normalizedItemPath) || normalizedItemPath.contains("dsstore") || normalizedItemPath.contains("daemonnameoridentifierhere") || formattedExclusionList.first(where: { normalizedItemPath.contains($0) }) != nil {
-            return
-        }
-
-        let normalizedItemName = scannedItemName.pearFormat()
-        guard !isUUIDFormatted(normalizedItemName),
+    private func orphanCandidate(_ name: String, in directory: URL) -> URL? {
+        // Avoid asking Foundation to infer the type through an unchecked link.
+        let item = directory.appendingPathComponent(name, isDirectory: false)
+        let normalizedItemPath = item.standardizedFileURL.path.pearFormat()
+        let normalizedItemName = name.pearFormat()
+        guard !formattedExclusionList.contains(normalizedItemPath),
+              !normalizedItemPath.contains("dsstore"),
+              !normalizedItemPath.contains("daemonnameoridentifierhere"),
+              !formattedExclusionList.contains(where: { normalizedItemPath.contains($0) }),
+              !isUUIDFormatted(normalizedItemName),
               !skipReverse.contains(where: { normalizedItemName.contains($0) }),
-              isSupportedFileType(at: scannedItemURL.path),
-              !isRelatedToInstalledApp(scannedItemURL: scannedItemURL),
-        !isExcludedByConditions(normalizedItemPath: normalizedItemPath) else {
+              !isRelatedToInstalledApp(scannedItemURL: item),
+              !isExcludedByConditions(normalizedItemPath: normalizedItemPath),
+              systemData.allowsOrphan(item), isSupportedFileType(at: item.path) else { return nil }
 
-            return
-        }
-
-        collection.append(scannedItemURL)
+        return directory.appendingPathComponent(name)
     }
 
     private func isRelatedToInstalledApp(scannedItemURL: URL) -> Bool {
