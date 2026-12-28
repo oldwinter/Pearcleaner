@@ -4,6 +4,7 @@
 //
 //  Created by Alin Lupascu on 2/6/25.
 //  Modified by oldwinter to verify ownership of app data, groups and reports during uninstall.
+//  Modified by oldwinter to keep shared system data out of matches and restored associations.
 //
 
 import Foundation
@@ -301,7 +302,7 @@ struct AppFileOwnership {
             }
         }
 
-        return matches(url, in: folder, verifiedContainers: verifiedContainers)
+        return matches(url, in: folder, verifiedContainers: verifiedContainers) && !ProtectedSystemData.contains(path)
     }
 }
 
@@ -440,7 +441,9 @@ class AppPathFinder {
 
         // Only return files that actually exist on disk
         // Keep associations in storage so they can be restored if file comes back
-        return storedFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
+        return storedFiles.filter {
+            ProtectedSystemData.allowsOrphan($0.standardizedFileURL) && FileManager.default.fileExists(atPath: $0.path)
+        }
     }
 
     // Check spotlight index for leftovers missed by manual search

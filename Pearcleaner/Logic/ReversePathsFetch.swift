@@ -5,6 +5,7 @@
 //  Created by Alin Lupascu on 3/20/24.
 //  Modified in the maintenance fork: require a complete CLI inventory, verify linked
 //  directories against actual traversal and stop on unreadable search locations.
+//  Modified by oldwinter to share system data protection across both discovery paths.
 //
 
 import Foundation
@@ -214,11 +215,12 @@ class ReversePathsSearcher {
     private func processLocationStreaming(_ location: String, batch: inout [(url: URL, size: Int64, icon: NSImage?)], batchSize: Int) async {
         do {
             let contents = try fileManager.contentsOfDirectory(atPath: location)
+            let directory = URL(fileURLWithPath: location, isDirectory: true)
             for scannedItemName in contents {
                 if shouldStop {
                     return
                 }
-                let scannedItemURL = URL(fileURLWithPath: location).appendingPathComponent(scannedItemName)
+                let scannedItemURL = directory.appendingPathComponent(scannedItemName)
                 await processItemStreaming(scannedItemName, scannedItemURL: scannedItemURL, batch: &batch, batchSize: batchSize)
             }
         } catch {
@@ -227,20 +229,7 @@ class ReversePathsSearcher {
     }
 
     private func processItemStreaming(_ scannedItemName: String, scannedItemURL: URL, batch: inout [(url: URL, size: Int64, icon: NSImage?)], batchSize: Int) async {
-        let normalizedItemPath = scannedItemURL.standardizedFileURL.path.pearFormat()
-
-        if formattedExclusionList.contains(normalizedItemPath) || normalizedItemPath.contains("dsstore") || normalizedItemPath.contains("daemonnameoridentifierhere") || formattedExclusionList.first(where: { normalizedItemPath.contains($0) }) != nil {
-            return
-        }
-
-        let normalizedItemName = scannedItemName.pearFormat()
-        guard !isUUIDFormatted(normalizedItemName),
-              !skipReverse.contains(where: { normalizedItemName.contains($0) }),
-              isSupportedFileType(at: scannedItemURL.path),
-              !isRelatedToInstalledApp(scannedItemURL: scannedItemURL),
-        !isExcludedByConditions(normalizedItemPath: normalizedItemPath) else {
-            return
-        }
+        guard isOrphanCandidate(scannedItemName, at: scannedItemURL) else { return }
 
         // Calculate file details immediately
         let size = totalSizeOnDisk(for: scannedItemURL)
@@ -312,16 +301,19 @@ class ReversePathsSearcher {
     }
 
     private func processLocation(_ location: String) throws {
+        let directory = URL(fileURLWithPath: location, isDirectory: true)
         for name in try fileManager.contentsOfDirectory(atPath: location) {
-            processItem(name, scannedItemURL: URL(fileURLWithPath: location).appendingPathComponent(name))
+            let url = directory.appendingPathComponent(name)
+            if isOrphanCandidate(name, at: url) { collection.append(url) }
         }
     }
 
-    private func processItem(_ scannedItemName: String, scannedItemURL: URL) {
-        let normalizedItemPath = scannedItemURL.standardizedFileURL.path.pearFormat()
+    private func isOrphanCandidate(_ scannedItemName: String, at scannedItemURL: URL) -> Bool {
+        let item = scannedItemURL.standardizedFileURL
+        let normalizedItemPath = item.path.pearFormat()
 
         if formattedExclusionList.contains(normalizedItemPath) || normalizedItemPath.contains("dsstore") || normalizedItemPath.contains("daemonnameoridentifierhere") || formattedExclusionList.first(where: { normalizedItemPath.contains($0) }) != nil {
-            return
+            return false
         }
 
         let normalizedItemName = scannedItemName.pearFormat()
@@ -329,12 +321,10 @@ class ReversePathsSearcher {
               !skipReverse.contains(where: { normalizedItemName.contains($0) }),
               isSupportedFileType(at: scannedItemURL.path),
               !isRelatedToInstalledApp(scannedItemURL: scannedItemURL),
-        !isExcludedByConditions(normalizedItemPath: normalizedItemPath) else {
-
-            return
+              !isExcludedByConditions(normalizedItemPath: normalizedItemPath) else {
+            return false
         }
-
-        collection.append(scannedItemURL)
+        return ProtectedSystemData.allowsOrphan(item)
     }
 
     private func isRelatedToInstalledApp(scannedItemURL: URL) -> Bool {
