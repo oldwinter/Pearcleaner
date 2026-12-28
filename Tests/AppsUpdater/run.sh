@@ -9,11 +9,12 @@ export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work"
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 logic=Pearcleaner/Logic
 tests=Tests/AppsUpdater
+failed=0
 compiler=(/usr/bin/swiftc -j 1 -swift-version 5 -target "$(uname -m)-apple-macosx13.0"
           -enable-bare-slash-regex "$logic/AppsUpdater/VersionComparison.swift")
 
 "${compiler[@]}" "$logic/AppsUpdater/AppcastURL.swift" "$tests/main.swift" -o "$work/versions"
-"$work/versions"
+"$work/versions" || failed=1
 
 # Keep the actual scan, API decoding and tap fallback. The fixture supplies
 # the Cellar root and a local URLSession stand-in. No brew process is created.
@@ -31,4 +32,25 @@ controller="$logic/Brew/HomebrewController.swift"
 } > "$work/Controller.swift"
 "${compiler[@]}" "$logic/Brew/HomebrewPackage.swift" "$work/Controller.swift" \
     "$tests/FormulaChecks.swift" -o "$work/formulae"
-"$work/formulae" "$work"
+"$work/formulae" "$work" || failed=1
+
+# Compile both selection delegates and the callback-to-offer conversion.
+# No updater, user defaults, network or installation backend is linked.
+updater="$logic/AppsUpdater"
+{
+    sed -n '/^enum UpdateSource:/,/^}$/p
+            /^enum UpdateStatus:/,/^}$/p
+            /^struct UpdateableApp:/,/^}$/p' "$updater/Models.swift"
+    sed -n '/^extension SUAppcastItem {/,/^}$/p
+            /^private class SparkleCheckerOperation:/,/^    }$/p
+            /^    private func createUpdate(/,/^    }$/p
+            /^    func allowedChannels(/,/^}$/p' "$updater/SparkleUpdateChecker.swift"
+    echo 'extension FixtureDriver {'
+    sed -n '/^    func showUpdateNotFoundWithError(/,/^    }$/p
+            /^    func bestValidUpdate(/,/^    }$/p' "$updater/SparkleUpdateDriver.swift"
+    echo '}'
+    cat "$tests/SparkleChecks.swift"
+} > "$work/SparkleChecks.swift"
+"${compiler[@]}" "$work/SparkleChecks.swift" -o "$work/sparkle"
+"$work/sparkle" || failed=1
+exit "$failed"

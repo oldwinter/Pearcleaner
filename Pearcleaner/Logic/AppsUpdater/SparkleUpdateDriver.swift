@@ -1,4 +1,4 @@
-// Modified by oldwinter to require a validated appcast before starting Sparkle.
+// Modified by oldwinter to require a validated appcast and recheck the chosen offer in each Sparkle selection.
 //
 //  SparkleUpdateDriver.swift
 //  Pearcleaner
@@ -236,6 +236,8 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
             GlobalConsoleManager.shared.appendOutput("No update available: \(error.localizedDescription)\n", source: CurrentPage.updater.title)
         }
 
+        // Release the waiting operation if the chosen offer disappeared.
+        completionCallback(false, error)
         acknowledgement()
     }
 
@@ -286,14 +288,12 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     }
 
     func bestValidUpdate(in appcast: SUAppcast, for updater: SPUUpdater) -> SUAppcastItem? {
-        // If we have a cached appcast item from the check phase, use it
-        // This ensures consistent version selection between check and install
-        if let cachedItem = cachedAppcastItem {
-            logger.log(.sparkle, "  ✅ Using cached appcast item: \(cachedItem.displayVersionString) (build: \(cachedItem.versionString))")
-            logger.log(.sparkle, "     Skipping re-validation - item was already validated during check phase")
-            return cachedItem
-        }
-
-        return SUAppcastItem.empty()
+        // Resolve the previously chosen offer against the current feed.
+        // Sparkle must be free to filter it out or choose a matching delta.
+        guard let cachedAppcastItem, let item = appcast.items.first(where: {
+            !$0.isDeltaUpdate && !$0.isInformationOnlyUpdate &&
+            (includePreReleases || !$0.isPreRelease) && $0.matchesOffer(cachedAppcastItem)
+        }) else { return SUAppcastItem.empty() }
+        return item
     }
 }
