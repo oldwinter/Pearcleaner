@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: share upgrade and pin state across rows for the same installation.
+// Modified in this fork: coordinate row actions with pending pin and upgrade commands by installation.
 
 import SwiftUI
 import AlinFoundation
@@ -580,21 +580,14 @@ struct SearchResultRowView: View {
         // Pin button (formulae only, and only if installed)
         if !isCask && isAlreadyInstalled {
             Button {
-                let id = result.id
-                Task { @MainActor in
-                    do {
-                        try await brewManager.setPinned(!isPinned, for: id)
-                    } catch {
-                        printOS("Failed to toggle pin for \(id.fullName): \(error)")
-                    }
-                }
+                brewManager.startPinChange(!isPinned, for: result.id)
             } label: {
                 Image(systemName: isPinned ? "pin.fill" : "pin")
                     .font(.system(size: 14))
                     .foregroundStyle(isPinned ? .orange : ThemeColors.shared(for: colorScheme).secondaryText)
             }
             .buttonStyle(.plain)
-            .disabled(brewManager.upgrades.inProgress.contains(result.id))
+            .disabled(brewManager.upgrades.isBusy(result.id))
             .help(isPinned ? "Unpin version" : "Pin version")
         }
 
@@ -699,6 +692,7 @@ struct SearchResultRowView: View {
 
             // Install/Uninstall/Update action buttons
             actionButtons
+                .disabled(brewManager.upgrades.isBusy(result.id))
 
             // Tap indicator, Pin and Info buttons
             secondaryActionButtons
@@ -2581,7 +2575,7 @@ struct InstalledCategoryView: View {
                     .help("Sort by \(sortOption.rawValue)")
 
                     // Show "Update All" button if provided
-                    if let onUpdateAll, packages.contains(where: { !brewManager.upgrades.inProgress.contains($0.id) }) {
+                    if let onUpdateAll, packages.contains(where: { !brewManager.upgrades.isBusy($0.id) }) {
                         Button {
                             onUpdateAll()
                         } label: {

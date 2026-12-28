@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: share upgrades, pin state and refresh ordering by package identity.
+// Modified in this fork: merge pin writes separately from version checks and publish scanned categories together.
 
 import Foundation
 import AlinFoundation
@@ -86,39 +86,68 @@ class HomebrewManager: ObservableObject {
     }
 
     func setPinned(_ pinned: Bool, for id: HomebrewPackageID) async throws {
-        guard !id.isCask, installedPackage(for: id) != nil else { return }
+        try await startPinChange(pinned, for: id)?.value
+    }
+
+    // Reserve the row before returning from the button action. Update All can
+    // run in the same turn, before the task starts or SwiftUI redraws.
+    @discardableResult
+    func startPinChange(_ pinned: Bool, for id: HomebrewPackageID) -> Task<Void, Error>? {
+        guard !id.isCask, installedPackage(for: id) != nil,
+              upgrades.startCommand(id, upgrading: false) else { return nil }
+        return Task {
+            defer { upgrades.endCommand(id) }
+            do {
+                try await writePin(pinned, for: id)
+            } catch {
+                printOS("Failed to toggle pin for \(id.fullName): \(error)")
+                throw error
+            }
+        }
+    }
+
+    // Manual changes and temporary unpin/restore share the same disk merge policy.
+    private func writePin(_ pinned: Bool, for id: HomebrewPackageID) async throws {
+        try upgrades.checkInstallation(id)
         if pinned {
             try await HomebrewController.shared.pinPackage(name: id.fullName)
         } else {
             try await HomebrewController.shared.unpinPackage(name: id.fullName)
         }
 
-        // The list can be reordered or the formula removed while brew runs.
-        if let index = installedFormulae.firstIndex(where: { $0.id == id }) {
-            installedFormulae[index].isPinned = pinned
-        }
+        // A removal followed by a reinstall can reuse the same package ID.
+        try upgrades.checkInstallation(id)
+        guard let index = installedFormulae.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
+        refreshes.recordPin(pinned, for: id)
+        installedFormulae[index].isPinned = pinned
     }
 
     func upgradePackage(_ id: HomebrewPackageID, temporarilyUnpin: Bool = false) async throws {
-        let wasPinned = temporarilyUnpin && !id.isCask && installedPackage(for: id)?.isPinned == true
+        guard let package = installedPackage(for: id), upgrades.startCommand(id, upgrading: true) else {
+            throw CancellationError()
+        }
+        defer { upgrades.endCommand(id) }
+        let wasPinned = temporarilyUnpin && !id.isCask && package.isPinned
         if wasPinned {
-            try await setPinned(false, for: id)
+            try await writePin(false, for: id)
         }
 
         do {
             try await HomebrewController.shared.upgradePackage(id)
         } catch {
-            if wasPinned { try? await setPinned(true, for: id) }
+            if wasPinned { try? await writePin(true, for: id) }
             throw error
         }
 
+        try upgrades.checkInstallation(id)
         // Commit the upgrade before re-pinning or starting another version check.
         // A later full scan can supersede the targeted check while it is pending.
         clearOutdatedStatus(for: id)
         if wasPinned {
             do {
-                try await setPinned(true, for: id)
+                try await writePin(true, for: id)
             } catch {
+                try upgrades.checkInstallation(id)
                 printOS("Updated \(id.fullName) but could not restore its pin: \(error)")
             }
         }
@@ -131,6 +160,7 @@ class HomebrewManager: ObservableObject {
     }
 
     func removeInstalledPackage(_ id: HomebrewPackageID) {
+        upgrades.removed(id)
         if id.isCask {
             installedCasks.removeAll { $0.id == id }
         } else {
@@ -189,6 +219,7 @@ class HomebrewManager: ObservableObject {
 
         refreshes.beginCheck(scan, targets: targets)
         let currentFormulae = formulae.filter { refreshes.owns($0.id, scan: scan) }
+            .map { refreshes.applyingPin(to: $0, scan: scan) }
         let currentCasks = casks.filter { refreshes.owns($0.id, scan: scan) }
         if needsFormulae {
             installedFormulae = replacingPackages(in: installedFormulae, with: currentFormulae, scan: scan)
@@ -197,9 +228,10 @@ class HomebrewManager: ObservableObject {
             installedCasks = replacingPackages(in: installedCasks, with: currentCasks, scan: scan)
         }
 
+        // Publish the accepted disk snapshot before the network check can suspend.
+        updateInstalledCategories()
         if targets == nil {
             hasLoadedInstalledPackages = true
-            updateInstalledCategories()
             // Keep the initial list responsive while the version check runs.
             Task {
                 await checkVersions(formulae: currentFormulae, casks: currentCasks, scan: scan)
@@ -213,8 +245,13 @@ class HomebrewManager: ObservableObject {
     }
 
     private func replacingPackages(in installed: [InstalledPackage], with refreshed: [InstalledPackage], scan: Int) -> [InstalledPackage] {
-        let retained = installed.filter { !refreshes.owns($0.id, scan: scan) }
-        return (retained + refreshed).sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
+        let combined = installed.filter { !refreshes.owns($0.id, scan: scan) } + refreshed
+        let current = Set(combined.map(\.id))
+        for package in installed where !current.contains(package.id) {
+            upgrades.removed(package.id)
+            outdatedPackagesMap[package.id] = nil
+        }
+        return combined.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
     }
 
     private func checkVersions(formulae: [InstalledPackage], casks: [InstalledPackage], scan: Int) async {

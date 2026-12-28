@@ -5,7 +5,7 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
-// Modified in this fork: track package identity, upgrades and refresh order by kind, name and tap.
+// Modified in this fork: coordinate scans, pin changes and upgrades by kind, name and tap.
 
 import Foundation
 
@@ -320,6 +320,7 @@ struct HomebrewRefreshState {
     private var sequence = 0
     private var lastFull = 0
     private var lastTargeted: [HomebrewPackageID: Int] = [:]
+    private var pinWrites: [HomebrewPackageID: (through: Int, pinned: Bool)] = [:]
 
     var isLoadingPackages: Bool { !active.isEmpty }
     var isLoadingOutdated: Bool { active.values.contains(.checking) }
@@ -350,8 +351,24 @@ struct HomebrewRefreshState {
         lastTargeted[id] = sequence
     }
 
+    // A pin command supersedes only the pin bit of snapshots already being read.
+    // A scan started after the command must accept external changes again.
+    mutating func recordPin(_ pinned: Bool, for id: HomebrewPackageID) {
+        if active.values.contains(.scanning) {
+            pinWrites[id] = (sequence, pinned)
+        }
+    }
+
+    func applyingPin(to package: InstalledPackage, scan: Int) -> InstalledPackage {
+        guard let write = pinWrites[package.id], scan <= write.through else { return package }
+        var updated = package
+        updated.isPinned = write.pinned
+        return updated
+    }
+
     mutating func finish(_ scan: Int) {
         active[scan] = nil
+        if !active.values.contains(.scanning) { pinWrites.removeAll() }
     }
 
     func owns(_ id: HomebrewPackageID, scan: Int) -> Bool {
@@ -373,6 +390,32 @@ struct HomebrewRefreshState {
 
 struct HomebrewUpgradeState {
     private(set) var inProgress = Set<HomebrewPackageID>()
+    private enum Command { case running, removed }
+    private var commands: [HomebrewPackageID: Command] = [:]
+
+    func isBusy(_ id: HomebrewPackageID) -> Bool {
+        inProgress.contains(id) || commands[id] != nil
+    }
+
+    // The list reserves upgrades (including queued batch members) synchronously.
+    // Only the upgrade itself may start a command under that reservation.
+    mutating func startCommand(_ id: HomebrewPackageID, upgrading: Bool) -> Bool {
+        guard commands[id] == nil, upgrading || !inProgress.contains(id) else { return false }
+        commands[id] = .running
+        return true
+    }
+
+    mutating func endCommand(_ id: HomebrewPackageID) {
+        commands[id] = nil
+    }
+
+    mutating func removed(_ id: HomebrewPackageID) {
+        if isBusy(id) { commands[id] = .removed }
+    }
+
+    func checkInstallation(_ id: HomebrewPackageID) throws {
+        guard commands[id] == .running else { throw CancellationError() }
+    }
 
     /// Claim the entire selection in order before the first upgrade can suspend.
     /// A stale row or an overlapping batch cannot claim an installation twice.
@@ -380,11 +423,12 @@ struct HomebrewUpgradeState {
         _ selection: [HomebrewPackageID],
         outdated: [HomebrewPackageID: OutdatedVersionInfo]
     ) -> [HomebrewPackageID] {
-        selection.filter { outdated[$0] != nil && inProgress.insert($0).inserted }
+        selection.filter { outdated[$0] != nil && commands[$0] == nil && inProgress.insert($0).inserted }
     }
 
     mutating func finish(_ id: HomebrewPackageID) {
         inProgress.remove(id)
+        if commands[id] == .removed { commands[id] = nil }
     }
 }
 
