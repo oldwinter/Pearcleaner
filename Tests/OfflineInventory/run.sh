@@ -14,8 +14,10 @@ mkdir "$HOME" "$TMPDIR"
     echo 'import Foundation'
     sed -n '/^extension String {$/,/^}/p; /^func createOptimalChunks</,/^}/p;
         /^func getSortedApps(/,/^}/p' Pearcleaner/Logic/Logic.swift
-    sed -n '/^\/\/ MARK: - Helper Functions/,/^\/\/ MARK: - Update Source Detection Helpers/p;
-        /^extension Array {/,/^}/p; /^class AppInfoFetcher {/,/^}/p' Pearcleaner/Logic/AppInfoFetch.swift
+    sed -n '/^\/\/ MARK: - Helper Functions/,/^    \/\/\/ Fetch app icon/p' Pearcleaner/Logic/AppInfoFetch.swift
+    echo '}'
+    sed -n '/^extension Array {/,/^}/p; /^class AppInfoFetcher {/,/^}/p;
+        /^class SteamAppInfoFetcher {/,/^}/p' Pearcleaner/Logic/AppInfoFetch.swift
     sed -n '/^enum Arch {/,/^}/p' Pearcleaner/Logic/AppState.swift
     sed -n '/^struct AppInfo: /,/^}/p; /^struct AppInfoMini {/,/^}/p;
         /^extension AppInfo {/,/^    }/p' Pearcleaner/Logic/AppState.swift |
@@ -29,5 +31,6 @@ mkdir "$HOME" "$TMPDIR"
 } > "$build/Inventory.swift"
 
 swiftc -j 1 -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
-    -module-cache-path "$build/cache" "$build/Inventory.swift" Tests/OfflineInventory/*.swift -o "$build/check"
+    -module-cache-path "${PEAR_INVENTORY_MODULE_CACHE:-$build/cache}" "$build/Inventory.swift" \
+    Pearcleaner/Logic/AppsUpdater/VersionComparison.swift Tests/OfflineInventory/*.swift -o "$build/check"
 "$build/check" "$HOME"

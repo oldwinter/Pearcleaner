@@ -239,16 +239,21 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                 group.enter()
                 queue.async {
                     autoreleasepool {
+                        var loaded: [AppInfo] = []
                         let chunkMiniInfos: [AppInfoMini] = chunk.compactMap { appURL in
                             autoreleasepool {
                                 let metadata = metadataDictionary[appURL.path]
                                 if let mini = MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: metadata ?? [:], atPath: appURL) {
                                     return mini
                                 }
-                                // Preserve legacy discovery of wrappers and Steam launchers
-                                // when Spotlight returned no item for this path.
-                                guard metadata == nil else { return nil }
-                                return AppInfoFetcher.getAppInfo(atPath: appURL)?.toMini()
+                                // A wrapper can have an identifiable payload without a
+                                // WrappedBundle link. Keep name-only Steam lookup limited
+                                // to the original no-item fallback.
+                                guard metadata == nil || AppInfoFetcher.isDirectoryWrapped(path: appURL) else { return nil }
+                                if let full = AppInfoFetcher.getAppInfo(atPath: appURL) {
+                                    loaded.append(full)
+                                }
+                                return nil
                             }
                         }
 
@@ -257,7 +262,9 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                         }
 
                         // Stream to UI as each chunk completes
-                        let currentBatch = chunkMiniInfos.map { $0.toAppInfo() }
+                        // Already complete records must not lose their wrapper or Steam
+                        // flags to a second inspection of the launcher path.
+                        let currentBatch = chunkMiniInfos.map { $0.toAppInfo() } + loaded
                         Task { @MainActor in
                             AppState.shared.sortedApps.append(contentsOf: currentBatch)
                             // Sort after each addition to maintain alphabetical order

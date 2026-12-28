@@ -49,16 +49,12 @@ typealias NSImage = String
 func printOS(_ message: String) {}
 func getEntitlements(for path: String) -> [String]? { nil }
 func getTeamIdentifier(for path: String) -> String? { nil }
-func getCaskInfo(for name: String, appPath: URL, bundleId: String) -> (caskName: String, autoUpdates: Bool)? { nil }
-enum SteamAppInfoFetcher {
-    static func checkForSteamGame(launcherPath: URL) -> AppInfo? { nil }
+func getCaskInfo(for name: String, appPath: URL, bundleId: String) -> (caskName: String, autoUpdates: Bool)? {
+    bundleId == "org.example.cask" ? ("fixture", false) : nil
 }
-enum AppInfoUtils {
+extension AppInfoUtils {
     static func fetchAppIcon(for path: URL, wrapped: Bool, md: Bool = false) -> NSImage? { nil }
-    static func isWebApp(bundle: Bundle?) -> Bool { false }
-    static func isWebApp(appPath: URL) -> Bool { false }
 }
-enum AppCategoryDetector {
-    static func checkForSparkle(bundle: Bundle?, infoDict: [String: Any]?) -> Bool { false }
-    static func checkForAppStore(bundle: Bundle?, path: URL, wrapped: Bool) -> Bool { false }
+extension String {
+    func capitalizingFirstLetter() -> String { prefix(1).uppercased() + dropFirst() }
 }
