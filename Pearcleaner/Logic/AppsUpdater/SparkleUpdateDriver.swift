@@ -1,4 +1,4 @@
-// Modified by oldwinter to require a validated appcast and recheck the chosen offer in each Sparkle selection.
+// Modified by oldwinter to recheck the chosen download in Sparkle selections and resumed callbacks.
 //
 //  SparkleUpdateDriver.swift
 //  Pearcleaner
@@ -109,6 +109,14 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     func showUpdateFound(with appcastItem: SUAppcastItem,
                         state: SPUUserUpdateState,
                         reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        // A resumed update can bypass selection. Sparkle silently dismisses
+        // an install reply for an information-only item, leaving our queue waiting.
+        guard appcastItem.hasValidDownload else {
+            reply(.dismiss)
+            completionCallback(false, URLError(.resourceUnavailable))
+            return
+        }
+
         logger.log(.sparkle, "  ✓ Update found: \(appcastItem.displayVersionString) (build \(appcastItem.versionString))")
         if let fileURL = appcastItem.fileURL {
             logger.log(.sparkle, "  Download URL: \(fileURL.absoluteString)")
@@ -291,7 +299,7 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
         // Resolve the previously chosen offer against the current feed.
         // Sparkle must be free to filter it out or choose a matching delta.
         guard let cachedAppcastItem, let item = appcast.items.first(where: {
-            !$0.isDeltaUpdate && !$0.isInformationOnlyUpdate &&
+            !$0.isDeltaUpdate && $0.hasValidDownload &&
             (includePreReleases || !$0.isPreRelease) && $0.matchesOffer(cachedAppcastItem)
         }) else { return SUAppcastItem.empty() }
         return item

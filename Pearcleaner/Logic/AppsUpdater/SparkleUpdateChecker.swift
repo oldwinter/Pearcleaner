@@ -1,4 +1,4 @@
-// Modified by oldwinter to validate feeds and evaluate each filtered third-party appcast independently.
+// Modified by oldwinter to validate feeds and select downloadable releases from each filtered appcast.
 //
 //  SparkleUpdateChecker.swift
 //  Pearcleaner
@@ -12,6 +12,15 @@ import Foundation
 import Sparkle
 
 extension SUAppcastItem {
+    /// Pearcleaner offers an install action for every result. A missing OS
+    /// requirement is fine, but an explicit one must be numeric. Sparkle
+    /// still decides which OS versions to include, including diagnostics.
+    var hasValidDownload: Bool {
+        guard !isInformationOnlyUpdate, fileURL != nil else { return false }
+        guard let minimumSystemVersion else { return true }
+        return minimumSystemVersion.wholeMatch(of: #/[0-9]+(?:\.[0-9]+)*/#) != nil
+    }
+
     var isPreRelease: Bool {
         if let channel, channel.lowercased() != "release" { return true }
         return isPreReleaseVersion(displayVersionString)
@@ -196,7 +205,7 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
     private func createUpdate(from callback: SUAppcastItem, includePreReleases: Bool) -> UpdateableApp? {
         // Sparkle may pick a delta for a selected release. Keep the parent
         // for display and for matching a top-level item during installation.
-        guard let appcastItem = selections.first(where: { item in
+        guard callback.hasValidDownload, let appcastItem = selections.first(where: { item in
             if !callback.isDeltaUpdate { return item.matchesOffer(callback) }
             return item.displayVersionString == callback.displayVersionString &&
                 item.versionString == callback.versionString &&
@@ -466,7 +475,8 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
         var best: SUAppcastItem?
         var bestVersion = Version(versionNumber: appInfo.appVersion, buildNumber: appInfo.appBuildNumber)
         for item in appcast.items {
-            guard !item.isDeltaUpdate, includePreReleases || !item.isPreRelease else { continue }
+            guard !item.isDeltaUpdate, item.hasValidDownload,
+                  includePreReleases || !item.isPreRelease else { continue }
             let candidate = Version(versionNumber: item.displayVersionString, buildNumber: item.versionString)
             guard candidate > bestVersion else { continue }
 

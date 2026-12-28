@@ -83,13 +83,17 @@ struct FormulaChecks {
         check(byID[cask.id] == nil && byID[tapCask.id] == nil, "treated a cask as a formula")
         check(!results.contains { $0.id.name == "pearcleaner" }, "self-update")
 
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("var/homebrew/pinned/openssh"),
-                                                withIntermediateDirectories: true)
+        let pins = root.appendingPathComponent("var/homebrew/pinned")
+        try FileManager.default.createDirectory(at: pins, withIntermediateDirectories: true)
         for (name, versions) in [("openssh", ["9.9p2", "10.0p9", "10.0p10_1"]),
                                  ("ca-certificates", ["2024-02-29_9", "2024-02-29_10"])] {
             for version in versions {
                 try FileManager.default.createDirectory(at: root.appendingPathComponent("Cellar/\(name)/\(version)"),
                                                         withIntermediateDirectories: true)
+            }
+            if name == "openssh", let latest = versions.last {
+                try FileManager.default.createSymbolicLink(at: pins.appendingPathComponent(name),
+                    withDestinationURL: root.appendingPathComponent("Cellar/\(name)/\(latest)"))
             }
             let scanned = await controller.getFormulaNameDescVersionPin(name: name)
             check(scanned?.3 == versions.last, "wrong installed \(name) version: \(scanned?.3 ?? "none")")

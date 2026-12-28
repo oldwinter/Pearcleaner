@@ -25,6 +25,7 @@ controller="$logic/Brew/HomebrewController.swift"
             /^struct PkgVersion[ :]/,/^}/p' "$controller"
     echo 'extension FixtureController {'
     sed -n '/^    func getFormulaNameDescVersionPin(/,/^    }$/p
+            /^    func isPinned(_ package: HomebrewPackageID) -> Bool {$/,/^    }$/p
             /^    func getOutdatedPackagesHybrid(/,/^    }$/p
             /^    private func checkCorePackagesViaAPI(/,/^    }$/p
             /^    private func checkTapPackagesManually(/,/^    }$/p' "$controller"
@@ -42,11 +43,16 @@ updater="$logic/AppsUpdater"
             /^enum UpdateStatus:/,/^}$/p
             /^struct UpdateableApp:/,/^}$/p' "$updater/Models.swift"
     sed -n '/^extension SUAppcastItem {/,/^}$/p
+            /^private enum SparkleUpdateResult {/,/^}$/p
             /^private class SparkleCheckerOperation:/,/^    }$/p
+            /^    private func finish(/,/^    }$/p
             /^    private func createUpdate(/,/^    }$/p
+            /^    func showUpdateFound(/,/^    }$/p
+            /^    private func processResult(/,/^    }$/p
             /^    func allowedChannels(/,/^}$/p' "$updater/SparkleUpdateChecker.swift"
     echo 'extension FixtureDriver {'
-    sed -n '/^    func showUpdateNotFoundWithError(/,/^    }$/p
+    sed -n '/^    func showUpdateFound(/,/^    }$/p
+            /^    func showUpdateNotFoundWithError(/,/^    }$/p
             /^    func bestValidUpdate(/,/^    }$/p' "$updater/SparkleUpdateDriver.swift"
     echo '}'
     cat "$tests/SparkleChecks.swift"
