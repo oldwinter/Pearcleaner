@@ -11,8 +11,10 @@
 // Modified by oldwinter to synchronize app offers, stop queued upgrades and report incomplete refreshes.
 // Modified by oldwinter to announce initial pins and separate stale queue entries from active cancellation.
 // Modified by oldwinter to stop a cancelled Browse refresh without discarding pin support.
+// Modified by oldwinter to share installation reservations and successful upgrades with Apps Updater.
 
 import Foundation
+import Combine
 import AlinFoundation
 
 enum InstalledCategory: String, CaseIterable {
@@ -41,13 +43,36 @@ enum AvailableCategory: String, CaseIterable {
     }
 }
 
+// Both pages use the same prefix. Share operations, not their scan results.
+@MainActor
+final class HomebrewOperations: ObservableObject {
+    static let shared = HomebrewOperations()
+    @Published var upgrades = HomebrewUpgradeState()
+    let upgraded = PassthroughSubject<HomebrewPackageID, Never>()
+}
+
 @MainActor
 class HomebrewManager: ObservableObject {
     // Lightweight models for Browse tab Installed section (fast streaming)
     @Published var installedFormulae: [InstalledPackage] = []
     @Published var installedCasks: [InstalledPackage] = []
     @Published private(set) var outdatedPackagesMap: [HomebrewPackageID: OutdatedVersionInfo] = [:]
-    @Published var upgrades = HomebrewUpgradeState()
+    private let operations = HomebrewOperations.shared
+    private var observations = Set<AnyCancellable>()
+    var upgrades: HomebrewUpgradeState {
+        get { operations.upgrades }
+        set { operations.upgrades = newValue }
+    }
+
+    init() {
+        operations.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }.store(in: &observations)
+        operations.upgraded.sink { [weak self] id in
+            self?.clearOutdatedStatus(for: id)
+        }.store(in: &observations)
+    }
+
     @Published private var refreshes = HomebrewRefreshState()
     var isLoadingPackages: Bool { refreshes.isLoadingPackages }
     var isLoadingOutdated: Bool { refreshes.isLoadingOutdated }
@@ -226,7 +251,7 @@ class HomebrewManager: ObservableObject {
         try upgrades.checkInstallation(id)
         // Commit the upgrade before re-pinning or starting another version check.
         // A later full scan can supersede the targeted check while it is pending.
-        if upgradeError == nil { clearOutdatedStatus(for: id) }
+        if upgradeError == nil { operations.upgraded.send(id) }
         // Even an interrupted unpin may already have removed the link.
         if package.isPinned && installedPackage(for: id)?.isPinned == false {
             do {

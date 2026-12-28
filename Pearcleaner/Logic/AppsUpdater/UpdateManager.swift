@@ -10,8 +10,10 @@
 // Modified by oldwinter to retire pinned offers across app update lists and queues.
 // Modified by oldwinter to retry failed commands, honor Stop and recheck adopted apps.
 // Modified by oldwinter to reserve the Homebrew queue and count only the batch's own rows.
+// Modified by oldwinter to honor Brew reservations across page changes and refreshes.
 
 import Foundation
+import Combine
 import SwiftUI
 import AlinFoundation
 
@@ -27,6 +29,8 @@ class UpdateManager: ObservableObject {
     @Published var currentScanTask: Task<Void, Never>?
 
     // Batch update tracking
+    private let brewOperations = HomebrewOperations.shared
+    private var brewObservations = Set<AnyCancellable>()
     @Published private var batchIDs: [UpdateSource: Set<UUID>] = [:]
     @Published private var updatingHomebrewSource = false
     var isUpdatingAll: Bool { !batchIDs.isEmpty }
@@ -87,6 +91,13 @@ class UpdateManager: ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(homebrewPinsChanged), name: .homebrewPinsChanged, object: nil
         )
+        brewOperations.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }.store(in: &brewObservations)
+        brewOperations.upgraded.sink { [weak self] package in
+            // A refresh can replace the row UUID while the command is running.
+            self?.updatesBySource[.homebrew]?.removeAll { $0.homebrewPackageID == package }
+        }.store(in: &brewObservations)
     }
 
     /// Migrate old individual settings to new consolidated structs (one-time migration)
@@ -172,8 +183,9 @@ class UpdateManager: ObservableObject {
 
     func canStartUpdate(_ app: UpdateableApp) -> Bool {
         guard app.source == .homebrew else { return app.canStartUpdate }
+        guard let package = app.homebrewPackageID else { return false }
         return !updatingHomebrewSource && batchIDs[.homebrew] == nil &&
-            app.homebrewPackageID != nil && app.canStartUpdate
+            !brewOperations.upgrades.isBusy(package) && app.canStartUpdate
     }
 
     // A single Brew command owns its source. Other sources can still form a batch.
@@ -756,10 +768,14 @@ class UpdateManager: ObservableObject {
 
     func updateApp(_ app: UpdateableApp) async {
         if app.source == .homebrew {
-            guard canStartUpdate(app) else { return }
+            guard canStartUpdate(app), let package = app.homebrewPackageID,
+                  brewOperations.upgrades.beginAppUpdates([package]) else { return }
+            defer { brewOperations.upgrades.endAppUpdates([package]) }
             updatingHomebrewSource = true
+            defer { updatingHomebrewSource = false }
+            try? await runUpdate(app)
+            return
         }
-        defer { if app.source == .homebrew { updatingHomebrewSource = false } }
         try? await runUpdate(app)
     }
 
@@ -778,6 +794,7 @@ class UpdateManager: ObservableObject {
                 guard var apps = updatesBySource[.homebrew],
                       let index = apps.firstIndex(where: { $0.id == app.id && $0.homebrewPackageID == package }),
                       apps[index].canStartUpdate else { return }
+                try brewOperations.upgrades.checkInstallation(package)
                 apps[index].status = .downloading
                 updatesBySource[.homebrew] = apps
                 GlobalConsoleManager.shared.appendOutput("Starting Homebrew update for \(app.appInfo.appName) (\(package.kindFlag) \(package.fullName))...\n", source: CurrentPage.updater.title)
@@ -785,11 +802,13 @@ class UpdateManager: ObservableObject {
                 // Perform upgrade
                 do {
                     try await HomebrewController.shared.upgradePackage(package)
+                    try brewOperations.upgrades.checkInstallation(package)
 
                     GlobalConsoleManager.shared.appendOutput("✓ Successfully updated \(app.appInfo.appName) to version \(app.availableVersion ?? "unknown")\n", source: CurrentPage.updater.title)
 
                     // Only remove from list if upgrade succeeded
                     updatesBySource[.homebrew]?.removeAll { $0.id == app.id }
+                    brewOperations.upgraded.send(package)
 
                     if package.isCask {
                         await refreshApps(updatedApp: app.appInfo)
@@ -1020,6 +1039,9 @@ class UpdateManager: ObservableObject {
         // Only update apps that are selected for update
         let selectedApps = apps.filter(\.isEligibleForBatchUpdate)
         guard !selectedApps.isEmpty else { return }
+        let packages = Set(selectedApps.compactMap(\.homebrewPackageID))
+        guard packages.isEmpty || brewOperations.upgrades.beginAppUpdates(packages) else { return }
+        defer { if !packages.isEmpty { brewOperations.upgrades.endAppUpdates(packages) } }
         if source == .homebrew { updatingHomebrewSource = true }
         defer { if source == .homebrew { updatingHomebrewSource = false } }
 
@@ -1039,6 +1061,9 @@ class UpdateManager: ObservableObject {
         let queues = availableUpdates.mapValues { $0.filter(\.isEligibleForBatchUpdate) }
             .filter { !$0.value.isEmpty }
         guard !queues.isEmpty else { return }
+        let packages = Set(queues[.homebrew, default: []].compactMap(\.homebrewPackageID))
+        guard packages.isEmpty || brewOperations.upgrades.beginAppUpdates(packages) else { return }
+        defer { if !packages.isEmpty { brewOperations.upgrades.endAppUpdates(packages) } }
         batchIDs = queues.mapValues { Set($0.map(\.id)) }
         defer { batchIDs = [:] }
 

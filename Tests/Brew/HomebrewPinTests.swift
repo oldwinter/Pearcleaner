@@ -3,6 +3,8 @@
 // Modified by oldwinter to exercise app update selection, cancellation and forced removal.
 // Modified by oldwinter to cover retries, cached results, unhide and Stop during a pin change.
 // Modified by oldwinter to cover overlapping queue actions, refresh cancellation and uninstall warnings.
+// Modified by oldwinter to drive both pages against the same suspended child processes.
+import Combine
 import Foundation
 
 let home = ProcessInfo.processInfo.environment["HOME"]!
@@ -17,7 +19,7 @@ struct UserDefaults {
     static let standard = Self()
     func object(forKey key: String) -> Any? { false }
 }
-@MainActor class UpdaterFixture {
+@MainActor class UpdaterFixture: ObservableObject {
     var updatesBySource: [UpdateSource: [UpdateableApp]] = [:]
     var hiddenUpdates: [UpdateableApp] = []
     var scanningSources: Set<UpdateSource> = []
@@ -102,6 +104,13 @@ struct HomebrewPinTests {
         try (commands() + line).write(toFile: "commands", atomically: true, encoding: .utf8)
         let isCask = args.contains("--cask")
         let marker = isCask ? caskPin : formulaPin
+        // Hold only the first invocation. A duplicate reaches this executable
+        // and records its arguments while the original child is still running.
+        let gate = "gate-\(args[0])"
+        if isCask && files.fileExists(atPath: gate) {
+            try files.moveItem(atPath: gate, toPath: gate + "-active")
+            while files.fileExists(atPath: gate + "-active") { usleep(5_000) }
+        }
         if files.fileExists(atPath: "noop-\(args[0])") { return }
         if args.contains("--zap"), files.fileExists(atPath: marker) {
             // The native command can drop the pin *before* the failing removal.
@@ -256,6 +265,107 @@ struct HomebrewPinTests {
         }
     }
 
+    static func checkCrossPage(_ app: AppInfo, _ offer: UpdateableApp, expect: (Bool, String) -> Void) async throws {
+        let updater = UpdateManager()
+        updater.observePins()
+        let manager = HomebrewManager()
+        manager.brewVersion = "5.1.12"
+        let brew = HomebrewController.shared
+        let upgrade = "upgrade --cask vendor/apps/sample\n"
+        let prefix = "unpin --cask vendor/apps/sample\n" + upgrade
+        func hold(_ name: String) throws {
+            try Data().write(to: URL(fileURLWithPath: "gate-" + name))
+        }
+        func waitForChild(_ name: String) async throws {
+            for _ in 0..<400 {
+                if files.fileExists(atPath: "gate-\(name)-active") { return }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            fatalError("Missing child \(name): \(commands())")
+        }
+        func rescan() async {
+            let apps = await HomebrewUpdateChecker.checkForUpdates(apps: [app], includeFormulae: false)
+            await updater.publish(.homebrew, apps)
+        }
+
+        try files.createSymbolicLink(atPath: formulaPin, withDestinationPath: "../../../Cellar/sample/1")
+        try files.createSymbolicLink(atPath: caskPin, withDestinationPath: "../../../Caskroom/sample/1,42")
+        await manager.refreshSpecificPackages([formula, cask])
+        try hold("upgrade")
+        try hold("pin")
+        var updaterNotified = false
+        let appObservation = updater.objectWillChange.sink { updaterNotified = true }
+        defer { appObservation.cancel() }
+        precondition(manager.upgrades.begin([cask], outdated: manager.outdatedPackagesMap) == [cask])
+        expect(updaterNotified, "Brew reservation notifies the Updater before a command starts")
+        let installed = Task {
+            defer { manager.upgrades.finish(cask) }
+            try await manager.upgradePackage(cask, temporarilyUnpin: true)
+        }
+        try await waitForChild("upgrade")
+        precondition(commands() == prefix && !brew.isPinned(cask) && brew.isPinned(formula))
+        await rescan()
+        expect(updater.toolbarDisabled() && updater.detailDisabled(offer) && updater.totalUpdateCount == 0,
+               "Brew reservation survives a scan during temporary unpin")
+        await updater.updateSelectedApps()
+        expect(commands() == prefix, "Brew to Updater \(commands().debugDescription)")
+        brew.cancelOperation()
+        try await waitForChild("pin")
+        try files.removeItem(atPath: "gate-upgrade-active")
+        await rescan()
+        await updater.updateAll(source: .homebrew)
+        expect(commands() == prefix + "pin --cask vendor/apps/sample\n" && updater.toolbarDisabled(),
+               "Stop holds reservation through pin restore \(commands().debugDescription)")
+        try files.removeItem(atPath: "gate-pin-active")
+        do { try await installed.value; preconditionFailure("Cancelled upgrade reported success") }
+        catch is CancellationError {}
+        expect(brew.isPinned(cask) && brew.isPinned(formula) && !manager.upgrades.isBusy(cask) &&
+               updater.totalUpdateCount == 0 && manager.outdatedPackagesMap[cask] != nil, "Stop restores and releases")
+
+        try files.removeItem(atPath: "commands")
+        try files.removeItem(atPath: caskPin)
+        await manager.refreshSpecificPackages([cask])
+        await rescan()
+        try hold("upgrade")
+        let active = updater.updatesBySource[.homebrew]!.first!
+        var brewNotified = false
+        let brewObservation = manager.objectWillChange.sink { brewNotified = true }
+        defer { brewObservation.cancel() }
+        let single = Task { await updater.updateApp(active) }
+        try await waitForChild("upgrade")
+        expect(brewNotified && manager.upgrades.inProgress.contains(cask), "Updater reservation notifies Brew rows")
+        await manager.refreshSpecificPackages([cask])
+        expect(manager.upgrades.isBusy(cask) && !manager.canUpgradeInBatch(cask) &&
+               !manager.upgrades.isBusy(formula), "Updater disables both Brew lists after refresh, only for its target")
+        let duplicate = manager.startBatchUpgrade([formula, cask])
+        _ = await duplicate?.value
+        expect(duplicate == nil && commands() == upgrade, "Updater to Brew \(commands().debugDescription)")
+        brew.cancelOperation()
+        await single.value
+        try files.removeItem(atPath: "gate-upgrade-active")
+        expect(manager.canUpgradeInBatch(cask) && updater.totalUpdateCount == 1 && !updater.detailDisabled(active),
+               "Updater Stop releases both pages")
+
+        try files.removeItem(atPath: "commands")
+        try Data().write(to: URL(fileURLWithPath: "reject-upgrade"))
+        await updater.updateSelectedApps()
+        try files.removeItem(atPath: "reject-upgrade")
+        expect(commands() == upgrade && manager.canUpgradeInBatch(cask) && updater.totalUpdateCount == 1 &&
+               manager.outdatedPackagesMap[cask] != nil, "failed batch leaves both pages retryable")
+        await updater.updateSelectedApps()
+        expect(commands() == upgrade + upgrade && updater.totalUpdateCount == 0 &&
+               manager.outdatedPackagesMap[cask] == nil && !manager.upgrades.isBusy(cask),
+               "successful Updater retry retires Brew offer")
+        await manager.refreshSpecificPackages([cask])
+        await rescan()
+        let retry = manager.startBatchUpgrade([cask])!
+        let message = await retry.value
+        expect(message == nil && updater.totalUpdateCount == 0 && !manager.upgrades.isBusy(cask) &&
+               brew.isPinned(formula) && commands() == upgrade + upgrade + upgrade,
+               "successful Brew retry retires Updater offer")
+        for path in [formulaPin, "commands"] { try files.removeItem(atPath: path) }
+    }
+
     static func checkUpdater() async throws {
         let app = sampleApp(cask: "sample")
         func scan() async -> [UpdateableApp] {
@@ -348,6 +458,7 @@ struct HomebrewPinTests {
         let first = offers.first { $0.homebrewPackageID == formula }!
         try await checkQueue(first, offer, expect: expect)
         try await checkRefreshAndRetry(expect: expect)
+        try await checkCrossPage(app, offer, expect: expect)
         try Data().write(to: URL(fileURLWithPath: "hold-formula"))
         for route in ["stop only", "selected", "brew"] {
             console.log = ""

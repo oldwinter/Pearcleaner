@@ -9,6 +9,7 @@
 // Modified by oldwinter to distinguish typed cask pins from legacy formula pins.
 // Modified by oldwinter to limit private details in Homebrew error messages.
 // Modified by oldwinter to signal pin changes and preserve package names in diagnostics.
+// Modified by oldwinter to claim app updates alongside the Brew page's operations.
 
 import Foundation
 
@@ -453,6 +454,25 @@ struct HomebrewUpgradeState {
 
     func isUninstalling(_ id: HomebrewPackageID) -> Bool {
         commands[id] == .uninstalling
+    }
+
+    // The app updater has its own list of outdated items. Claim all its targets
+    // before suspending, including those still waiting in the source queue.
+    mutating func beginAppUpdates(_ ids: Set<HomebrewPackageID>) -> Bool {
+        guard ids.allSatisfy({ !isBusy($0) }) else { return false }
+        for id in ids {
+            confirmations[id] = nil
+            commands[id] = .running
+            inProgress.insert(id)
+        }
+        return true
+    }
+
+    mutating func endAppUpdates(_ ids: Set<HomebrewPackageID>) {
+        for id in ids {
+            endCommand(id)
+            finish(id)
+        }
     }
 
     // Waiting for either dialog never holds a lock. A later action, removal or
