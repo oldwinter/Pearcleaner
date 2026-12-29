@@ -1,4 +1,4 @@
-// Added by oldwinter for the unofficial maintenance fork, including recheck selection and cleanup ownership.
+// Added by oldwinter for the unofficial maintenance fork, including inventory checks and cleanup ownership.
 
 import Foundation
 
@@ -29,11 +29,24 @@ struct OrphanScan {
     private(set) var isRunning: Bool
     let revision: UUID?
     var waiting: Set<URL>
+    var exclusions: [String] = []
 
     init(isRunning: Bool, revision: UUID? = nil, waiting: Set<URL> = []) {
         self.isRunning = isRunning
         self.revision = revision
         self.waiting = waiting
+    }
+
+    // A normal refresh starts unchecked. Only an explicit recheck can carry
+    // intent across inventories, and only returned rows can become checked.
+    mutating func prepareInventory(_ checked: inout Set<URL>, rechecking: Bool) {
+        waiting = rechecking ? waiting.union(checked) : []
+        checked.removeAll()
+    }
+
+    // An in-flight searcher has already captured the old rules.
+    func addedExclusions(_ current: [String]) -> Set<String> {
+        current == exclusions ? [] : Set(current).subtracting(exclusions)
     }
 
     // A prior choice is not a checked row until its batch arrives. Consume

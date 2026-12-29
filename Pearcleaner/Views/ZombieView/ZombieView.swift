@@ -1,4 +1,4 @@
-// Modified by oldwinter to separate verified selections from pending orphan rechecks.
+// Modified by oldwinter to verify installed apps and live exclusions before orphan cleanup.
 //
 //  ZombieView.swift
 //  Pearcleaner
@@ -38,9 +38,20 @@ struct ZombieView: View {
     @State private var currentSearcher: ReversePathsSearcher?
 
     private var fileReview: FileReview {
-        FileReview(files: scanState.revision == fsm.orphanReview.revision ? sortedFiles : [],
-                   sizes: appState.zombieFile.fileSize,
-                   selected: selectedZombieItemsLocal, filter: filter, home: home)
+        let rules = addedExclusions
+        // A confirmation can return before SwiftUI delivers the settings change.
+        let files = rules.isEmpty ? sortedFiles : sortedFiles.filter { !excluded($0, by: rules) }
+        return FileReview(files: canReviewResults ? files : [], sizes: appState.zombieFile.fileSize,
+                          selected: selectedZombieItemsLocal, filter: filter, home: home)
+    }
+
+    private var canReviewResults: Bool {
+        !inventoryFailed && scanState.revision == fsm.orphanReview.revision &&
+            (!scanState.isRunning || currentSearcher != nil)
+    }
+
+    private var addedExclusions: [String] {
+        scanState.addedExclusions(fsm.fileFolderPathsZ).map { $0.pearFormat() }
     }
 
     var body: some View {
@@ -55,14 +66,14 @@ struct ZombieView: View {
                             expand: { collapsedCategories.subtract($0.map(categorizeFile)) }
                         )
 
-                        if fsm.orphanReview.pending && !scanState.isRunning {
+                        if (inventoryFailed || fsm.orphanReview.pending) && !scanState.isRunning {
                             Text(inventoryFailed ? String(localized: "Installed apps could not be verified. Refresh to retry.") :
                                     String(localized: "Refresh to check whether previously excluded items can be shown."))
                                 .font(.callout)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
-                        if appState.zombieFile.fileSize.isEmpty && !scanState.isRunning && !fsm.orphanReview.pending {
+                        if appState.zombieFile.fileSize.isEmpty && !scanState.isRunning && !fsm.orphanReview.pending && !inventoryFailed {
                             Text("No orphaned files found")
                                 .font(.title2)
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
@@ -138,8 +149,9 @@ struct ZombieView: View {
                                 HStack(spacing: 10) {
                                     Menu {
                                         Button("Copy All Selected Paths (\(review.selected.count))") {
-                                            guard appState.currentPage == .orphans, scanState.revision == fsm.orphanReview.revision,
-                                                  !selectedZombieItemsLocal.isEmpty,
+                                            let rules = addedExclusions
+                                            guard appState.currentPage == .orphans, canReviewResults, !selectedZombieItemsLocal.isEmpty,
+                                                  !selectedZombieItemsLocal.contains(where: { excluded($0, by: rules) }),
                                                   selectedZombieItemsLocal.isSubset(of: appState.zombieFile.fileSize.keys) else { return }
                                             copyToClipboard(text: fileReview.selectedPaths(home: home))
                                         }
@@ -218,6 +230,9 @@ struct ZombieView: View {
             }
             .onChange(of: fsm.orphanReview.revision) { _ in
                 applyExclusionChanges()
+            }
+            .onChange(of: fsm.fileFolderPathsZ) { _ in
+                removeAddedExclusions()
             }
             .onChange(of: appState.zombieFile.fileSize) { _ in
                 reconcileSelection()
@@ -339,13 +354,29 @@ struct ZombieView: View {
     private func invalidateSearch(restarting: Bool = false) {
         // The last delivered batch can precede SwiftUI's change notification.
         reconcileSelection()
+        let checkingInventory = currentSearcher == nil && fsm.orphanReview.pending
         scanState = OrphanScan(isRunning: restarting, revision: scanState.revision,
-                               waiting: restarting ? scanState.waiting : [])
+                               waiting: restarting || checkingInventory ? scanState.waiting : [])
         currentSearcher?.stop()
         currentSearcher = nil
     }
 
+    private func excluded(_ file: URL, by rules: [String]) -> Bool {
+        guard !rules.isEmpty else { return false }
+        let path = file.standardizedFileURL.path.pearFormat()
+        return rules.contains { path == $0 || path.contains($0) }
+    }
+
+    private func removeAddedExclusions() {
+        let rules = addedExclusions
+        guard !rules.isEmpty else { return }
+        let rows = scanState.waiting.union(selectedZombieItemsLocal).union(appState.zombieFile.fileSize.keys)
+        let stale = rows.filter { excluded($0, by: rules) }
+        if !stale.isEmpty { removeFromResults(stale) }
+    }
+
     private func reconcileSelection() {
+        removeAddedExclusions()
         let restoring = currentSearcher != nil && scanState.revision == fsm.orphanReview.revision
         scanState.reconcile(&selectedZombieItemsLocal, sizes: appState.zombieFile.fileSize, restoring: restoring)
     }
@@ -354,8 +385,8 @@ struct ZombieView: View {
         let review = fsm.orphanReview
         guard scanState.revision != review.revision else { return }
         // Keep unrelated intent for the next explicit recheck, never for an old batch.
-        let waiting = review.pending ? scanState.waiting : []
-        invalidateSearch()
+        invalidateSearch(restarting: review.pending)
+        let waiting = scanState.waiting
         scanState = OrphanScan(isRunning: false, revision: review.revision, waiting: waiting)
         inventoryFailed = false
         guard review.pending else { return }
@@ -375,17 +406,15 @@ struct ZombieView: View {
         invalidateSearch(restarting: true)
         let request = scanState.id
         inventoryFailed = false
-        guard fsm.orphanReview.pending else {
-            scan(request, inventory: nil)
-            return
-        }
+        scanState.prepareInventory(&selectedZombieItemsLocal, rechecking: fsm.orphanReview.pending)
+        appState.zombieFile = .empty
 
-        // The GUI app list can still be streaming. Only an explicit refresh after
-        // removing an exclusion needs the same complete inventory as the CLI.
+        // The GUI list can be empty or partially loaded even on a later refresh.
         let folders = fsm.folderPaths
         let roots = Set(FolderSettingsManager.defaultAppPaths + folders)
         let userApps = FolderSettingsManager.userApplications
         Task { @MainActor in
+            guard scanState.id == request else { return }
             let inventory = await Task.detached(priority: .utility) { () -> OrphanInventory? in
                 guard !folders.isEmpty, roots.allSatisfy({ path in
                     let parts = path.split(separator: "/")
@@ -403,26 +432,32 @@ struct ZombieView: View {
                 invalidateSearch()
                 return
             }
-            // Discard confirmations made while the previous results were still visible.
-            scanState = OrphanScan(isRunning: true, revision: fsm.orphanReview.revision,
-                                   waiting: scanState.waiting.union(selectedZombieItemsLocal))
-            scan(scanState.id, inventory: inventory)
+            scan(request, inventory: inventory)
         }
     }
 
-    private func scan(_ request: UUID, inventory: OrphanInventory?) {
+    private func scan(_ request: UUID, inventory: OrphanInventory) {
         GlobalConsoleManager.shared.appendOutput("Starting orphan file search...\n", source: CurrentPage.orphans.title)
-        // Only checked rows present in this scan belong in counts, actions and copies.
-        selectedZombieItemsLocal.removeAll()
+        // Keep extra GUI metadata without matching every installed app twice per file.
+        let installed = Dictionary(grouping: inventory.apps, by: \.formattedBundleId)
+        let supplemental = appState.sortedApps.filter { app in
+            let identity = OrphanAppIdentity(bundleID: app.bundleIdentifier, names: [app.appName], entitlements: app.entitlements)
+            return !(installed[identity.formattedBundleId] ?? []).contains {
+                identity.formattedNames.isSubset(of: $0.formattedNames) &&
+                    Set(identity.formattedEntitlements).isSubset(of: $0.formattedEntitlements)
+            }
+        }
+        removeAddedExclusions()
+        scanState.exclusions = fsm.fileFolderPathsZ
         let searcher = ReversePathsSearcher(appState: appState, locations: locations, fsm: fsm,
-                                            sortedApps: appState.sortedApps, inventory: inventory)
+                                            sortedApps: supplemental, inventory: inventory)
         fsm.orphanSearcher = searcher
         currentSearcher = searcher
-        appState.zombieFile = .empty
         searcher.reversePathsSearch(usesAppProgress: false) {
             guard scanState.revision == fsm.orphanReview.revision, scanState.finish(request) else { return }
             reconcileSelection()
             scanState.waiting.removeAll()
+            scanState.exclusions = fsm.fileFolderPathsZ
             currentSearcher = nil
             guard appState.currentPage == .orphans else { return }
             lastRefreshDate = Date()
@@ -438,6 +473,7 @@ struct ZombieView: View {
 
     private func startFileScan() {
         applyExclusionChanges()
+        removeAddedExclusions()
         guard !fsm.orphanReview.pending else { return }
         startSearch()
     }

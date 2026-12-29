@@ -1,4 +1,4 @@
-// Added by oldwinter for the unofficial maintenance fork, including interrupted rechecks and cleanup callbacks.
+// Added by oldwinter for the unofficial maintenance fork, including inventory changes and cleanup callbacks.
 import Foundation
 
 let home = "/Users/Fixture"
@@ -171,6 +171,26 @@ scan = OrphanScan(isRunning: true)
 let activeID = scan.id
 precondition(!scan.finish(oldID) && !scan.finish(inventoryID) && scan.isRunning)
 precondition(scan.finish(activeID) && !scan.isRunning && !scan.finish(activeID))
+
+// A refresh cannot keep the previous inventory's actionable selection. On
+// retry only a pending exclusion review may restore rows, once they return.
+for retry in [false, true] {
+    var fresh = OrphanScan(isRunning: true, waiting: [cache])
+    var prior: Set<URL> = [log]
+    fresh.prepareInventory(&prior, rechecking: retry)
+    precondition(prior.isEmpty && review(prior).reviewedSelection == nil)
+    precondition(fresh.waiting == (retry ? [cache, log] : []))
+    fresh.prepareInventory(&prior, rechecking: retry)
+    fresh.reconcile(&prior, sizes: [log: 3, shared: 4], restoring: true)
+    precondition(prior == (retry ? [log] : []))
+    precondition(fresh.waiting == (retry ? [cache] : []))
+}
+
+var streaming = OrphanScan(isRunning: true)
+streaming.exclusions = [cache.path, "Sample"]
+precondition(streaming.addedExclusions(["Sample", cache.path, cache.path]).isEmpty)
+precondition(streaming.addedExclusions([cache.path]).isEmpty)
+precondition(streaming.addedExclusions(["Sample", log.path, cache.path, "Other"]) == [log.path, "Other"])
 
 // Settings can edit exclusions without a mounted orphan view. Initial load,
 // duplicate removal and reordering must not turn a normal scan into a recheck.
