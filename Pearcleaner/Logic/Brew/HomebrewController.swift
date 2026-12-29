@@ -12,6 +12,7 @@
 // Modified by oldwinter to preserve pins across failed, explicitly confirmed dependency retries.
 // Modified by oldwinter to reject destructive zap of a pinned cask before launching brew.
 // Modified by oldwinter to distinguish warnings from errors on a confirmed uninstall retry.
+// Modified by oldwinter to recheck the target pin after login shell setup, immediately before launch.
 
 import Foundation
 import AlinFoundation
@@ -280,7 +281,9 @@ class HomebrewController: ObservableObject {
 
         enum Purpose { case loginShell, brew }
 
-        func run(_ process: Process, purpose: Purpose) async throws -> (Data, Data) {
+        func run(
+            _ process: Process, purpose: Purpose, beforeLaunch: @MainActor () throws -> Void = {}
+        ) async throws -> (Data, Data) {
             guard !cancelled else { throw CancellationError() }
             try Task.checkCancellation()
             self.process = process
@@ -310,6 +313,7 @@ class HomebrewController: ObservableObject {
                 process.terminationHandler = { _ in done.resume() }
                 do {
                     try Task.checkCancellation()
+                    try beforeLaunch()
                     try process.run()
                 } catch {
                     process.terminationHandler = nil
@@ -394,7 +398,9 @@ class HomebrewController: ObservableObject {
     }
 
     @MainActor
-    private func execute(_ process: Process, command: BrewCommand) async throws -> (Data, Data) {
+    private func execute(
+        _ process: Process, command: BrewCommand, beforeLaunch: @MainActor () throws -> Void
+    ) async throws -> (Data, Data) {
         defer {
             runningCommands.removeAll { $0 === command }
             isOperationRunning = !runningCommands.isEmpty
@@ -429,7 +435,7 @@ class HomebrewController: ObservableObject {
             }
             environment["SUDO_ASKPASS"] = "\(Bundle.main.bundlePath)/Contents/Resources/askpass.sh"
             process.environment = environment
-            return try await command.run(process, purpose: .brew)
+            return try await command.run(process, purpose: .brew, beforeLaunch: beforeLaunch)
         } onCancel: {
             command.cancel()
         }
@@ -479,7 +485,9 @@ class HomebrewController: ObservableObject {
         return ("", "Max retries reached")
     }
 
-    func runBrewCommand(_ arguments: [String], requireSuccess: Bool = false) async throws -> (output: String, error: String) {
+    func runBrewCommand(
+        _ arguments: [String], requireSuccess: Bool = false, beforeLaunch: @MainActor () throws -> Void = {}
+    ) async throws -> (output: String, error: String) {
         // Mark operation as running - explicitly trigger SwiftUI update
         let command = try await beginCommand()
 
@@ -487,7 +495,7 @@ class HomebrewController: ObservableObject {
         process.executableURL = URL(fileURLWithPath: brewPath)
         process.arguments = arguments
 
-        let (outputData, errorData) = try await execute(process, command: command)
+        let (outputData, errorData) = try await execute(process, command: command, beforeLaunch: beforeLaunch)
         let output = String(decoding: outputData, as: UTF8.self)
         let error = String(decoding: errorData, as: UTF8.self)
 
@@ -1210,16 +1218,24 @@ class HomebrewController: ObservableObject {
         }
     }
 
+    private func requireUnpinned(_ package: HomebrewPackageID) throws {
+        guard !isPinned(package) else {
+            throw HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(package.fullName)")
+        }
+    }
+
     // Both uninstall paths must reject silent nonzero exits while still letting
     // the user decide whether to retry a dependency conflict.
     func runUninstallCommand(_ arguments: [String], package: String) async throws -> (output: String, error: String) {
         // Forced zap can remove the link before removal succeeds or Stop is pressed.
-        if arguments.contains("--cask"), arguments.contains("--zap"),
-           isPinned(HomebrewPackageID(name: package, isCask: true)) {
-            throw HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(package)")
+        func checkZap() throws {
+            if arguments.contains("--cask"), arguments.contains("--zap") {
+                try requireUnpinned(HomebrewPackageID(name: package, isCask: true))
+            }
         }
+        try checkZap()
         do {
-            return try await runBrewCommand(arguments, requireSuccess: true)
+            return try await runBrewCommand(arguments, requireSuccess: true, beforeLaunch: checkZap)
         } catch HomebrewError.commandFailed(let message) {
             throw parseDependencyConflict(from: message, package: package) ?? HomebrewError.commandFailed(message)
         }
@@ -1279,10 +1295,13 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    func setPinned(_ pinned: Bool, for package: HomebrewPackageID, using support: HomebrewPinSupport) async throws {
+    func setPinned(
+        _ pinned: Bool, for package: HomebrewPackageID, using support: HomebrewPinSupport,
+        beforeLaunch: @MainActor () throws -> Void = {}
+    ) async throws {
         try checkPackageTarget(package)
         guard let arguments = support.arguments(pinned, for: package) else { throw CancellationError() }
-        let result = try await runBrewCommand(arguments, requireSuccess: true)
+        let result = try await runBrewCommand(arguments, requireSuccess: true, beforeLaunch: beforeLaunch)
         // Homebrew can warn and return zero without creating a pin.
         guard !result.error.contains("Error:"), isPinned(package) == pinned else {
             throw HomebrewError.commandFailed("brew \(arguments.joined(separator: " "))\n\(result.error)")
@@ -1292,15 +1311,15 @@ class HomebrewController: ObservableObject {
     func upgradePackage(_ package: HomebrewPackageID) async throws {
         try checkPackageTarget(package)
         // Recheck queued items and callers outside the Homebrew view against disk.
-        guard !isPinned(package) else {
-            throw HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(package.fullName)")
-        }
+        try requireUnpinned(package)
         let arguments = package.upgradeArguments
         let command = "brew " + arguments.joined(separator: " ")
         logger.log(.homebrew, "⬆️ Running \(command)")
 
         do {
-            let result = try await runBrewCommand(arguments, requireSuccess: true)
+            let result = try await runBrewCommand(arguments, requireSuccess: true) {
+                try self.requireUnpinned(package)
+            }
             if result.error.contains("Error:") { throw HomebrewError.commandFailed(result.error) }
             logger.log(.homebrew, "✓ Completed \(command)")
         } catch {

@@ -524,8 +524,12 @@ enum FixtureError: LocalizedError {
 
     func isPinned(_ id: HomebrewPackageID) -> Bool { pins[id] == true }
 
-    func setPinned(_ pinned: Bool, for id: HomebrewPackageID, using support: HomebrewPinSupport) async throws {
+    func setPinned(
+        _ pinned: Bool, for id: HomebrewPackageID, using support: HomebrewPinSupport,
+        beforeLaunch: @MainActor () throws -> Void = {}
+    ) async throws {
         try Task.checkCancellation()
+        try beforeLaunch()
         precondition(support == .typed && id.fullName == (id.isCask ? "transmission" : "vendor/tap/transmission"))
         pinCalls += 1
         if rejectPin && pinned { throw FixtureError.rejected }
@@ -593,7 +597,7 @@ enum FixtureError: LocalizedError {
 
 struct AppState {
     static let shared = AppState()
-    let sortedApps: [(appName: String, cask: String?)] = []
+    let sortedApps: [(appName: String, cask: String?, path: URL)] = []
 }
 struct UpdaterDebugLogger {
     static let shared = UpdaterDebugLogger()

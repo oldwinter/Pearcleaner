@@ -3,6 +3,7 @@
 # Modified by oldwinter to exercise the app update queue and native zap arguments offline.
 # Modified by oldwinter to replay cached visits and unhide through the original entry points.
 # Modified by oldwinter to exercise queue ownership, button conditions and a stopped version probe.
+# Modified by oldwinter to drive the full scan and suspend a Store download during a mixed batch.
 
 import os
 from pathlib import Path
@@ -53,9 +54,11 @@ def updater_sources():
         + "    func publish(_ source: UpdateSource, _ apps: [UpdateableApp]) async { await processSourceResults(source: source, apps: apps) }\n"
         + section(manager, "    var totalUpdateCount:", "    /// Computed property for easy access")
         + section(manager, "    private func isSelfUpdate(", "    /// Toggle selection state")
-        + section(manager, "    private func processSourceResults(", "    /// Cancel the current scan")
+        + section(manager, "    func scanForUpdates(", "    /// Cancel the current scan")
         + section(manager, "    func removePreReleaseApps(", "        case .appStore:")
-        + '        case .sparkle: observeOtherSource?(totalAppsToUpdate, completedAppsCount, updateAllProgress)\n'
+        + '        case .sparkle, .appStore:\n'
+        + '            observeOtherSource?(totalAppsToUpdate, completedAppsCount, updateAllProgress)\n'
+        + '            if app.source == .appStore && pauseStore { await withCheckedContinuation { storeGate = $0 } }\n'
         + '        default: fatalError("Unexpected installer")\n        }\n    }\n'
         + section(manager, "    func updateAll(source:", "    /// Update the status and progress")
         + section(manager, "    private func updateStatus(", "    // REMOVED: refreshSparkleAppWithURL")
@@ -77,7 +80,7 @@ def sources():
         + section(source, "class HomebrewController:", "    /// Load minimal package metadata")
         + section(source, "    /// Extract name, displayName", "    // MARK: - Search")
         + section(source, "    func checkPackageTarget", "    func installPackage")
-        + section(source, "    func runUninstallCommand", "    func upgradeAllPackages")
+        + section(source, "    private func requireUnpinned", "    func upgradeAllPackages")
         + section(source, "    func getBrewVersion()", "    func getLatestBrewVersionFromGitHub()")
         + section(source, "    func updateBrew()", "    func runDoctor()")
         + "}\n"

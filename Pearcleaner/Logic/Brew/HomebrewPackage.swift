@@ -456,6 +456,10 @@ struct HomebrewUpgradeState {
         commands[id] == .uninstalling
     }
 
+    func wasRemoved(_ id: HomebrewPackageID) -> Bool {
+        commands[id] == .removed
+    }
+
     // The app updater has its own list of outdated items. Claim all its targets
     // before suspending, including those still waiting in the source queue.
     mutating func beginAppUpdates(_ ids: Set<HomebrewPackageID>) -> Bool {

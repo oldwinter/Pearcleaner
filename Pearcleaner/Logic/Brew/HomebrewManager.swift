@@ -12,6 +12,7 @@
 // Modified by oldwinter to announce initial pins and separate stale queue entries from active cancellation.
 // Modified by oldwinter to stop a cancelled Browse refresh without discarding pin support.
 // Modified by oldwinter to share installation reservations and successful upgrades with Apps Updater.
+// Modified by oldwinter to keep confirmed pins effective for app updates through restoration.
 
 import Foundation
 import Combine
@@ -49,6 +50,21 @@ final class HomebrewOperations: ObservableObject {
     static let shared = HomebrewOperations()
     @Published var upgrades = HomebrewUpgradeState()
     let upgraded = PassthroughSubject<HomebrewPackageID, Never>()
+
+    // A rescan clears sortedApps while reloading. Keep the paths for cached rows
+    // that predate cask adoption, as well as the receipt ID for new scan results.
+    private(set) var temporaryPins: [HomebrewPackageID: Set<URL>] = [:]
+
+    func beginTemporaryUnpin(_ id: HomebrewPackageID) {
+        temporaryPins[id] = Set(AppState.shared.sortedApps.compactMap { id.matchesCask($0.cask) ? $0.path : nil })
+        NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil)
+    }
+
+    func endTemporaryUnpin(_ id: HomebrewPackageID) {
+        temporaryPins[id] = nil
+        // Invalidate even if restoration failed and the disk marker is still absent.
+        NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil)
+    }
 }
 
 @MainActor
@@ -70,6 +86,9 @@ class HomebrewManager: ObservableObject {
         }.store(in: &observations)
         operations.upgraded.sink { [weak self] id in
             self?.clearOutdatedStatus(for: id)
+            // An offer is not an installation receipt. Re-read the installed
+            // version on the next Browse visit, including after Apps Updater.
+            self?.hasLoadedInstalledPackages = false
         }.store(in: &observations)
     }
 
@@ -137,10 +156,13 @@ class HomebrewManager: ObservableObject {
     }
 
     // Manual changes and temporary unpin/restore share the same disk merge policy.
-    private func writePin(_ pinned: Bool, for id: HomebrewPackageID, using support: HomebrewPinSupport) async throws {
+    private func writePin(
+        _ pinned: Bool, for id: HomebrewPackageID, using support: HomebrewPinSupport,
+        beforeLaunch: @MainActor () throws -> Void = {}
+    ) async throws {
         try upgrades.checkInstallation(id)
         do {
-            try await HomebrewController.shared.setPinned(pinned, for: id, using: support)
+            try await HomebrewController.shared.setPinned(pinned, for: id, using: support, beforeLaunch: beforeLaunch)
         } catch {
             // A failed or interrupted command can still have changed the link.
             try publishPin(HomebrewController.shared.isPinned(id), for: id)
@@ -157,7 +179,9 @@ class HomebrewManager: ObservableObject {
         refreshes.recordPin(pinned, for: id)
         let changed = self[keyPath: list][index].isPinned != pinned
         self[keyPath: list][index].isPinned = pinned
-        if changed { NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil) }
+        if changed && operations.temporaryPins[id] == nil {
+            NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil)
+        }
     }
 
     func canUpgradeInBatch(_ id: HomebrewPackageID) -> Bool {
@@ -235,10 +259,22 @@ class HomebrewManager: ObservableObject {
 
     private func performUpgrade(_ package: InstalledPackage, using support: HomebrewPinSupport) async throws {
         let id = package.id
+        // Confirmation may outlive an external unpin. Only restore a marker
+        // present when we actually started lifting it, never a cached pin.
+        let liftPin = package.isPinned && HomebrewController.shared.isPinned(id)
+        if liftPin { operations.beginTemporaryUnpin(id) }
+        defer { if liftPin { operations.endTemporaryUnpin(id) } }
+        var unpinStarted = false
         var upgradeError: Error?
         do {
-            if package.isPinned {
-                try await writePin(false, for: id, using: support)
+            if liftPin {
+                try await writePin(false, for: id, using: support) {
+                    try self.upgrades.checkInstallation(id)
+                    guard HomebrewController.shared.isPinned(id) else { throw CancellationError() }
+                    unpinStarted = true
+                }
+            } else if package.isPinned {
+                try publishPin(false, for: id)
             }
             try await HomebrewController.shared.upgradePackage(id)
         } catch {
@@ -253,7 +289,7 @@ class HomebrewManager: ObservableObject {
         // A later full scan can supersede the targeted check while it is pending.
         if upgradeError == nil { operations.upgraded.send(id) }
         // Even an interrupted unpin may already have removed the link.
-        if package.isPinned && installedPackage(for: id)?.isPinned == false {
+        if unpinStarted && installedPackage(for: id)?.isPinned == false {
             do {
                 // Cancellation of the upgrade must not cancel the restore as well.
                 try await Task { try await writePin(true, for: id, using: support) }.value
