@@ -49,41 +49,61 @@ enum AvailableCategory: String, CaseIterable {
 @MainActor
 final class HomebrewOperations: ObservableObject {
     static let shared = HomebrewOperations()
-    @Published var upgrades = HomebrewUpgradeState()
+    // Snapshot actual bundle links once per reservation, before even a
+    // temporary unpin can clear the marker or an app reload clears its list.
+    private(set) var occupiedPaths: [HomebrewPackageID: Set<URL>] = [:]
+    @Published var upgrades = HomebrewUpgradeState() {
+        didSet {
+            let busy = upgrades.busyCasks
+            let previous = oldValue.busyCasks
+            for id in previous.subtracting(busy) { occupiedPaths[id] = nil }
+            for id in busy.subtracting(previous) {
+                occupiedPaths[id] = HomebrewController.shared.caskBundlePaths(id).union(
+                    AppState.shared.sortedApps.compactMap { id.matchesCask($0.cask) ? $0.path : nil }
+                )
+            }
+        }
+    }
     let installationChanged = PassthroughSubject<HomebrewPackageID, Never>()
 
-    // Only running upgrades can temporarily lose their metadata. Queued items,
-    // pin changes and uninstalls still obey the accepted installation snapshot.
-    private var activeCasks: [HomebrewPackageID: UInt64] = [:]
+    // Carry the original confirmation through the native and dependency paths.
+    // A concurrent Files or Tap command cannot borrow another task's reservation.
+    @TaskLocal static var uninstallRequest: HomebrewUninstallRequest?
 
-    func beginUpgrade(_ id: HomebrewPackageID) throws {
+    private var activeUpgrades: [HomebrewPackageID: HomebrewInstallation] = [:]
+
+    func beginUpgrade(_ id: HomebrewPackageID, selection: HomebrewInstallation?) throws {
         try upgrades.checkInstallation(id)
-        guard id.isCask else { return }
-        guard let number = HomebrewController.shared.installationNumber(id) else {
+        guard let selection, selection.id == id else { throw HomebrewInstallationChanged(id: id) }
+        try HomebrewController.shared.verify(selection)
+        activeUpgrades[id] = selection
+    }
+
+    func sameRoot(_ id: HomebrewPackageID) -> Bool {
+        guard let original = activeUpgrades[id], !upgrades.wasRemoved(id) else { return false }
+        return HomebrewController.shared.installationRootNumber(id) == original.root
+    }
+
+    func checkUpgrade(_ id: HomebrewPackageID, allowVersionChange: Bool = false) throws {
+        guard let original = activeUpgrades[id], !upgrades.wasRemoved(id),
+              let current = HomebrewController.shared.installation(id),
+              original == current || (allowVersionChange && original.root == current.root) else {
             throw HomebrewInstallationChanged(id: id)
         }
-        activeCasks[id] = number
+        // Freeze the post-upgrade versions again before waiting to re-pin.
+        activeUpgrades[id] = current
     }
 
-    func sameCask(_ id: HomebrewPackageID, allowMetadataGap: Bool = false) -> Bool {
-        guard let number = activeCasks[id], !upgrades.wasRemoved(id) else { return false }
-        return HomebrewController.shared.installationNumber(id, allowMetadataGap: allowMetadataGap) == number
-    }
-
-    func checkUpgrade(_ id: HomebrewPackageID) throws {
-        guard !upgrades.wasRemoved(id), !id.isCask || sameCask(id) else {
-            throw HomebrewInstallationChanged(id: id)
-        }
-    }
-
-    func endUpgrade(_ id: HomebrewPackageID) { activeCasks[id] = nil }
+    func endUpgrade(_ id: HomebrewPackageID) { activeUpgrades[id] = nil }
 
     // A rescan clears sortedApps while reloading. Keep the paths for cached rows
     // that predate cask adoption, as well as the receipt ID for new scan results.
     private(set) var temporaryPins: [HomebrewPackageID: Set<URL>] = [:]
 
     func beginTemporaryUnpin(_ id: HomebrewPackageID) {
-        temporaryPins[id] = Set(AppState.shared.sortedApps.compactMap { id.matchesCask($0.cask) ? $0.path : nil })
+        temporaryPins[id] = occupiedPaths[id] ?? HomebrewController.shared.caskBundlePaths(id).union(
+            AppState.shared.sortedApps.compactMap { id.matchesCask($0.cask) ? $0.path : nil }
+        )
         NotificationCenter.default.post(name: .homebrewPinsChanged, object: Set([id]))
     }
 
@@ -174,18 +194,22 @@ class HomebrewManager: ObservableObject {
     @discardableResult
     func startPinChange(_ pinned: Bool, for id: HomebrewPackageID) -> Task<Void, Error>? {
         let support = pinSupport
-        guard support.allows(id), installedPackage(for: id) != nil,
+        guard support.allows(id), let selected = installedPackage(for: id),
               upgrades.startCommand(id, upgrading: false) else { return nil }
         return Task {
             defer { upgrades.endCommand(id) }
-            try await writePin(pinned, for: id, using: support)
+            guard let original = selected.installation else { throw HomebrewInstallationChanged(id: id) }
+            try await writePin(pinned, for: id, using: support) {
+                try self.upgrades.checkInstallation(id)
+                try HomebrewController.shared.verify(original)
+            }
         }
     }
 
     // Manual changes and temporary unpin/restore share the same disk merge policy.
     private func writePin(
         _ pinned: Bool, for id: HomebrewPackageID, using support: HomebrewPinSupport,
-        beforeLaunch: @MainActor () throws -> Void = {}
+        beforeLaunch: @MainActor () throws -> Void
     ) async throws {
         try upgrades.checkInstallation(id)
         do {
@@ -222,17 +246,18 @@ class HomebrewManager: ObservableObject {
 
     /// Claim synchronously and keep even failed items reserved until the batch settles.
     func startBatchUpgrade(_ ids: [HomebrewPackageID]) -> Task<String?, Never>? {
-        let targets = beginBatchUpgrade(ids)
+        let targets = beginBatchUpgrade(ids).compactMap(installedPackage(for:))
         guard !targets.isEmpty else { return nil }
         return Task {
-            defer { for id in targets { upgrades.finish(id) } }
+            defer { for package in targets { upgrades.finish(package.id) } }
             var updated: [HomebrewPackageID] = []
             var failures: [String] = []
-            for id in targets {
+            for package in targets {
+                let id = package.id
                 guard !Task.isCancelled else { break }
                 // A queued installation may have disappeared or been replaced.
                 // Skip it before starting a command so Stop always ends the batch.
-                guard outdatedPackagesMap[id] != nil, let package = installedPackage(for: id),
+                guard outdatedPackagesMap[id] != nil, installedPackage(for: id) != nil,
                       upgrades.startCommand(id, upgrading: true) else { continue }
                 defer { upgrades.endCommand(id) }
                 let name = "\(id.kindFlag) \(id.fullName)"
@@ -240,14 +265,15 @@ class HomebrewManager: ObservableObject {
                     failures.append(String(localized: "(Skipped \(name))") + "\n" + String(localized: "Unpin version"))
                     continue
                 }
+                var launched = false
                 do {
-                    try await performUpgrade(package, using: pinSupport)
+                    try await performUpgrade(package, using: pinSupport) { launched = true }
                     updated.append(id)
                 } catch is CancellationError {
                     // Stop cancels the active process, not the enclosing Swift task.
                     break
                 } catch {
-                    if installedPackage(for: id)?.isPinned == true {
+                    if !launched && installedPackage(for: id)?.isPinned == true {
                         failures.append(String(localized: "(Skipped \(name))") + "\n" + homebrewErrorDetail(error))
                     } else {
                         failures.append(String(localized: "Operation failed: \(name)") + "\n" + homebrewErrorDetail(error))
@@ -267,15 +293,15 @@ class HomebrewManager: ObservableObject {
 
         var errorDescription: String? {
             let pin = "\(String(localized: "Pin version")) — \(id.fullName)\n\(pinError.localizedDescription)"
-            return [upgradeError?.localizedDescription, pin].compactMap { $0 }.joined(separator: "\n")
+            return [pin, upgradeError?.localizedDescription].compactMap { $0 }.joined(separator: "\n")
         }
     }
 
-    func upgradePackage(_ id: HomebrewPackageID, temporarilyUnpin: Bool = false) async throws {
+    func upgradePackage(_ id: HomebrewPackageID, temporarilyUnpin: Bool = false, selected: InstalledPackage? = nil) async throws {
         // Only an explicit single update may lift a pin. Keep its command syntax
         // stable even if the maintenance view reloads the version mid-upgrade.
         let support = pinSupport
-        guard let package = installedPackage(for: id),
+        guard let package = selected ?? installedPackage(for: id), package.id == id,
               temporarilyUnpin ? support.allows(id) : !package.isPinned,
               upgrades.startCommand(id, upgrading: true) else {
             throw CancellationError()
@@ -284,9 +310,11 @@ class HomebrewManager: ObservableObject {
         try await performUpgrade(package, using: support)
     }
 
-    private func performUpgrade(_ package: InstalledPackage, using support: HomebrewPinSupport) async throws {
+    private func performUpgrade(
+        _ package: InstalledPackage, using support: HomebrewPinSupport, onLaunch: @MainActor () -> Void = {}
+    ) async throws {
         let id = package.id
-        try operations.beginUpgrade(id)
+        try operations.beginUpgrade(id, selection: package.installation)
         defer { operations.endUpgrade(id) }
         // Confirmation may outlive an external unpin. Only restore a marker
         // present when we actually started lifting it, never a cached pin.
@@ -295,6 +323,7 @@ class HomebrewManager: ObservableObject {
         defer { if liftPin { operations.endTemporaryUnpin(id) } }
         var unpinStarted = false
         var upgradeError: Error?
+        var launched = false
         do {
             if liftPin {
                 try await writePin(false, for: id, using: support) {
@@ -305,13 +334,17 @@ class HomebrewManager: ObservableObject {
             } else if package.isPinned {
                 try publishPin(false, for: id)
             }
-            try await HomebrewController.shared.upgradePackage(id) { try self.operations.checkUpgrade(id) }
+            try await HomebrewController.shared.upgradePackage(id) {
+                try self.operations.checkUpgrade(id)
+                launched = true
+                onLaunch()
+            }
         } catch {
             upgradeError = error
         }
 
         do {
-            try operations.checkUpgrade(id)
+            try operations.checkUpgrade(id, allowVersionChange: launched && upgradeError == nil)
         } catch {
             if unpinStarted {
                 throw PinRestoreError(id: id, upgradeError: upgradeError, pinError: error)
@@ -325,16 +358,20 @@ class HomebrewManager: ObservableObject {
         // A later full scan can supersede the targeted check while it is pending.
         if upgradeError == nil { operations.installationChanged.send(id) }
         // Even an interrupted unpin may already have removed the link.
-        if unpinStarted && installedPackage(for: id)?.isPinned == false {
+        if unpinStarted && !HomebrewController.shared.isPinned(id) {
             do {
                 // Cancellation of the upgrade must not cancel the restore as well.
                 try await Task {
                     try await writePin(true, for: id, using: support) {
                         try self.operations.checkUpgrade(id)
+                        guard !HomebrewController.shared.isPinned(id) else { throw CancellationError() }
                     }
                 }.value
             } catch {
-                throw PinRestoreError(id: id, upgradeError: upgradeError, pinError: error)
+                // An external pin during shell setup already restored the marker.
+                if !(error is CancellationError && HomebrewController.shared.isPinned(id)) {
+                    throw PinRestoreError(id: id, upgradeError: upgradeError, pinError: error)
+                }
             }
         }
         if let upgradeError { throw upgradeError }
@@ -346,14 +383,16 @@ class HomebrewManager: ObservableObject {
         installedByCategory[.outdated]?.removeAll { $0.id == id }
     }
 
-    func prepareUninstall(_ id: HomebrewPackageID) -> HomebrewUninstallRequest? {
-        guard let package = installedPackage(for: id) else { return nil }
+    func prepareUninstall(_ id: HomebrewPackageID, retrying original: HomebrewUninstallRequest? = nil) -> HomebrewUninstallRequest? {
+        guard let package = installedPackage(for: id), let selection = package.installation,
+              original == nil || original?.installation == selection,
+              HomebrewController.shared.installation(id) == selection else { return nil }
         return upgrades.prepareUninstall(package)
     }
 
     private func matchesInstallation(_ request: HomebrewUninstallRequest) -> Bool {
         guard let package = installedPackage(for: request.id) else { return false }
-        return package.version == request.version
+        return package.version == request.version && package.installation == request.installation
     }
 
     func isCurrentUninstall(_ request: HomebrewUninstallRequest) -> Bool {
@@ -369,7 +408,8 @@ class HomebrewManager: ObservableObject {
         completion: @escaping @MainActor (Result<Void, Error>) -> Void
     ) -> Task<Void, Never>? {
         let id = request.id
-        guard matchesInstallation(request), upgrades.beginUninstall(request) else { return nil }
+        guard matchesInstallation(request), let selection = request.installation,
+              HomebrewController.shared.installation(id) == selection, upgrades.beginUninstall(request) else { return nil }
         return Task {
             @MainActor func isCurrent() -> Bool {
                 !Task.isCancelled && isCurrentUninstall(request)
@@ -377,8 +417,13 @@ class HomebrewManager: ObservableObject {
             let result: Result<Void, Error>
             do {
                 guard isCurrent() else { throw CancellationError() }
-                try await operation(id)
-                guard isCurrent() else { throw CancellationError() }
+                try HomebrewController.shared.verify(selection)
+                try await HomebrewOperations.$uninstallRequest.withValue(request) { try await operation(id) }
+                // The native command can finish before its cleanup. A refresh
+                // which already saw the removal does not turn success into Stop.
+                let alreadyGone = installedPackage(for: id) == nil && HomebrewController.shared.installationIsAbsent(id)
+                guard !Task.isCancelled, isCurrent() || alreadyGone else { throw CancellationError() }
+                if !HomebrewController.shared.installationIsAbsent(id) { try HomebrewController.shared.verify(selection) }
                 removeInstalledPackage(id)
                 operations.installationChanged.send(id)
                 result = .success(())
@@ -489,13 +534,15 @@ class HomebrewManager: ObservableObject {
         var combined = installed.filter { !refreshes.owns($0.id, scan: scan) } + refreshed
         let current = Set(combined.map(\.id))
         for package in installed where !current.contains(package.id) {
-            if operations.sameCask(package.id, allowMetadataGap: true),
-               !current.contains(where: { $0.isCask && $0.name == package.name }) {
+            if operations.sameRoot(package.id),
+               !current.contains(where: { $0.isCask == package.isCask && $0.name == package.name }) {
                 combined.append(package)
                 refreshes.invalidate(package.id)
                 continue
             }
+            let busy = upgrades.isBusy(package.id)
             upgrades.removed(package.id)
+            if !busy { operations.installationChanged.send(package.id) }
             outdatedPackagesMap[package.id] = nil
         }
         return combined.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
@@ -511,11 +558,12 @@ class HomebrewManager: ObservableObject {
     private func scanPackages(cask: Bool) async throws -> [InstalledPackage] {
         var packages: [HomebrewPackageID: InstalledPackage] = [:]
         try await HomebrewController.shared.streamInstalledPackages(cask: cask) { name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest in
-            let package = InstalledPackage(
+            var package = InstalledPackage(
                 name: name, displayName: displayName, description: desc, version: version,
                 isCask: cask, isPinned: isPinned, tap: tap, tapRbPath: tapRbPath,
                 installedOnRequest: installedOnRequest
             )
+            package.installation = HomebrewController.shared.installation(package.id)
             packages[package.id] = package
         }
         return Array(packages.values)

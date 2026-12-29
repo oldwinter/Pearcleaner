@@ -4,6 +4,7 @@
 # Modified by oldwinter to replay cached visits and unhide through the original entry points.
 # Modified by oldwinter to exercise queue ownership, button conditions and a stopped version probe.
 # Modified by oldwinter to drive the full scan and suspend a Store download during a mixed batch.
+# Modified by oldwinter to exercise the real dispatch branches against offline installer callbacks.
 
 import os
 from pathlib import Path
@@ -55,13 +56,11 @@ def updater_sources():
         + section(manager, "    var totalUpdateCount:", "    /// Computed property for easy access")
         + section(manager, "    private func isSelfUpdate(", "    /// Toggle selection state")
         + section(manager, "    func scanForUpdates(", "    /// Cancel the current scan")
-        + section(manager, "    func removePreReleaseApps(", "        case .appStore:")
-        + '        case .sparkle, .appStore:\n'
-        + '            observeOtherSource?(totalAppsToUpdate, completedAppsCount, updateAllProgress)\n'
-        + '            if app.source == .appStore && pauseStore { await withCheckedContinuation { storeGate = $0 } }\n'
-        + '        default: fatalError("Unexpected installer")\n        }\n    }\n'
+        + section(manager, "    func removePreReleaseApps(", "    func updateAll(source:")
+            .replace("try await AppStoreUpdater.shared.updateApp(", "try await AppStoreUpdater(self).updateApp(")
+            .replace("UpdateQueue.shared.addOperation(operation)", "UpdateQueue.shared.addOperation(operation, self)")
         + section(manager, "    func updateAll(source:", "    /// Update the status and progress")
-        + section(manager, "    private func updateStatus(", "    // REMOVED: refreshSparkleAppWithURL")
+        + section(manager, "    private func updateStatus(", "    /// Refresh all apps after an update")
         + "}\n"
         + "@MainActor func visitUpdater(_ updateManager: UpdateManager) async {\n"
         + section(view, "        .task {\n", "        }\n        .onDisappear").split("\n", 1)[1]
@@ -109,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix="brew-pins-", dir="/tmp") as directory:
             "Sources.swift", logic / "ProcessEnv.swift", logic / "AppsUpdater/VersionComparison.swift",
             logic / "AppsUpdater/HomebrewUpdateChecker.swift",
             brew / "HomebrewPackage.swift",
-            brew / "HomebrewTap.swift", tests / "HomebrewPinTests.swift", "-o", binary]
+            brew / "HomebrewTap.swift", tests / "HomebrewPinTests.swift", tests / "HomebrewOwnershipTests.swift", "-o", binary]
     with subprocess.Popen(args, cwd=work, env=env, start_new_session=True) as build:
         try:
             if build.wait(timeout=90):
@@ -120,3 +119,8 @@ with tempfile.TemporaryDirectory(prefix="brew-pins-", dir="/tmp") as directory:
     (home / "fake").symlink_to(binary)
     env = dict(HOME=str(home), TMPDIR=str(home), CFFIXED_USER_HOME=str(home), PATH=str(home), SHELL=str(binary))
     subprocess.run([binary], cwd=home, env=env, check=True, timeout=20)
+    ownership = work / "ownership"
+    ownership.mkdir()
+    (ownership / "fake").symlink_to(binary)
+    env = dict(HOME=str(ownership), TMPDIR=str(ownership), CFFIXED_USER_HOME=str(ownership), PATH=str(ownership), SHELL=str(binary))
+    subprocess.run([binary], cwd=ownership, env=env, check=True, timeout=20)

@@ -402,7 +402,7 @@ struct SearchResultRowView: View {
     @State private var pendingUninstall: HomebrewUninstallRequest?
     @State private var showInstallAlert: Bool = false
     @State private var showUpdateAlert: Bool = false
-    @State private var pendingUpdateWasPinned = false
+    @State private var pendingUpdate: InstalledPackage?
     @State private var showUninstallAlert: Bool = false
 
     private var installedPackage: InstalledPackage? {
@@ -519,11 +519,12 @@ struct SearchResultRowView: View {
         } else if isOutdated {
             HStack(spacing: 8) {
                 Button(isPinned ? "Update (Pinned)" : "Update") {
+                    guard let selected = installedPackage else { return }
                     if confirmAlert {
-                        pendingUpdateWasPinned = isPinned
+                        pendingUpdate = selected
                         showUpdateAlert = true
                     } else {
-                        performUpdate(allowUnpin: isPinned)
+                        performUpdate(selected)
                     }
                 }
                 .buttonStyle(.plain)
@@ -756,7 +757,7 @@ struct SearchResultRowView: View {
         }
         .alert("Update \(result.displayName ?? result.name)?", isPresented: $showUpdateAlert) {
             Button("Cancel", role: .cancel) { }
-            Button("Update") { performUpdate(allowUnpin: pendingUpdateWasPinned) }
+            Button("Update") { if let pendingUpdate { performUpdate(pendingUpdate) } }
         } message: {
             Text("This will upgrade \(result.displayName ?? result.name) to the latest version using Homebrew. This may take several minutes.")
         }
@@ -798,8 +799,10 @@ struct SearchResultRowView: View {
         showCustomAlert(title: String(localized: "Error"), message: homebrewErrorDetail(error), style: .critical)
     }
 
-    private func performUpdate(allowUnpin: Bool) {
-        let id = result.id
+    private func performUpdate(_ selected: InstalledPackage) {
+        let id = selected.id
+        guard id == result.id else { return }
+        let allowUnpin = selected.isPinned
         if isPinned && !allowUnpin {
             showPackageError(HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(id.fullName)"))
             return
@@ -817,7 +820,7 @@ struct SearchResultRowView: View {
                 return
             }
             do {
-                try await brewManager.upgradePackage(id, temporarilyUnpin: allowUnpin)
+                try await brewManager.upgradePackage(id, temporarilyUnpin: allowUnpin, selected: selected)
             } catch is CancellationError {
                 return
             } catch {
@@ -837,7 +840,10 @@ struct SearchResultRowView: View {
     }
 
     private func requestUninstall() {
-        guard let request = brewManager.prepareUninstall(result.id) else { return }
+        guard let request = brewManager.prepareUninstall(result.id) else {
+            showPackageError(HomebrewInstallationChanged(id: result.id))
+            return
+        }
         if confirmAlert {
             pendingUninstall = request
             showUninstallAlert = true
@@ -849,7 +855,7 @@ struct SearchResultRowView: View {
     private func performUninstall(_ request: HomebrewUninstallRequest) {
         pendingUninstall = nil
         let manager = brewManager
-        manager.startUninstall(request) { id in
+        let task = manager.startUninstall(request) { id in
             try await HomebrewUninstaller.shared.uninstallPackage(name: id.fullName, cask: id.isCask, zap: true)
         } completion: { outcome in
             switch outcome {
@@ -866,11 +872,12 @@ struct SearchResultRowView: View {
                     await loadAppsAsync(folderPaths: folderPaths, useStreaming: false)
                 }
             case .failure(let error as HomebrewError):
-                handleBrewUninstallError(error, package: request.id, brewManager: manager)
+                handleBrewUninstallError(error, request: request, brewManager: manager)
             case .failure(let error):
-                printOS("Error uninstalling package \(request.id.fullName): \(error)")
+                if !(error is CancellationError) { showPackageError(error) }
             }
         }
+        if task == nil { showPackageError(HomebrewInstallationChanged(id: request.id)) }
     }
 }
 
@@ -2840,18 +2847,21 @@ private func handleBrewInstallError(_ error: HomebrewError, packageName: String,
 }
 
 @MainActor
-private func handleBrewUninstallError(_ error: HomebrewError, package: HomebrewPackageID, brewManager: HomebrewManager) {
-    let packageName = package.fullName
+private func handleBrewUninstallError(_ error: HomebrewError, request: HomebrewUninstallRequest, brewManager: HomebrewManager) {
+    let packageName = request.id.fullName
     switch error {
     case .dependencyConflict(_, let dependents):
-        guard let retry = brewManager.prepareUninstall(package) else { return }
+        guard let retry = brewManager.prepareUninstall(request.id, retrying: request) else {
+            showCustomAlert(title: String(localized: "Error"), message: HomebrewInstallationChanged(id: request.id).localizedDescription, style: .critical)
+            return
+        }
         let depList = dependents.joined(separator: ", ")
         showCustomAlert(
             title: "Dependency Conflict",
             message: "Cannot uninstall \(packageName) because it is required by: \(depList). Would you like to uninstall it anyway (ignoring dependencies)?",
             style: .warning,
             onOk: {
-                brewManager.startUninstall(retry) { id in
+                let task = brewManager.startUninstall(retry) { id in
                     try await HomebrewController.shared.uninstallPackage(id, ignoreDependencies: true, pinSupport: brewManager.pinSupport) {
                         brewManager.isCurrentUninstall(retry)
                     }
@@ -2859,6 +2869,9 @@ private func handleBrewUninstallError(_ error: HomebrewError, package: HomebrewP
                     if case .failure(let error) = outcome, !(error is CancellationError) {
                         showCustomAlert(title: String(localized: "Error"), message: homebrewErrorDetail(error), style: .critical)
                     }
+                }
+                if task == nil {
+                    showCustomAlert(title: String(localized: "Error"), message: HomebrewInstallationChanged(id: retry.id).localizedDescription, style: .critical)
                 }
             }
         )

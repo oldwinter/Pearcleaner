@@ -456,10 +456,19 @@ struct HomebrewRefreshState {
     }
 }
 
+/// Keep the rack and every version in the selection. An upgrade can replace
+/// versions, but an unrelated reinstall must never inherit the command.
+struct HomebrewInstallation: Equatable {
+    let id: HomebrewPackageID
+    let root: UInt64
+    let versions: [String: UInt64]
+}
+
 /// A confirmation applies to one attempt on the installation the user saw.
 struct HomebrewUninstallRequest {
     let id: HomebrewPackageID
     let version: String?
+    let installation: HomebrewInstallation?
     fileprivate let token = UUID()
 }
 
@@ -472,6 +481,8 @@ struct HomebrewUpgradeState {
     func isBusy(_ id: HomebrewPackageID) -> Bool {
         inProgress.contains(id) || commands[id] != nil
     }
+
+    var busyCasks: Set<HomebrewPackageID> { inProgress.union(commands.keys).filter(\.isCask) }
 
     func isBusy(cask token: String?) -> Bool {
         guard let token else { return false }
@@ -509,7 +520,7 @@ struct HomebrewUpgradeState {
     // replacement invalidates the old confirmation, even for a reused ID.
     mutating func prepareUninstall(_ package: InstalledPackage) -> HomebrewUninstallRequest? {
         guard !isBusy(package.id) else { return nil }
-        let request = HomebrewUninstallRequest(id: package.id, version: package.version)
+        let request = HomebrewUninstallRequest(id: package.id, version: package.version, installation: package.installation)
         confirmations[package.id] = request.token
         return request
     }
@@ -579,6 +590,7 @@ struct InstalledPackage: Identifiable, Equatable, Hashable {
     let installedOnRequest: Bool  // True if user explicitly installed (not as dependency) - formulae only, always true for casks
     var size: String?       // Human-readable size (e.g., "15 MB") - calculated lazily
     var sizeBytes: Int64?   // Size in bytes for sorting - calculated lazily
+    var installation: HomebrewInstallation?
 
     static func == (lhs: InstalledPackage, rhs: InstalledPackage) -> Bool {
         return lhs.id == rhs.id

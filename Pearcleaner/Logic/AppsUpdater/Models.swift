@@ -89,6 +89,7 @@ struct UpdateableApp: Identifiable, Hashable {
     let appcastItem: SUAppcastItem?
 
     var homebrewPackageID: HomebrewPackageID?
+    var homebrewSelection: (root: UInt64, versions: [String: UInt64])?
 
     var canUpdate: Bool {
         source == .homebrew || source == .appStore
@@ -100,7 +101,7 @@ struct UpdateableApp: Identifiable, Hashable {
     }
 
     var isEligibleForBatchUpdate: Bool {
-        isSelectedForUpdate && (source != .homebrew || canStartUpdate)
+        isSelectedForUpdate && canStartUpdate
     }
 
     /// Unique identifier for tracking hidden apps

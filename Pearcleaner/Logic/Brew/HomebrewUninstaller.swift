@@ -9,6 +9,7 @@
 // Modified in this fork: require a successful native uninstall before reporting removal or running cleanup.
 
 import Foundation
+import Combine
 import AlinFoundation
 import ServiceManagement
 
@@ -25,14 +26,14 @@ class HomebrewUninstaller {
 
     /// Uninstalls a Homebrew package directly without calling brew uninstall
     /// This replicates Homebrew's uninstall behavior using privileged helper for root operations
-    func uninstallPackage(name: String, cask: Bool, zap: Bool = true) async throws {
+    func uninstallPackage(name: String, cask: Bool, zap: Bool = true, selected: HomebrewInstallation? = nil) async throws {
         try HomebrewController.shared.checkPackageTarget(HomebrewPackageID(name: name, isCask: cask))
         UpdaterDebugLogger.shared.log(.homebrew, "🗑️ Starting uninstall for \(name) (type: \(cask ? "cask" : "formula"), zap: \(zap))")
 
         do {
             if useBrewUninstallZap {
                 // Use native brew uninstall command
-                try await uninstallViaBrewCommand(name: name, cask: cask)
+                try await uninstallViaBrewCommand(name: name, cask: cask, selected: selected)
             } else {
                 // Use manual uninstall method
                 if cask {
@@ -67,6 +68,11 @@ class HomebrewUninstaller {
 
             UpdaterDebugLogger.shared.log(.homebrew, "✓ Uninstalled \(name) successfully")
 
+            // Files cleanup has no Browse manager completion callback.
+            if let selected {
+                await MainActor.run { HomebrewOperations.shared.installationChanged.send(selected.id) }
+            }
+
             // Run brew cleanup synchronously (FilesView manages the progress indicator)
             UpdaterDebugLogger.shared.log(.homebrew, "  Running cleanup...")
             _ = try? await HomebrewController.shared.runCleanup()
@@ -79,7 +85,7 @@ class HomebrewUninstaller {
     // MARK: - Brew Command Method
 
     /// Uninstalls a package using native brew uninstall command
-    private func uninstallViaBrewCommand(name: String, cask: Bool) async throws {
+    private func uninstallViaBrewCommand(name: String, cask: Bool, selected: HomebrewInstallation? = nil) async throws {
         var arguments = ["uninstall"]
 
         // Add package type flag
@@ -99,7 +105,7 @@ class HomebrewUninstaller {
         UpdaterDebugLogger.shared.log(.homebrew, "  Running: brew \(arguments.joined(separator: " "))")
 
         // Run command
-        let result = try await HomebrewController.shared.runUninstallCommand(arguments, package: name)
+        let result = try await HomebrewController.shared.runUninstallCommand(arguments, package: name, selected: selected)
 
         // Print full stdout and stderr
 //        if !result.output.isEmpty {

@@ -506,8 +506,14 @@ enum FixtureError: LocalizedError {
     var stopNextUpgrade = false
     var checkGate: CheckedContinuation<Void, Never>?
 
-    func installationNumber(_ id: HomebrewPackageID, allowMetadataGap: Bool = false) -> UInt64? {
-        installed[id] == nil ? nil : 1
+    func installationRootNumber(_ id: HomebrewPackageID) -> UInt64? { installed[id] == nil ? nil : 1 }
+    func installationIsAbsent(_ id: HomebrewPackageID) -> Bool { installed[id] == nil }
+    func caskBundlePaths(_ id: HomebrewPackageID) -> Set<URL> { [] }
+    func installation(_ id: HomebrewPackageID) -> HomebrewInstallation? {
+        installed[id].map { HomebrewInstallation(id: id, root: 1, versions: [$0: 1]) }
+    }
+    func verify(_ expected: HomebrewInstallation) throws {
+        guard installation(expected.id) == expected else { throw HomebrewInstallationChanged(id: expected.id) }
     }
 
     func upgradePackage(_ id: HomebrewPackageID, beforeLaunch: @MainActor () throws -> Void = {}) async throws {

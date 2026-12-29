@@ -436,17 +436,9 @@ struct TapPackageRowView: View {
         "\(tapName)/\(packageName)"
     }
 
-    private var isAlreadyInstalled: Bool {
-        if isCask {
-            return brewManager.installedCasks.contains { installedPackage in
-                installedPackage.name == packageName
-            }
-        } else {
-            return brewManager.installedFormulae.contains { installedPackage in
-                installedPackage.name == packageName
-            }
-        }
-    }
+    @State private var pendingUninstall: HomebrewUninstallRequest?
+    private var packageID: HomebrewPackageID { HomebrewPackageID(name: fullPackageName, isCask: isCask) }
+    private var isAlreadyInstalled: Bool { brewManager.installedPackage(for: packageID) != nil }
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -501,10 +493,12 @@ struct TapPackageRowView: View {
 
                     // Uninstall button
                     Button {
+                        guard let request = brewManager.prepareUninstall(packageID) else { return }
                         if confirmAlert {
+                            pendingUninstall = request
                             showUninstallAlert = true
                         } else {
-                            performUninstall()
+                            performUninstall(request)
                         }
                     } label: {
                         Image(systemName: "trash")
@@ -513,6 +507,7 @@ struct TapPackageRowView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("Uninstall package")
+                    .disabled(brewManager.upgrades.isBusy(packageID))
                 }
             } else {
                 Button("Install") {
@@ -566,25 +561,13 @@ struct TapPackageRowView: View {
         } message: {
             Text("This will install \(packageName) from the tapped repository.")
         }
-        .alert("Uninstall \(packageName)?", isPresented: $showUninstallAlert) {
-            Button("Cancel", role: .cancel) { }
-            Button("Uninstall", role: .destructive) {
-                Task { @MainActor in
-                    isUninstalling = true
-                    defer { isUninstalling = false }
-
-                    do {
-                        try await HomebrewUninstaller.shared.uninstallPackage(name: packageName, cask: isCask)
-                        if isCask {
-                            invalidateCaskLookupCache()
-                        }
-                        await brewManager.loadInstalledPackages()
-                    } catch {
-                        printOS("Error uninstalling package \(packageName): \(error)")
-                    }
-                }
+        .alert("Uninstall \(packageName)?", isPresented: $showUninstallAlert, presenting: pendingUninstall) { request in
+            Button("Cancel", role: .cancel) {
+                brewManager.upgrades.cancelUninstall(request)
+                pendingUninstall = nil
             }
-        } message: {
+            Button("Uninstall", role: .destructive) { performUninstall(request) }
+        } message: { _ in
             Text("This will remove \(packageName) from your system.")
         }
     }
@@ -608,20 +591,21 @@ struct TapPackageRowView: View {
         }
     }
 
-    private func performUninstall() {
-        Task { @MainActor in
-            isUninstalling = true
-            defer { isUninstalling = false }
-
-            do {
-                try await HomebrewUninstaller.shared.uninstallPackage(name: packageName, cask: isCask)
-                if isCask {
-                    invalidateCaskLookupCache()
-                }
-                await brewManager.loadInstalledPackages()
-            } catch {
-                printOS("Error uninstalling package \(packageName): \(error)")
+    private func performUninstall(_ request: HomebrewUninstallRequest) {
+        pendingUninstall = nil
+        isUninstalling = true
+        let task = brewManager.startUninstall(request) { id in
+            try await HomebrewUninstaller.shared.uninstallPackage(name: id.fullName, cask: id.isCask)
+        } completion: { result in
+            isUninstalling = false
+            switch result {
+            case .success:
+                if request.id.isCask { invalidateCaskLookupCache() }
+                Task { await brewManager.loadInstalledPackages() }
+            case .failure(let error):
+                printOS("Error uninstalling package \(request.id.fullName): \(error)")
             }
         }
+        if task == nil { isUninstalling = false }
     }
 }

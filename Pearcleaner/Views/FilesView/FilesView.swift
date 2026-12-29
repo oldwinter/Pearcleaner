@@ -216,6 +216,13 @@ struct FilesView: View {
             printOS("Cannot uninstall Pearcleaner with this build.")
             return
         }
+        // Bind optional Brew cleanup before confirmation and the asynchronous file removal.
+        let selectedPath = appState.appInfo.path
+        let selectedCask = brew ? appState.appInfo.cask.flatMap { token in
+            HomebrewController.shared.installation(
+                HomebrewPackageID(name: token, isCask: true), resolveShortName: !token.contains("/")
+            )
+        } : nil
         showCustomAlert(
             enabled: confirmAlert, title: String(localized: "Warning"),
             message: String(localized: "Are you sure you want to remove these files?"),
@@ -297,19 +304,21 @@ struct FilesView: View {
 
                     // Process the next app if in external mode
                     processNextExternalApp(
-                        appWasRemoved: appWasRemoved, isInTrash: isInTrash)
+                        appWasRemoved: appWasRemoved, isInTrash: isInTrash,
+                        selectedCask: appState.appInfo.path == selectedPath ? selectedCask : nil)
 
                 }
             })
     }
 
     // Helper function to process the next external app
-    private func processNextExternalApp(appWasRemoved: Bool, isInTrash: Bool) {
+    private func processNextExternalApp(appWasRemoved: Bool, isInTrash: Bool, selectedCask: HomebrewInstallation?) {
         // Store the current app path before any removal
         let currentAppPath = appState.appInfo.path
 
         // Check if the current app requires brew cleanup (Is brew cleanup enabled, was main app bundle removed or was main bundle in Trash)
-        if brew && (appWasRemoved || isInTrash), let caskName = appState.appInfo.cask {
+        if brew && (appWasRemoved || isInTrash), let selectedCask {
+            let caskName = selectedCask.id.fullName
             // Set flag to show progress indicator
             updateOnMain {
                 appState.isBrewCleanupInProgress = true
@@ -321,7 +330,7 @@ struct FilesView: View {
                     try await HomebrewUninstaller.shared.uninstallPackage(
                         name: caskName,
                         cask: true,
-                        zap: true
+                        zap: true, selected: selectedCask
                     )
                 } catch {
                     printOS("Homebrew cleanup failed for \(caskName): \(error.localizedDescription)")

@@ -13,7 +13,7 @@ let home = ProcessInfo.processInfo.environment["HOME"]!
 func isOSArm() -> Bool { true }
 func printOS(_ message: String) {}
 extension String { var sortKey: String { self } }
-enum CurrentPage { case homebrew, updater; var title: String { "Brew" } }
+enum CurrentPage { case homebrew, updater, sparkle, appStore; var title: String { "Brew" } }
 enum Arch { case universal }
 typealias NSImage = Int
 struct SUAppcastItem {}
@@ -72,8 +72,9 @@ final class AppState {
     var log = ""
     func appendOutput(_ output: String, source: String) { log += output }
 }
-enum AppStoreUpdateChecker {
-    static func checkForUpdates(apps: [AppInfo]) async -> [UpdateableApp] { fatalError() }
+@MainActor enum AppStoreUpdateChecker {
+    static var offers: [UpdateableApp]?
+    static func checkForUpdates(apps: [AppInfo]) async -> [UpdateableApp] { offers! }
 }
 @MainActor enum SparkleUpdateChecker {
     static var checks = 0
@@ -143,7 +144,7 @@ struct HomebrewPinTests {
         // Hold only the first invocation. A duplicate reaches this executable
         // and records its arguments while the original child is still running.
         let gate = "gate-\(args[0])"
-        if isCask && files.fileExists(atPath: gate) {
+        if (isCask || files.fileExists(atPath: "gate-formula")) && files.fileExists(atPath: gate) {
             try files.moveItem(atPath: gate, toPath: gate + "-active")
             while files.fileExists(atPath: gate + "-active") { usleep(5_000) }
         }
@@ -524,6 +525,7 @@ struct HomebrewPinTests {
                 let folder = "Caskroom/\(name)/.metadata/1/123/Casks"
                 try files.createDirectory(atPath: folder, withIntermediateDirectories: true)
                 try Data().write(to: URL(fileURLWithPath: "\(folder)/\(name).rb"))
+                try writeReceipt("Caskroom/\(name)/.metadata", tap: "homebrew/cask")
             }
             await manager.refreshSpecificPackages(ids)
             let offers = await HomebrewUpdateChecker.checkForUpdates(apps: apps, includeFormulae: false)
@@ -1166,6 +1168,8 @@ struct HomebrewPinTests {
         }
         try Data().write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/1,42/123/Casks/sample.rb"))
         try Data(#"{"tap":"vendor/apps"}"#.utf8).write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json"))
+        try writeReceipt("Cellar/sample/1", tap: "homebrew/core")
+        if home.hasSuffix("/ownership") { return try await checkOwnership() }
         try await checkUpdater()
         for message in ["brew upgrade --cask 1password: Exit status 1", "Error: Invalid cask token: vendor/apps/sample"] {
             precondition(homebrewErrorDetail(HomebrewError.commandFailed(message)) == message)

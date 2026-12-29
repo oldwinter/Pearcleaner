@@ -80,6 +80,12 @@ class HomebrewUpdateChecker {
             }
         }
 
+        // Carry the installation from the scan across the asynchronous version check.
+        var installations: [HomebrewPackageID: HomebrewInstallation] = [:]
+        for package in installedCasks + installedFormulae {
+            installations[package.id] = HomebrewController.shared.installation(package.id)
+        }
+
         // Step 2: Check outdated using FAST hybrid API approach (~650ms)
         // Much faster than `brew outdated` command (~2.3s) - uses parallel API calls + .rb fallback for taps
         await GlobalConsoleManager.shared.appendOutput("Checking outdated packages (scanning \(installedCasks.count) casks", source: CurrentPage.updater.title)
@@ -174,7 +180,7 @@ class HomebrewUpdateChecker {
                 foundInRegion: nil,
                 fetchedReleaseNotes: nil,  // Homebrew doesn't provide release notes
                 appcastItem: nil,
-                homebrewPackageID: outdatedPkg.id
+                homebrewPackageID: outdatedPkg.id, homebrewSelection: installations[outdatedPkg.id].map { ($0.root, $0.versions) }
             )
             updateableApps.append(updateableApp)
         }
@@ -233,7 +239,7 @@ class HomebrewUpdateChecker {
                     isIOSApp: false,
                     foundInRegion: nil,
                     appcastItem: nil,
-                    homebrewPackageID: outdatedPkg.id
+                    homebrewPackageID: outdatedPkg.id, homebrewSelection: installations[outdatedPkg.id].map { ($0.root, $0.versions) }
                 )
                 updateableApps.append(updateableApp)
             }
