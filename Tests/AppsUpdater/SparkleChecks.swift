@@ -429,6 +429,53 @@ struct SparkleChecks {
             checkCallback(cached, callback, install: install, "\(label) resume")
         }
 
+        // Sparkle resolves each enclosure relative to the feed response URL.
+        // A profile query or redirect can change that base between requests.
+        let checkFeed = URL(string: "https://example.invalid/feed/appcast.xml?osVersion=13")!
+        let installFeed = URL(string: "https://example.invalid/feed/appcast.xml")!
+        let fullPath = "downloads/App.zip?build=200"
+        let deltaPath = "downloads/App.delta?build=200"
+        func enclosure(_ path: String, _ feed: URL, delta: Bool = false) -> SUAppcastItem {
+            let item = delta ? deltaItem("2.0") : SUAppcastItem("2.0", "200")
+            item.fileURL = URL(string: path, relativeTo: feed)!
+            return item
+        }
+        let checked = enclosure(fullPath, checkFeed)
+        let live = enclosure(fullPath, installFeed)
+        checked.deltaUpdates = ["100": enclosure(deltaPath, checkFeed, delta: true)]
+        let liveDelta = enclosure(deltaPath, installFeed, delta: true)
+        live.deltaUpdates = ["100": liveDelta]
+        checkCallback(checked, live, live: live, install: true, "relative full download across feed requests")
+        checkCallback(checked, liveDelta, live: live, install: true, "relative delta after parent refresh")
+        for path in ["/feed/\(fullPath)", "../feed/\(fullPath)", "//example.invalid/feed/\(fullPath)",
+                     "https://example.invalid/feed/\(fullPath)"] {
+            checkDownload(checked, enclosure(path, installFeed), install: true, "equivalent download \(path)")
+        }
+
+        // Round-trip the actual Foundation URL, including its original base.
+        let priorFeed = URL(string: "https://example.invalid/feed/appcast.xml?run=2")!
+        for callback in [enclosure(fullPath, priorFeed), enclosure(deltaPath, priorFeed, delta: true)] {
+            let original = callback.fileURL!
+            let data = try NSKeyedArchiver.archivedData(withRootObject: original as NSURL, requiringSecureCoding: true)
+            callback.fileURL = try NSKeyedUnarchiver.unarchivedObject(ofClass: NSURL.self, from: data) as URL?
+            check(callback.fileURL?.baseURL == priorFeed, "archived feed base")
+            checkDownload(checked, callback, install: true, "archived download \(original.relativeString)")
+        }
+
+        for base in ["https://other.invalid/feed/", "https://example.invalid/other/",
+                     "https://example.invalid:8443/feed/", "http://example.invalid/feed/"] {
+            let feed = URL(string: base + "appcast.xml")!
+            let changed = enclosure(fullPath, feed)
+            check(select([changed], using: installDriver(checked).bestValidUpdate) == nil, "changed parent \(base)")
+            checkDownload(checked, changed, "changed full download \(base)")
+            checkDownload(checked, enclosure(deltaPath, feed, delta: true), "changed delta download \(base)")
+        }
+        let changedQuery = enclosure("downloads/App.zip?build=201", installFeed)
+        check(select([changedQuery], using: installDriver(checked).bestValidUpdate) == nil, "changed parent query")
+        checkDownload(checked, changedQuery, "changed download query")
+        checkDownload(checked, enclosure("downloads/App.delta?build=201", installFeed, delta: true),
+                      "changed delta query")
+
         // Only the main enclosure carries the short version in older feeds.
         // Sparkle 2.8.0 displays the delta's own build in that case.
         let legacyRelease = SUAppcastItem("2.0", "200")

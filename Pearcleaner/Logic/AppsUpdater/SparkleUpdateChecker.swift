@@ -70,8 +70,12 @@ extension SUAppcastItem {
 
     /// Match the same offer across callbacks and a freshly loaded appcast.
     func matchesOffer(_ other: SUAppcastItem) -> Bool {
-        displayVersionString == other.displayVersionString && versionString == other.versionString &&
-            channel == other.channel && fileURL == other.fileURL && isDeltaUpdate == other.isDeltaUpdate
+        // Feed queries can change between requests. Compare the resolved
+        // enclosure URLs, including their own download queries.
+        guard let fileURL, let otherURL = other.fileURL else { return false }
+        return displayVersionString == other.displayVersionString && versionString == other.versionString &&
+            channel == other.channel && isDeltaUpdate == other.isDeltaUpdate &&
+            fileURL.absoluteURL == otherURL.absoluteURL
     }
 
     /// Match the full release or its listed delta for the installed build.
