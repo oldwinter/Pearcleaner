@@ -4,6 +4,7 @@
 //
 //  Created by Alin Lupascu on 3/20/24.
 //  Modified in the maintenance fork: share default application roots with the read-only CLI.
+//  Modified by oldwinter to invalidate orphan results at the shared exclusion list.
 //
 
 
@@ -412,7 +413,22 @@ class FolderSettingsManager: ObservableObject {
     static let shared = FolderSettingsManager()
     
     @Published var folderPaths: [String] = []
-    @Published var fileFolderPathsZ: [String] = []
+    @Published var fileFolderPathsZ: [String] = [] {
+        didSet {
+            // All entry points, including settings and deep links, edit this list.
+            // Stop the producer synchronously, before its next main-thread batch.
+            if orphanReview.record(previous: oldValue, current: fileFolderPathsZ) {
+                orphanSearcher?.stop()
+            }
+        }
+    }
+    private(set) var orphanReview = OrphanExclusionReview()
+    weak var orphanSearcher: ReversePathsSearcher?
+
+    func finishOrphanReview(_ revision: UUID?) {
+        orphanReview.finish(revision)
+    }
+
     @Published var fileFolderPathsApps: [String] = []
     private let appsKey = "settings.folders.apps"
     private let zombieKey = "settings.folders.zombie"

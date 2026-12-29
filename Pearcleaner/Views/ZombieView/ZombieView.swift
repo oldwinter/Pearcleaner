@@ -1,4 +1,4 @@
-// Modified by oldwinter to review selections and isolate progress across scans and inventory checks.
+// Modified by oldwinter to isolate orphan reviews across scans and shared exclusion edits.
 //
 //  ZombieView.swift
 //  Pearcleaner
@@ -38,7 +38,8 @@ struct ZombieView: View {
     @State private var currentSearcher: ReversePathsSearcher?
 
     private var fileReview: FileReview {
-        FileReview(files: sortedFiles, sizes: appState.zombieFile.fileSize,
+        FileReview(files: scanState.revision == fsm.orphanReview.revision ? sortedFiles : [],
+                   sizes: appState.zombieFile.fileSize,
                    selected: selectedZombieItemsLocal, filter: filter, home: home)
     }
 
@@ -54,14 +55,14 @@ struct ZombieView: View {
                             expand: { collapsedCategories.subtract($0.map(categorizeFile)) }
                         )
 
-                        if appState.orphanExclusionsChanged && !scanState.isRunning {
+                        if fsm.orphanReview.pending && !scanState.isRunning {
                             Text(inventoryFailed ? String(localized: "Installed apps could not be verified. Refresh to retry.") :
                                     String(localized: "Refresh to check whether previously excluded items can be shown."))
                                 .font(.callout)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
-                        if appState.zombieFile.fileSize.isEmpty && !scanState.isRunning && !appState.orphanExclusionsChanged {
+                        if appState.zombieFile.fileSize.isEmpty && !scanState.isRunning && !fsm.orphanReview.pending {
                             Text("No orphaned files found")
                                 .font(.title2)
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
@@ -213,8 +214,11 @@ struct ZombieView: View {
                     lastRefreshDate = Date()
                 }
             }
+            .onChange(of: fsm.orphanReview.revision) { _ in
+                applyExclusionChanges()
+            }
             .onChange(of: appState.zombieFile.fileSize) { _ in
-                if !appState.orphanExclusionsChanged || currentSearcher == nil {
+                if !fsm.orphanReview.pending {
                     selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
                 }
                 updateSortedFiles()
@@ -333,18 +337,38 @@ struct ZombieView: View {
     }
 
     private func invalidateSearch(restarting: Bool = false) {
-        scanState = OrphanScan(isRunning: restarting)
+        scanState = OrphanScan(isRunning: restarting, revision: scanState.revision)
         currentSearcher?.stop()
         currentSearcher = nil
-        selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
+        if !fsm.orphanReview.pending {
+            selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
+        }
+    }
+
+    private func applyExclusionChanges() {
+        let review = fsm.orphanReview
+        guard scanState.revision != review.revision else { return }
+        invalidateSearch()
+        scanState = OrphanScan(isRunning: false, revision: review.revision)
+        inventoryFailed = false
+        guard review.pending else { return }
+        let keywords = review.removed.filter { !$0.hasPrefix("/") }.map { $0.pearFormat() }
+        let stale = FileReview.cachedRows(forExclusions: review.removed, selected: selectedZombieItemsLocal,
+                                          sizes: appState.zombieFile.fileSize, icons: appState.zombieFile.fileIcon) { path in
+            guard !keywords.isEmpty else { return false }
+            let normalized = path.pearFormat()
+            return keywords.contains { normalized.contains($0) }
+        }
+        removeFromResults(stale)
     }
 
     private func startSearch() {
         guard appState.currentPage == .orphans else { return }
+        applyExclusionChanges()
         invalidateSearch(restarting: true)
         let request = scanState.id
         inventoryFailed = false
-        guard appState.orphanExclusionsChanged else {
+        guard fsm.orphanReview.pending else {
             scan(request, inventory: nil)
             return
         }
@@ -362,7 +386,7 @@ struct ZombieView: View {
                 }) else { return nil }
                 return try? OrphanInventory(roots: roots, userApplications: userApps)
             }.value
-            guard scanState.id == request else { return }
+            guard scanState.id == request, scanState.revision == fsm.orphanReview.revision else { return }
             guard appState.currentPage == .orphans else {
                 invalidateSearch()
                 return
@@ -373,7 +397,7 @@ struct ZombieView: View {
                 return
             }
             // Discard confirmations made while the previous results were still visible.
-            scanState = OrphanScan(isRunning: true)
+            scanState = OrphanScan(isRunning: true, revision: fsm.orphanReview.revision)
             scan(scanState.id, inventory: inventory)
         }
     }
@@ -385,15 +409,16 @@ struct ZombieView: View {
         if inventory == nil { selectedZombieItemsLocal.removeAll() }
         let searcher = ReversePathsSearcher(appState: appState, locations: locations, fsm: fsm,
                                             sortedApps: appState.sortedApps, inventory: inventory)
+        fsm.orphanSearcher = searcher
         currentSearcher = searcher
         appState.zombieFile = .empty
         searcher.reversePathsSearch(usesAppProgress: false) {
-            guard scanState.finish(request) else { return }
+            guard scanState.revision == fsm.orphanReview.revision, scanState.finish(request) else { return }
             currentSearcher = nil
             guard appState.currentPage == .orphans else { return }
             selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
             lastRefreshDate = Date()
-            appState.orphanExclusionsChanged = false
+            fsm.finishOrphanReview(scanState.revision)
             GlobalConsoleManager.shared.appendOutput("✓ Completed orphan file search\n", source: CurrentPage.orphans.title)
         }
     }
@@ -404,7 +429,8 @@ struct ZombieView: View {
     }
 
     private func startFileScan() {
-        guard !appState.orphanExclusionsChanged else { return }
+        applyExclusionChanges()
+        guard !fsm.orphanReview.pending else { return }
         startSearch()
     }
 
@@ -413,7 +439,8 @@ struct ZombieView: View {
         let request = scanState.id
         showCustomAlert(enabled: confirmAlert, title: String(localized: "Warning"), message: String(localized: "Are you sure you want to remove these files?"), style: .warning, onOk: {
             Task { @MainActor in
-                guard scanState.id == request, appState.currentPage == .orphans, fileReview.reviewedSelection == selection else { return }
+                guard scanState.id == request, scanState.revision == fsm.orphanReview.revision,
+                      appState.currentPage == .orphans, fileReview.reviewedSelection == selection else { return }
                 GlobalConsoleManager.shared.appendOutput("Starting deletion of \(selectedZombieItemsLocal.count) orphaned file(s)...\n", source: CurrentPage.orphans.title)
 
                 let selectedItemsArray = Array(selection)
@@ -421,7 +448,8 @@ struct ZombieView: View {
 
                 let result = FileManagerUndo.shared.deleteFiles(at: selectedItemsArray, bundleName: bundleName,
                                                                 reportTrashError: false)
-                guard scanState.id == request, appState.currentPage == .orphans else { return }
+                guard scanState.id == request, scanState.revision == fsm.orphanReview.revision,
+                      appState.currentPage == .orphans else { return }
                 guard result else {
                     appState.trashError = true
                     return
@@ -492,18 +520,13 @@ struct ZombieView: View {
 
     private func removeExclusion(_ path: String) {
         guard appState.currentPage == .orphans, fsm.fileFolderPathsZ.contains(path) else { return }
-        invalidateSearch()
-        appState.orphanExclusionsChanged = true
-        inventoryFailed = false
         fsm.removePathZ(path)
+        applyExclusionChanges()
         for (app, files) in ZombieFileStorage.shared.associatedFiles {
             for file in files where file.path == path {
                 ZombieFileStorage.shared.removeAssociation(appPath: app, zombieFilePath: file)
             }
         }
-
-        removeFromResults(FileReview.cachedRows(forExclusion: path, selected: selectedZombieItemsLocal,
-                                               sizes: appState.zombieFile.fileSize, icons: appState.zombieFile.fileIcon))
     }
 
     // Helper function to toggle category expansion

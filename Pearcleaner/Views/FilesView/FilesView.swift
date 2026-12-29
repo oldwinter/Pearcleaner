@@ -1,4 +1,4 @@
-// Modified by oldwinter to tie removal and queue updates to the reviewed app.
+// Modified by oldwinter to tie removal, delayed package sync and queue updates to the reviewed app.
 //  Modified by oldwinter for the unofficial build to leave existing Sentinel processes alone.
 //
 //  FilesView.swift
@@ -302,6 +302,29 @@ struct FilesView: View {
         // Check if the current app requires brew cleanup (Is brew cleanup enabled, was main app bundle removed or was main bundle in Trash)
         if brew && (appWasRemoved || isInTrash), let caskName = appState.appInfo.cask {
             // Set flag to show progress indicator
+            // Retire the moved entry now. The asynchronous command works on a
+            // snapshot, so it can never remove a later drop at the same path.
+            let owner = self.appState
+            let appID = owner.appInfo.id
+            let source = owner.appInfo.cask
+            let appState = FileCleanup(paths: owner.externalPaths) { owner.isBrewCleanupInProgress = $0 }
+            if let index = owner.externalPaths.firstIndex(of: currentAppPath) {
+                owner.externalPaths.remove(at: index)
+            }
+            // A refresh can publish empty then the same ID within one render pass.
+            let observation = owner.$appInfo.sink { [weak appState] app in
+                if app.id != appID || app.path != currentAppPath || app.cask != source {
+                    appState?.isBrewCleanupInProgress = false
+                }
+            }
+            @MainActor func processRemainingApps(appWasRemoved: Bool) async {
+                defer { observation.cancel() }
+                guard owner.currentPage == .applications, owner.currentView == .files,
+                      owner.appInfo.id == appID, owner.appInfo.path == currentAppPath,
+                      appState.canAdvance(owner.externalPaths, removed: currentAppPath) else { return }
+                await self.processRemainingApps(appWasRemoved: appWasRemoved)
+            }
+
             updateOnMain {
                 appState.isBrewCleanupInProgress = true
             }

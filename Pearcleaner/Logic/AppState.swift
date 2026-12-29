@@ -3,7 +3,6 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 10/31/23.
-//  Modified by oldwinter to remember pending orphan reviews across page changes.
 //
 
 import AlinFoundation
@@ -25,7 +24,6 @@ class AppState: ObservableObject {
 
     @Published var appInfo: AppInfo
     @Published var zombieFile: ZombieFile
-    @Published var orphanExclusionsChanged = false
     @Published var sortedApps: [AppInfo] = []
     @Published var selectedItems = Set<URL>()
     @Published var currentView = CurrentDetailsView.empty

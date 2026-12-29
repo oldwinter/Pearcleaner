@@ -1,16 +1,72 @@
-// Added by oldwinter for the unofficial maintenance fork, including scan and move ownership.
+// Added by oldwinter for the unofficial maintenance fork, including review and cleanup ownership.
 
 import Foundation
+
+// A removed rule stays pending across page changes, even if a second edit
+// restores the original list before SwiftUI renders the first change.
+struct OrphanExclusionReview {
+    private(set) var revision: UUID?
+    private(set) var removed = Set<String>()
+    var pending: Bool { !removed.isEmpty }
+
+    mutating func record(previous: [String], current: [String]) -> Bool {
+        let changes = Set(previous).subtracting(current)
+        guard !changes.isEmpty else { return false }
+        revision = UUID()
+        removed.formUnion(changes)
+        return true
+    }
+
+    mutating func finish(_ reviewed: UUID?) {
+        guard reviewed == revision else { return }
+        removed.removeAll()
+    }
+}
 
 // Inventory verification and streaming belong to the orphan page, not the app search.
 struct OrphanScan {
     let id = UUID()
     private(set) var isRunning: Bool
+    let revision: UUID?
+
+    init(isRunning: Bool, revision: UUID? = nil) {
+        self.isRunning = isRunning
+        self.revision = revision
+    }
 
     mutating func finish(_ request: UUID) -> Bool {
         guard isRunning, id == request else { return false }
         isRunning = false
         return true
+    }
+}
+
+// The files pane has a single progress indicator. A previous command may
+// finish after its replacement, including another command for the same app.
+@MainActor
+final class FileCleanup {
+    private static weak var active: FileCleanup?
+    private let progress: (Bool) -> Void
+    var externalPaths: [URL]
+
+    init(paths: [URL], progress: @escaping (Bool) -> Void) {
+        externalPaths = paths
+        self.progress = progress
+        Self.active = self
+    }
+
+    var isBrewCleanupInProgress = false {
+        didSet {
+            guard Self.active === self else { return }
+            progress(isBrewCleanupInProgress)
+            if !isBrewCleanupInProgress { Self.active = nil }
+        }
+    }
+
+    func canAdvance(_ queue: [URL], removed path: URL) -> Bool {
+        // Accept appended drops, but leave replaced/reordered queues and a
+        // newly queued copy of the removed path to their current reviewer.
+        Self.active === self && queue.starts(with: externalPaths) && !queue.contains(path)
     }
 }
 
@@ -58,9 +114,10 @@ struct FileReview {
 
     // A saved exclusion has no directory flag. Invalidate both URL spellings without
     // inspecting the file, following a link or restoring an unverified candidate.
-    static func cachedRows<Icon>(forExclusion path: String, selected: Set<URL>,
-                                 sizes: [URL: Int64], icons: [URL: Icon]) -> Set<URL> {
-        selected.union(sizes.keys).union(icons.keys).filter { $0.path == path }
+    static func cachedRows<Icon>(forExclusions paths: Set<String>, selected: Set<URL>,
+                                 sizes: [URL: Int64], icons: [URL: Icon],
+                                 matchesKeyword: (String) -> Bool = { _ in false }) -> Set<URL> {
+        selected.union(sizes.keys).union(icons.keys).filter { paths.contains($0.path) || matchesKeyword($0.path) }
     }
 
     struct Removal: Equatable {

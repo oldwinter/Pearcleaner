@@ -1,4 +1,4 @@
-// Added by oldwinter for the unofficial maintenance fork, including late scan and move callbacks.
+// Added by oldwinter for the unofficial maintenance fork, including late scan and cleanup callbacks.
 import Foundation
 
 let home = "/Users/Fixture"
@@ -111,9 +111,9 @@ for name in ["org.cups.PrintingPrefs.plist", "group.is.workflow.my.app", "com.ap
     let folder = URL(fileURLWithPath: path, isDirectory: true)
     let similar = URL(fileURLWithPath: path + ".old", isDirectory: false)
     let prior: Set<URL> = [log, similar, file]
-    let rows = FileReview.cachedRows(forExclusion: path, selected: prior, sizes: [folder: 1], icons: [file: 1])
+    let rows = FileReview.cachedRows(forExclusions: [path], selected: prior, sizes: [folder: 1], icons: [file: 1])
     precondition(rows == [file, folder] && prior.subtracting(rows) == [log, similar])
-    precondition(FileReview.cachedRows(forExclusion: path, selected: [log], sizes: sizes, icons: [log: 1]).isEmpty)
+    precondition(FileReview.cachedRows(forExclusions: [path], selected: [log], sizes: sizes, icons: [log: 1]).isEmpty)
     let checking = FileReview(files: [log], sizes: [log: 1], selected: [log, similar], filter: .init())
     precondition(checking.reviewedSelection == nil && !checking.selectable.contains(file))
 }
@@ -171,6 +171,48 @@ scan = OrphanScan(isRunning: true)
 let activeID = scan.id
 precondition(!scan.finish(oldID) && !scan.finish(inventoryID) && scan.isRunning)
 precondition(scan.finish(activeID) && !scan.isRunning && !scan.finish(activeID))
+
+// Settings can edit exclusions without a mounted orphan view. Initial load,
+// duplicate removal and reordering must not turn a normal scan into a recheck.
+var exclusions = OrphanExclusionReview()
+let rules = [cache.path, log.path]
+precondition(!exclusions.record(previous: [], current: rules))
+precondition(!exclusions.record(previous: rules + [cache.path], current: rules.reversed()))
+precondition(!exclusions.pending)
+let ordinary = OrphanScan(isRunning: true, revision: exclusions.revision)
+precondition(exclusions.record(previous: rules, current: [log.path]))
+let verifying = OrphanScan(isRunning: true, revision: exclusions.revision)
+precondition(ordinary.revision != verifying.revision && exclusions.pending)
+precondition(!exclusions.record(previous: [log.path], current: rules))
+precondition(exclusions.record(previous: rules, current: []))
+exclusions.finish(ordinary.revision)
+exclusions.finish(verifying.revision)
+precondition(exclusions.pending && exclusions.removed == Set(rules))
+let staleRows = FileReview.cachedRows(forExclusions: exclusions.removed, selected: [cache, shared],
+                                      sizes: sizes, icons: [log: 1])
+precondition(staleRows == [cache, log])
+let retained = Set([cache, shared]).subtracting(staleRows)
+exclusions.finish(exclusions.revision)
+precondition(!exclusions.pending && review(retained).reviewedSelection == [shared])
+
+// Only the active sync may advance a queue or clear its progress, regardless
+// of command outcome. A drop at the old path is a new request.
+MainActor.assumeIsolated {
+    var progress = [Bool]()
+    let first = FileCleanup(paths: [app, otherCopy]) { progress.append($0) }
+    first.isBrewCleanupInProgress = true
+    first.externalPaths.removeFirst()
+    precondition(first.canAdvance([otherCopy, inner], removed: app))
+    precondition(!first.canAdvance([inner, otherCopy], removed: app))
+    precondition(!first.canAdvance([otherCopy, app], removed: app))
+    let next = FileCleanup(paths: []) { progress.append($0) }
+    next.isBrewCleanupInProgress = true
+    first.isBrewCleanupInProgress = false
+    precondition(!first.canAdvance([otherCopy], removed: app) && progress == [true, true])
+    precondition(next.canAdvance([], removed: app))
+    next.isBrewCleanupInProgress = false
+    precondition(!next.canAdvance([], removed: app) && progress == [true, true, false])
+}
 
 // The batch can fail or silently skip the main bundle. Keep every effect in memory.
 for plan in [removal(app, [app])!, removal(inner, [app, preference], wrapped: true)!] {
