@@ -54,6 +54,7 @@ func loadAppsAsync(folderPaths: [String], useStreaming: Bool) async { fatalError
     static var gate: CheckedContinuation<Void, Never>?
     static var checked: [HomebrewPackageID] = []
     static var version = "2"
+    static var apiBuild: String?
     static func result() async -> String {
         let answer = version
         if paused { await withCheckedContinuation { gate = $0 } }
@@ -76,11 +77,14 @@ final class AppState {
 }
 @MainActor enum AppStoreUpdateChecker {
     static var offers: [UpdateableApp]?
+    static var pause = false
+    static var gate: CheckedContinuation<Void, Never>?
     static var current = Set<URL>()
     static var checks = 0
     static func checkForUpdates(apps: [AppInfo], onCurrent: (@Sendable (URL) -> Void)? = nil) async -> [UpdateableApp] {
         checks += 1
         for app in apps where current.contains(app.path) { onCurrent?(app.path) }
+        if pause { await withCheckedContinuation { gate = $0 } }
         return offers!
     }
 }
@@ -124,6 +128,9 @@ extension HomebrewController {
     func getOutdatedPackagesHybrid(formulae: [InstalledPackage], casks: [InstalledPackage], onCurrent: ((HomebrewPackageID) -> Void)? = nil) async -> [HomebrewOutdatedPackage] {
         await MainActor.run { VersionProbe.checked += (formulae + casks).map(\.id) }
         let version = await VersionProbe.result()
+        if let build = await VersionProbe.apiBuild, let id = casks.first?.id {
+            return await compareCore(casks, latestVersions: [id: (version, build)], onCurrent: onCurrent).outdated
+        }
         if version.isEmpty { return [] } // Unavailable lookup
         if version == "current" {
             casks.forEach { onCurrent?($0.id) }
@@ -200,10 +207,10 @@ struct HomebrewPinTests {
         if files.fileExists(atPath: "interrupt-\(args[0])") { exit(25) }
     }
 
-    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false, id: UUID = UUID(), store: Bool = false) -> AppInfo {
+    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false, id: UUID = UUID(), store: Bool = false, build: String? = nil) -> AppInfo {
         AppInfo(
             id: id, path: URL(fileURLWithPath: home + "/\(name).app"), bundleIdentifier: "invalid.example.\(name)",
-            appName: "Sample", appVersion: "1", appBuildNumber: nil, appIcon: nil, webApp: false, wrapped: wrapped,
+            appName: "Sample", appVersion: "1", appBuildNumber: build, appIcon: nil, webApp: false, wrapped: wrapped,
             system: false, arch: .universal, cask: cask, steam: false, hasSparkle: !store, isAppStore: store,
             adamID: nil, autoUpdates: auto, bundleSize: 0, lipoSavings: nil, fileSize: [:], fileIcon: [:],
             creationDate: nil, contentChangeDate: nil, lastUsedDate: nil, dateAdded: nil, entitlements: nil, teamIdentifier: nil

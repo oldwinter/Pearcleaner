@@ -5,6 +5,7 @@
 //  Created by Alin Lupascu on 10/13/25.
 //
 
+// Modified by oldwinter to report confirmed current versions through the App Store callback.
 import Foundation
 import CommerceKit
 import StoreFoundation

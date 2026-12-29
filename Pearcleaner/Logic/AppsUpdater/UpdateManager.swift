@@ -46,6 +46,7 @@ class UpdateManager: ObservableObject {
     @Published private var appClaims: [UUID: AppClaim] = [:]
     private let completedPaths = PassthroughSubject<URL, Never>()
     private var lastCaskPaths: [URL: String] = [:]
+    private var linksAtScanStart: [URL: HomebrewPackageID] = [:]
     var isUpdatingAll: Bool { !pendingBatch.isEmpty }
     var totalAppsToUpdate: Int { isUpdatingAll ? batchSize : 0 }
 
@@ -336,8 +337,9 @@ class UpdateManager: ObservableObject {
         }
         guard !isPinned(app), !isPinned(cask: freshAppInfo.cask, path: freshAppInfo.path) else { return nil }
         var invalidated = false
+        let owner = brewOperations.upgrades.linkedCasks[freshAppInfo.path.brewBundleURL]
         let observation = brewOperations.installationChanged.sink { id in
-            if id.matchesCask(freshAppInfo.cask) { invalidated = true }
+            if id == owner || id.matchesCask(freshAppInfo.cask) { invalidated = true }
         }
         defer { observation.cancel() }
 
@@ -426,6 +428,9 @@ class UpdateManager: ObservableObject {
         // has already changed an installation. The next scan starts fresh.
         var completed = Set<URL>()
         let completions = completedPaths.sink { completed.insert($0) }
+        // Browse can drop a Caskroom link before notifying us of removal.
+        // A renamed or newly adopted app may have no cask hint in AppInfo.
+        linksAtScanStart = brewOperations.upgrades.linkedCasks
         var invalidated = Set<HomebrewPackageID>()
         let observation = brewOperations.installationChanged.sink { invalidated.insert($0) }
         var changedPins = Set<HomebrewPackageID>()
@@ -433,6 +438,7 @@ class UpdateManager: ObservableObject {
             if let ids = note.object as? Set<HomebrewPackageID> { changedPins.formUnion(ids) }
         }
         defer {
+            linksAtScanStart = [:]
             pins.cancel()
             observation.cancel()
             completions.cancel()
@@ -442,16 +448,11 @@ class UpdateManager: ObservableObject {
 
         // Clear only idle results. Recompute ownership again when each
         // checker returns: the user can start or stop work in the meantime.
-        let wasInvalid = lastScanDate == nil
         var occupied = Set<HomebrewPackageID>()
         let activity = brewOperations.$upgrades.sink { occupied.formUnion($0.busyCasks) }
         defer { activity.cancel() }
 
         // Determine which sources to scan
-        var enabled = Set<UpdateSource>()
-        if checkAppStore { enabled.insert(.appStore) }
-        if checkHomebrew { enabled.insert(.homebrew) }
-        if checkSparkle { enabled.insert(.sparkle) }
         let sourcesToScan: Set<UpdateSource>
         if let sources = sources {
             // Selective scan - only scan specified sources
@@ -465,7 +466,7 @@ class UpdateManager: ObservableObject {
             // Don't clear hiddenUpdates - will be rebuilt at end
         } else {
             // Full scan - scan all enabled sources (current behavior)
-            sourcesToScan = enabled
+            sourcesToScan = enabledSources
 
             updatesBySource = updatesBySource.mapValues { $0.filter(isActive) }.filter { !$0.value.isEmpty }
             hiddenUpdates = []  // Clear to prevent stale entries (will be rebuilt from persistent storage)
@@ -639,28 +640,34 @@ class UpdateManager: ObservableObject {
 
         await processSourceResults(source: .unsupported, apps: unsupportedApps)
 
-        // A partial scan replaces only the evidence from the requested
-        // sources. Never infer Current from a missing offer or a cask hint.
+        // lastScanDate only decides whether a full scan is due. Replace
+        // evidence from the requested sources even while that scan is due.
+        // Settings and the app inventory may change while a checker awaits.
+        func sameInstallation(_ lhs: AppInfo, _ rhs: AppInfo) -> Bool {
+            lhs.bundleIdentifier == rhs.bundleIdentifier && lhs.cask == rhs.cask &&
+                lhs.creationDate == rhs.creationDate && lhs.contentChangeDate == rhs.contentChangeDate &&
+                lhs.appVersion == rhs.appVersion && lhs.appBuildNumber == rhs.appBuildNumber
+        }
+        let enabled = enabledSources
         let retained = enabled.subtracting(sourcesToScan)
+        let installed = Dictionary(AppState.shared.sortedApps.lazy.map { ($0.path, $0) },
+                                   uniquingKeysWith: { first, _ in first })
         let offered = Set(updatesBySource.filter { $0.key != .current }.values.flatMap { $0.map(\.appInfo.path) })
         let previous = Dictionary(updatesBySource[.current, default: []].map { ($0.appInfo.path, $0) },
                                   uniquingKeysWith: { first, _ in first })
-        let currentApps = visibleApps.compactMap { app -> UpdateableApp? in
-            guard !app.webApp, !offered.contains(app.path), !completed.contains(app.path.brewBundleURL) else { return nil }
-            var evidence = comparisons[app.path, default: []]
-            if !wasInvalid, var row = previous[app.path], row.appInfo.bundleIdentifier == app.bundleIdentifier,
-               row.appInfo.creationDate == app.creationDate, row.appInfo.contentChangeDate == app.contentChangeDate,
-               row.appInfo.appVersion == app.appVersion, row.appInfo.appBuildNumber == app.appBuildNumber,
-               row.appInfo.cask == app.cask {
-                var prior = row.currentSources.intersection(retained)
-                if !app.hasSparkle { prior.remove(.sparkle) }
-                if !app.isAppStore { prior.remove(.appStore) }
-                evidence.formUnion(prior)
-                guard !evidence.isEmpty else { return nil }
+        let currentApps = visibleApps.compactMap { scanned -> UpdateableApp? in
+            guard let app = installed[scanned.path], sameInstallation(scanned, app),
+                  !app.webApp, !offered.contains(app.path), !completed.contains(app.path.brewBundleURL) else { return nil }
+            var evidence = comparisons[app.path, default: []].intersection(enabled)
+            let prior = previous[app.path].flatMap { sameInstallation($0.appInfo, app) ? $0 : nil }
+            if let prior { evidence.formUnion(prior.currentSources.intersection(retained)) }
+            if !app.hasSparkle { evidence.remove(.sparkle) }
+            if !app.isAppStore { evidence.remove(.appStore) }
+            guard !evidence.isEmpty else { return nil }
+            if var row = prior {
                 row.currentSources = evidence
                 return row
             }
-            guard !evidence.isEmpty else { return nil }
             return UpdateableApp(
                 appInfo: app,
                 availableVersion: app.appVersion,  // Already up-to-date
@@ -686,9 +693,7 @@ class UpdateManager: ObservableObject {
 
         // The checker may have deliberately skipped an app before it was unpinned.
         let uncertain = changedPins.union(invalidated).union(occupied)
-        if sources == nil || sourcesToScan.contains(.homebrew) || !wasInvalid {
-            await processSourceResults(source: .current, apps: currentApps, invalidated: uncertain)
-        }
+        await processSourceResults(source: .current, apps: currentApps, invalidated: uncertain)
 
         // Rebuild hidden apps list for display
         // This ensures ALL hidden apps appear in the sidebar, even those without updates
@@ -708,6 +713,14 @@ class UpdateManager: ObservableObject {
         // Clear task reference on completion
         currentScanTask = nil
 
+    }
+
+    private var enabledSources: Set<UpdateSource> {
+        var enabled = Set<UpdateSource>()
+        if checkAppStore { enabled.insert(.appStore) }
+        if checkHomebrew { enabled.insert(.homebrew) }
+        if checkSparkle { enabled.insert(.sparkle) }
+        return enabled
     }
 
     /// Rebuild hidden apps list from storage for display in sidebar
@@ -781,7 +794,9 @@ class UpdateManager: ObservableObject {
         let sortedApps = apps.filter { app in
             guard !isPinned(app, casks: casks) else { return false }
             if let package = app.homebrewPackageID { return !superseded.contains(package) }
-            guard !livePaths.contains(app.appInfo.path.brewBundleURL) else { return false }
+            let path = app.appInfo.path.brewBundleURL
+            guard !livePaths.contains(path) else { return false }
+            if let owner = linksAtScanStart[path], invalidated.contains(owner) { return false }
             let token = caskToken(for: app.appInfo, in: casks)
             return !invalidated.contains { $0.matchesCask(token) }
         }.sorted { $0.appInfo.appName.sortKey < $1.appInfo.appName.sortKey }
@@ -936,6 +951,7 @@ class UpdateManager: ObservableObject {
         for source in [UpdateSource.sparkle, .appStore, .current] where package.isCask {
             updatesBySource[source]?.removeAll { app in
                 guard appClaims[app.id]?.cask == package ||
+                      linksAtScanStart[app.appInfo.path.brewBundleURL] == package ||
                       package.matchesCask(caskToken(for: app.appInfo, in: casks)) else { return false }
                 // A queued driver must revalidate at its slot. A running
                 // driver still owns progress and the terminal diagnostic.

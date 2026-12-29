@@ -108,6 +108,10 @@ def sources():
         + section(source, "    private func requireUnpinned", "    func upgradeAllPackages")
         + section(source, "    func getBrewVersion()", "    func getLatestBrewVersionFromGitHub()")
         + section(source, "    func updateBrew()", "    func runDoctor()")
+        # Feed the real Core comparison a synthetic API result after the network stage.
+        + "    func compareCore(_ packages: [InstalledPackage], latestVersions: [HomebrewPackageID: (String, String?)], "
+          "onCurrent: ((HomebrewPackageID) -> Void)?) async -> (outdated: [HomebrewOutdatedPackage], apiFailed: [InstalledPackage]) {\n"
+        + section(source, "        // Track packages that failed API lookup", "    /// Check tap packages by reading")
         + "}\n"
     )
     for prefix in ("/opt/homebrew", "/usr/local"):

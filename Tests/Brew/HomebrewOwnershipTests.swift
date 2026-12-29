@@ -72,10 +72,129 @@ extension HomebrewPinTests {
             print(condition ? "PASS" : "FAIL", label, commands().debugDescription)
             if !condition { failures += 1 }
         }
+        try await checkCoreBuilds(expect)
+        try await checkRemovalDuringScan(expect)
         try await checkInstallationChanges(expect)
         try await checkActiveScans(expect)
         try await checkAlternateOwners(expect)
         if failures > 0 { print("Ownership failures", failures); exit(1) }
+    }
+
+    static func checkCoreBuilds(_ expect: (Bool, String) -> Void) async throws {
+        let app = sampleApp(cask: "sample", build: "100")
+        AppState.shared.sortedApps = [app]
+        try writeReceipt("Caskroom/sample/.metadata", tap: "homebrew/cask")
+        VersionProbe.version = "1"
+        for build in ["100", "200", "99"] {
+            VersionProbe.apiBuild = build
+            let result = await HomebrewUpdateChecker.scan(apps: [app], includeFormulae: false, showAutoUpdatesInHomebrew: true)
+            expect(result.updates.isEmpty && result.currentPaths == (build == "200" ? [] : [app.path]),
+                   "Core same release, API build \(build)")
+        }
+        VersionProbe.apiBuild = nil
+        VersionProbe.version = "2"
+        AppState.shared.sortedApps = []
+        try writeReceipt("Caskroom/sample/.metadata", tap: "vendor/apps")
+    }
+
+    static func checkRemovalDuringScan(_ expect: (Bool, String) -> Void) async throws {
+        typealias Feed = SparkleUpdateChecker
+        typealias Store = AppStoreUpdateChecker
+        let target = sampleApp(cask: nil, name: "Renamed")
+        let store = sampleApp(cask: nil, name: "Shop", store: true)
+        let current = sampleApp(cask: nil, name: "Current")
+        let copy = sampleApp(cask: nil, name: "Other/Renamed")
+        let linked = [target, store, current]
+        let root = "Caskroom/sample"
+        func link(_ app: AppInfo) -> String { root + "/1,42/" + app.path.lastPathComponent }
+        for app in linked { try files.createSymbolicLink(atPath: link(app), withDestinationPath: app.path.path) }
+        AppState.shared.sortedApps = linked + [copy]
+        let early = Feed.offer(target), other = Feed.offer(copy), shop = Feed.offer(store, source: .appStore)
+        Feed.current = [current.path]
+        Feed.offers = [early, other]
+        Store.offers = [shop]
+        let manager = HomebrewManager()
+        for route in ["Browse", "external", "early offer"] {
+            let updater = UpdateManager()
+            updater.observePins()
+            updater.checkSparkle = true
+            updater.checkAppStore = true
+            updater.checkHomebrew = false
+            await manager.loadInstalledPackages()
+            precondition(linked.allSatisfy { manager.upgrades.linkedCasks[$0.path.brewBundleURL] == cask })
+            Feed.pause = route != "early offer"
+            Store.pause = true
+            let scan = Task { await updater.scanForUpdates() }
+            try await waitUntil { Store.gate != nil && (Feed.pause ? Feed.gate != nil : !updater.scanningSources.contains(.sparkle)) }
+            var recheck: Task<UpdateableApp?, Never>?
+            if route == "early offer" {
+                Feed.pause = true
+                recheck = Task { await updater.recheckUpdate(for: early) }
+                try await waitUntil { Feed.gate != nil }
+            }
+            // Only the synthetic receipt tree disappears. AppState still holds the old inventory.
+            if route == "external" {
+                try files.moveItem(atPath: root, toPath: "absent")
+                await manager.loadInstalledPackages()
+            } else {
+                let request = manager.prepareUninstall(cask)!
+                let removal = manager.startUninstall(request) { _ in
+                    try files.moveItem(atPath: root, toPath: "absent")
+                } completion: { result in precondition((try? result.get()) != nil) }
+                await removal!.value
+            }
+            precondition(manager.upgrades.linkedCasks.isEmpty)
+            Feed.gate?.resume(returning: Feed.offers!)
+            Store.gate!.resume()
+            Feed.gate = nil
+            Store.gate = nil
+            Feed.pause = false
+            Store.pause = false
+            await scan.value
+            if let recheck {
+                let result = await recheck.value
+                expect(result == nil, "Removed path cannot return via single-app recheck")
+            }
+            expect(updater.updatesBySource[.sparkle]?.map(\.id) == [other.id] &&
+                   updater.updatesBySource[.appStore]?.isEmpty == true, "Removed path and same-name copy \(route)")
+            expect(updater.updatesBySource[.current]?.isEmpty == true && updater.lastScanDate == nil,
+                   "Removed path cannot be Current \(route)")
+            var starts = 0
+            updater.observeOtherSource = { _, _, _ in starts += 1 }
+            await updater.updateApp(early)
+            await updater.updateApp(shop)
+            expect(starts == 0, "Stale offers never reach either driver \(route)")
+            try files.moveItem(atPath: "absent", toPath: root)
+            await manager.loadInstalledPackages()
+            await updater.scanForUpdates()
+            expect(updater.totalUpdateCount == 3 && updater.updatesBySource[.current]?.first?.appInfo.path == current.path,
+                   "New scan accepts restored links \(route)")
+        }
+        let active = UpdateManager()
+        active.observePins()
+        active.updatesBySource[.appStore] = [shop]
+        active.pauseStore = true
+        let work = Task { await active.updateApp(shop) }
+        try await waitUntil { active.storeGate != nil && active.updatesBySource[.appStore]?.first?.progress == 0.45 }
+        Store.pause = true
+        let scan = Task { await active.scanForUpdates(sources: [.appStore]) }
+        try await waitUntil { Store.gate != nil }
+        try files.moveItem(atPath: root, toPath: "absent")
+        await manager.loadInstalledPackages()
+        Store.gate!.resume()
+        Store.gate = nil
+        Store.pause = false
+        await scan.value
+        expect(active.updatesBySource[.appStore]?.map(\.progress) == [0.45], "Removal preserves active driver progress")
+        active.storeGate!.resume()
+        await work.value
+        try files.moveItem(atPath: "absent", toPath: root)
+        for app in linked { try files.removeItem(atPath: link(app)) }
+        await manager.loadInstalledPackages()
+        AppState.shared.sortedApps = []
+        Feed.current = []
+        Feed.offers = nil
+        Store.offers = nil
     }
 
     static func checkInstallationChanges(_ expect: (Bool, String) -> Void) async throws {
@@ -1339,6 +1458,98 @@ extension HomebrewPinTests {
         AppState.shared.sortedApps = []
     }
 
+    static func checkPartialCurrent(_ check: (Bool, String) -> Void) async throws {
+        let beta = sampleApp(cask: nil, name: "Beta")
+        let error = sampleApp(cask: nil, name: "Error")
+        let fresh = sampleApp(cask: nil, name: "Fresh")
+        let both = sampleApp(cask: "sample")
+        let store = sampleApp(cask: nil, name: "Store", store: true)
+        let other = sampleApp(cask: nil, name: "Other", store: true)
+        AppState.shared.sortedApps = [beta, error, fresh, both, store, other]
+        defer {
+            AppState.shared.sortedApps = []
+            SparkleUpdateChecker.current = []
+            SparkleUpdateChecker.offers = nil
+            SparkleUpdateChecker.duringCheck = nil
+            AppStoreUpdateChecker.current = []
+            AppStoreUpdateChecker.offers = []
+            VersionProbe.version = "2"
+        }
+        let updater = UpdateManager()
+        updater.observePins()
+        updater.checkSparkle = true
+        updater.checkAppStore = true
+        func row(_ app: AppInfo) -> UpdateableApp? {
+            updater.updatesBySource[.current]?.first { $0.appInfo.path == app.path }
+        }
+
+        // A selective check can be the very first scan of the session.
+        VersionProbe.checked = []
+        let initialStore = AppStoreUpdateChecker.checks
+        SparkleUpdateChecker.offers = []
+        SparkleUpdateChecker.current = [beta.path, error.path, both.path]
+        await updater.scanIfNeeded(sources: [.sparkle])
+        check(row(beta)?.currentSources == [.sparkle] && row(both)?.currentSources == [.sparkle] &&
+              row(fresh) == nil && updater.lastScanDate == nil && VersionProbe.checked.isEmpty &&
+              AppStoreUpdateChecker.checks == initialStore, "T07d first selective scan records only its own comparisons")
+
+        VersionProbe.version = "current"
+        AppStoreUpdateChecker.current = [store.path]
+        let update = SparkleUpdateChecker.offer(other, source: .appStore)
+        AppStoreUpdateChecker.offers = [update]
+        await updater.scanIfNeeded()
+        let original = row(both)?.id
+        check(row(both)?.currentSources == [.homebrew, .sparkle] && row(store) != nil &&
+              row(beta) != nil && row(error) != nil && row(fresh) == nil && updater.lastScanDate != nil,
+              "T07d first full scan records both sources")
+
+        // A successful update invalidates the full scan, not every other row.
+        await updater.updateApp(update)
+        precondition(updater.lastScanDate == nil && updater.refreshed == 1)
+        VersionProbe.checked = []
+        let storeChecks = AppStoreUpdateChecker.checks
+        updater.includeSparklePreReleases = true
+        SparkleUpdateChecker.current = [fresh.path]
+        SparkleUpdateChecker.offers = [SparkleUpdateChecker.offer(beta)]
+        await updater.scanIfNeeded(sources: [.sparkle])
+        check(updater.updatesBySource[.sparkle]?.first?.appInfo.path == beta.path && row(beta) == nil,
+              "T07d new offer displaces Current")
+        check(row(error) == nil && row(fresh)?.currentSources == [.sparkle], "T07d error expires and new proof appears")
+        check(row(both)?.currentSources == [.homebrew] && row(both)?.id == original && row(store) != nil &&
+              AppStoreUpdateChecker.checks == storeChecks && VersionProbe.checked.isEmpty && updater.lastScanDate == nil,
+              "T07d retain only unrelated proof without a second lookup")
+
+        // A pin notification on an unrelated formula has the same cache effect.
+        await updater.scanIfNeeded()
+        precondition(updater.lastScanDate != nil)
+        NotificationCenter.default.post(name: .homebrewPinsChanged, object: Set([formula]))
+        precondition(updater.lastScanDate == nil)
+        VersionProbe.checked = []
+        let sparkleChecks = SparkleUpdateChecker.checks
+        AppStoreUpdateChecker.offers = []
+        AppStoreUpdateChecker.current = [other.path]
+        await updater.scanIfNeeded(sources: [.appStore])
+        check(row(store) == nil && row(other)?.currentSources == [.appStore] && row(fresh) != nil &&
+              row(beta) == nil && row(both) != nil && updater.lastScanDate == nil &&
+              SparkleUpdateChecker.checks == sparkleChecks && VersionProbe.checked.isEmpty,
+              "T07d selective Store after unrelated pin leaves full scan due")
+
+        // A suspended checker cannot restore stale membership or a disabled source.
+        SparkleUpdateChecker.current = [beta.path, fresh.path, both.path, error.path]
+        SparkleUpdateChecker.offers = []
+        SparkleUpdateChecker.duringCheck = {
+            updater.checkAppStore = false
+            AppState.shared.sortedApps = [sampleApp(cask: "replacement", name: "Beta"), both, error, store, other]
+            try! pinSample()
+            NotificationCenter.default.post(name: .homebrewPinsChanged, object: Set([cask]))
+        }
+        await updater.scanIfNeeded(sources: [.sparkle])
+        check(row(beta) == nil && row(fresh) == nil && row(both) == nil && row(other) == nil &&
+              row(error)?.currentSources == [.sparkle] && updater.lastScanDate == nil && VersionProbe.checked.isEmpty,
+              "T07d reject concurrent replacement, removal, pin and disabled Store")
+        try files.removeItem(atPath: caskPin)
+    }
+
     static func checkQueuedDrivers() async throws {
         var failures = 0
         func check(_ ok: Bool, _ label: String) {
@@ -1347,6 +1558,7 @@ extension HomebrewPinTests {
         }
         try await checkSourceState(check)
         try await checkCurrentSources(check)
+        try await checkPartialCurrent(check)
         let names = ["amber", "cedar", "lumen", "moss"]
         let apps = names.map { sampleApp(cask: $0, name: $0) }
         AppState.shared.sortedApps = apps

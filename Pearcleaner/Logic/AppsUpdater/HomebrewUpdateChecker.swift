@@ -153,6 +153,9 @@ class HomebrewUpdateChecker {
             // Homebrew's .metadata/ record is ignored for comparison (can be stale if app auto-updated)
             guard !installed.isEmpty && !available.isEmpty else { continue }
             guard available > installed else {
+                // Core can report an equal release as outdated on bundle_version.
+                // Comparing only the display version cannot overturn that result.
+                if outdatedPkg.id.tap == nil && available == installed { continue }
                 checked.insert(appInfo.path)
                 continue
             }
