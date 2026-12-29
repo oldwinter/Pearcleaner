@@ -3,7 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 3/20/24.
-//  Modified by oldwinter to accept a verified inventory and discard stopped GUI batches.
+//  Modified by oldwinter to verify inventory and isolate orphan progress and stopped batches.
 //  Modified in the maintenance fork: require a complete CLI inventory, verify linked
 //  directories against actual traversal and stop on unreadable search locations.
 //
@@ -166,22 +166,22 @@ class ReversePathsSearcher {
         stopLock.withLock { stopped = true }
     }
 
-    func reversePathsSearch(completion: @escaping () -> Void = {}) {
+    func reversePathsSearch(usesAppProgress: Bool = true, completion: @escaping @MainActor () -> Void = {}) {
         Task(priority: .high) {
             await GlobalConsoleManager.shared.appendOutput("Scanning \(paths.count) system locations for orphaned files...\n", source: CurrentPage.orphans.title)
 
             if streamingMode {
-                await self.processLocationsStreaming()
+                await self.processLocationsStreaming(usesAppProgress: usesAppProgress)
             } else {
                 self.processLocations()
                 self.calculateFileDetails()
-                self.updateAppState()
+                self.updateAppState(usesAppProgress: usesAppProgress)
             }
-            completion()
+            await completion()
         }
     }
 
-    private func processLocationsStreaming() async {
+    private func processLocationsStreaming(usesAppProgress: Bool) async {
         var batch: [(url: URL, size: Int64, icon: NSImage?)] = []
         let batchSize = 10
         var totalFound = 0
@@ -209,7 +209,7 @@ class ReversePathsSearcher {
         // Mark scanning as complete
         await MainActor.run {
             guard !shouldStop else { return }
-            self.appState?.showProgress = false
+            if usesAppProgress { self.appState?.showProgress = false }
             GlobalConsoleManager.shared.appendOutput("✓ Orphan scan complete, found \(finalCount) orphaned files\n", source: CurrentPage.orphans.title)
         }
     }
@@ -413,8 +413,9 @@ class ReversePathsSearcher {
         }
     }
 
-    private func updateAppState() {
+    private func updateAppState(usesAppProgress: Bool) {
         dispatchGroup.notify(queue: .main) {
+            guard !self.shouldStop else { return }
             var updatedZombieFile = ZombieFile.empty
             updatedZombieFile.fileSize = self.fileSize
             updatedZombieFile.fileIcon = self.fileIcon
@@ -427,7 +428,7 @@ class ReversePathsSearcher {
             }
 
             self.appState?.zombieFile = updatedZombieFile
-            self.appState?.showProgress = false
+            if usesAppProgress { self.appState?.showProgress = false }
         }
     }
 

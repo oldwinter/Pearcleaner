@@ -5,6 +5,7 @@
 //
 //  Created by Alin Lupascu on 10/31/23.
 //  Modified by oldwinter to share the Application Support exclusions with uninstall discovery.
+//  Modified by oldwinter to leave move errors to the reviewed app.
 //
 
 import AlinFoundation
@@ -474,9 +475,8 @@ func moveFilesToTrash(appState: AppState, at fileURLs: [URL]) -> Bool {
         return false
     }
 
-    let result = FileManagerUndo.shared.deleteFiles(at: validFileURLs)
-
-    return result
+    // FilesView checks that the same app is still open before reporting a failure.
+    return FileManagerUndo.shared.deleteFiles(at: validFileURLs, reportTrashError: false)
 }
 
 func moveFilesToTrashCLI(at fileURLs: [URL]) -> Bool {

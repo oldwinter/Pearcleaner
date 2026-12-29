@@ -1,6 +1,18 @@
-// Added by oldwinter for the unofficial maintenance fork.
+// Added by oldwinter for the unofficial maintenance fork, including scan and move ownership.
 
 import Foundation
+
+// Inventory verification and streaming belong to the orphan page, not the app search.
+struct OrphanScan {
+    let id = UUID()
+    private(set) var isRunning: Bool
+
+    mutating func finish(_ request: UUID) -> Bool {
+        guard isRunning, id == request else { return false }
+        isRunning = false
+        return true
+    }
+}
 
 struct FileReviewFilter {
     enum MinimumSize: Int64, CaseIterable {
@@ -55,11 +67,19 @@ struct FileReview {
         let files: Set<URL>
         let bundle: URL?
 
-        // The batch mover can skip a missing or locked bundle and move only its preferences.
-        func moveToTrash(exists: (URL) -> Bool, move: (Set<URL>) -> Bool) -> Bool {
-            guard let bundle else { return move(files) }
-            guard exists(bundle), move(files) else { return false }
-            return !exists(bundle)
+        enum MoveResult { case moved, failed, superseded }
+
+        func moveToTrash(exists: (URL) -> Bool, move: (Set<URL>) -> Bool, isCurrent: () -> Bool) -> MoveResult {
+            // The batch mover can skip a missing or locked bundle and move only its preferences.
+            let moved: Bool
+            if let bundle {
+                moved = exists(bundle) && move(files) && !exists(bundle)
+            } else {
+                moved = move(files)
+            }
+            // An authorization prompt can let the user switch apps during either outcome.
+            guard isCurrent() else { return .superseded }
+            return moved ? .moved : .failed
         }
     }
 

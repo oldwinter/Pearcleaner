@@ -1,4 +1,4 @@
-// Modified by oldwinter to review selected paths and recheck exclusions only through a fresh scan.
+// Modified by oldwinter to review selections and isolate progress across scans and inventory checks.
 //
 //  ZombieView.swift
 //  Pearcleaner
@@ -33,7 +33,7 @@ struct ZombieView: View {
     @State private var collapsedCategories: Set<FileCategory> = []
     @State private var infoSidebar: Bool = false
     @State private var lastRefreshDate: Date?
-    @State private var scanID = UUID()
+    @State private var scanState = OrphanScan(isRunning: false)
     @State private var inventoryFailed = false
     @State private var currentSearcher: ReversePathsSearcher?
 
@@ -49,24 +49,24 @@ struct ZombieView: View {
                     FileReviewPane {
                         FileReviewHeader(
                             filter: $filter, review: review, lastRefresh: lastRefreshDate,
-                            showMinimumSize: true, scanning: appState.showProgress,
+                            showMinimumSize: true, scanning: scanState.isRunning,
                             toggleMatches: { selectedZombieItemsLocal = fileReview.togglingMatches() },
                             expand: { collapsedCategories.subtract($0.map(categorizeFile)) }
                         )
 
-                        if appState.orphanExclusionsChanged && !appState.showProgress {
+                        if appState.orphanExclusionsChanged && !scanState.isRunning {
                             Text(inventoryFailed ? String(localized: "Installed apps could not be verified. Refresh to retry.") :
                                     String(localized: "Refresh to check whether previously excluded items can be shown."))
                                 .font(.callout)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
-                        if appState.zombieFile.fileSize.isEmpty && !appState.showProgress && !appState.orphanExclusionsChanged {
+                        if appState.zombieFile.fileSize.isEmpty && !scanState.isRunning && !appState.orphanExclusionsChanged {
                             Text("No orphaned files found")
                                 .font(.title2)
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if review.matches.isEmpty && !appState.showProgress && !appState.zombieFile.fileSize.isEmpty {
+                        } else if review.matches.isEmpty && !scanState.isRunning && !appState.zombieFile.fileSize.isEmpty {
                             FileReviewEmptyView(filter: $filter, selectionEmpty: review.selected.isEmpty)
                         } else {
                             ScrollView() {
@@ -300,7 +300,7 @@ struct ZombieView: View {
                 }
                 .help("Sort by \(selectedSort.title). Click to cycle through options")
 
-                if appState.showProgress {
+                if scanState.isRunning {
                     Button {
                         stopSearch()
                     } label: {
@@ -332,8 +332,8 @@ struct ZombieView: View {
 
     }
 
-    private func invalidateSearch() {
-        scanID = UUID()
+    private func invalidateSearch(restarting: Bool = false) {
+        scanState = OrphanScan(isRunning: restarting)
         currentSearcher?.stop()
         currentSearcher = nil
         selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
@@ -341,9 +341,8 @@ struct ZombieView: View {
 
     private func startSearch() {
         guard appState.currentPage == .orphans else { return }
-        invalidateSearch()
-        let request = scanID
-        appState.showProgress = true
+        invalidateSearch(restarting: true)
+        let request = scanState.id
         inventoryFailed = false
         guard appState.orphanExclusionsChanged else {
             scan(request, inventory: nil)
@@ -355,7 +354,7 @@ struct ZombieView: View {
         let folders = fsm.folderPaths
         let roots = Set(FolderSettingsManager.defaultAppPaths + folders)
         let userApps = FolderSettingsManager.userApplications
-        Task {
+        Task { @MainActor in
             let inventory = await Task.detached(priority: .utility) { () -> OrphanInventory? in
                 guard !folders.isEmpty, roots.allSatisfy({ path in
                     let parts = path.split(separator: "/")
@@ -363,15 +362,19 @@ struct ZombieView: View {
                 }) else { return nil }
                 return try? OrphanInventory(roots: roots, userApplications: userApps)
             }.value
-            guard scanID == request, appState.currentPage == .orphans else { return }
+            guard scanState.id == request else { return }
+            guard appState.currentPage == .orphans else {
+                invalidateSearch()
+                return
+            }
             guard let inventory, fsm.folderPaths == folders else {
                 inventoryFailed = true
-                appState.showProgress = false
+                invalidateSearch()
                 return
             }
             // Discard confirmations made while the previous results were still visible.
-            scanID = UUID()
-            scan(scanID, inventory: inventory)
+            scanState = OrphanScan(isRunning: true)
+            scan(scanState.id, inventory: inventory)
         }
     }
 
@@ -384,53 +387,52 @@ struct ZombieView: View {
                                             sortedApps: appState.sortedApps, inventory: inventory)
         currentSearcher = searcher
         appState.zombieFile = .empty
-        searcher.reversePathsSearch {
-            updateOnMain {
-                guard scanID == request, appState.currentPage == .orphans else { return }
-                selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
-                lastRefreshDate = Date()
-                currentSearcher = nil
-                appState.orphanExclusionsChanged = false
-                GlobalConsoleManager.shared.appendOutput("✓ Completed orphan file search\n", source: CurrentPage.orphans.title)
-            }
+        searcher.reversePathsSearch(usesAppProgress: false) {
+            guard scanState.finish(request) else { return }
+            currentSearcher = nil
+            guard appState.currentPage == .orphans else { return }
+            selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
+            lastRefreshDate = Date()
+            appState.orphanExclusionsChanged = false
+            GlobalConsoleManager.shared.appendOutput("✓ Completed orphan file search\n", source: CurrentPage.orphans.title)
         }
     }
 
     private func stopSearch() {
         invalidateSearch()
-        appState.showProgress = false
         GlobalConsoleManager.shared.appendOutput("✓ Orphan search stopped\n", source: CurrentPage.orphans.title)
     }
 
     private func startFileScan() {
-        guard !appState.orphanExclusionsChanged else {
-            appState.showProgress = false
-            return
-        }
+        guard !appState.orphanExclusionsChanged else { return }
         startSearch()
     }
 
     private func handleUninstallAction() {
         guard appState.currentPage == .orphans, let selection = fileReview.reviewedSelection else { return }
-        let request = scanID
+        let request = scanState.id
         showCustomAlert(enabled: confirmAlert, title: String(localized: "Warning"), message: String(localized: "Are you sure you want to remove these files?"), style: .warning, onOk: {
-            Task {
-                guard scanID == request, appState.currentPage == .orphans, fileReview.reviewedSelection == selection else { return }
+            Task { @MainActor in
+                guard scanState.id == request, appState.currentPage == .orphans, fileReview.reviewedSelection == selection else { return }
                 GlobalConsoleManager.shared.appendOutput("Starting deletion of \(selectedZombieItemsLocal.count) orphaned file(s)...\n", source: CurrentPage.orphans.title)
 
                 let selectedItemsArray = Array(selection)
                 let bundleName = "Orphaned Files (\(selectedItemsArray.count))"
 
-                let result = FileManagerUndo.shared.deleteFiles(at: selectedItemsArray, bundleName: bundleName)
-                if result {
-                    GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(selectedItemsArray.count) orphaned file(s)\n", source: CurrentPage.orphans.title)
+                let result = FileManagerUndo.shared.deleteFiles(at: selectedItemsArray, bundleName: bundleName,
+                                                                reportTrashError: false)
+                guard scanState.id == request, appState.currentPage == .orphans else { return }
+                guard result else {
+                    appState.trashError = true
+                    return
+                }
+                GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(selectedItemsArray.count) orphaned file(s)\n", source: CurrentPage.orphans.title)
 
-                    removeFromResults(selection)
-                    if appState.zombieFile.fileSize.isEmpty {
-                        filter = FileReviewFilter()
-                        withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                            appState.currentView = .empty
-                        }
+                removeFromResults(selection)
+                if appState.zombieFile.fileSize.isEmpty {
+                    filter = FileReviewFilter()
+                    withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
+                        appState.currentView = .empty
                     }
                 }
             }
@@ -491,7 +493,6 @@ struct ZombieView: View {
     private func removeExclusion(_ path: String) {
         guard appState.currentPage == .orphans, fsm.fileFolderPathsZ.contains(path) else { return }
         invalidateSearch()
-        appState.showProgress = false
         appState.orphanExclusionsChanged = true
         inventoryFailed = false
         fsm.removePathZ(path)

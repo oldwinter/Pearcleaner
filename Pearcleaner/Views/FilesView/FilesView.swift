@@ -1,4 +1,4 @@
-// Modified by oldwinter to require a reviewed, successfully moved bundle for full removal.
+// Modified by oldwinter to tie removal and queue updates to the reviewed app.
 //  Modified by oldwinter for the unofficial build to leave existing Sentinel processes alone.
 //
 //  FilesView.swift
@@ -235,7 +235,7 @@ struct FilesView: View {
             message: String(localized: "Are you sure you want to remove these files?"),
             style: .warning,
             onOk: {
-                Task {
+                Task { @MainActor in
                     guard reviewedRemoval() == removal else { return }
                     GlobalConsoleManager.shared.appendOutput("Starting deletion for \(appState.appInfo.appName)...\n", source: CurrentPage.applications.title)
 
@@ -244,10 +244,14 @@ struct FilesView: View {
 
                     guard reviewedRemoval() == removal else { return }
                     // Trash the files
-                    guard removal.moveToTrash(
+                    switch removal.moveToTrash(
                         exists: { FileManager.default.fileExists(atPath: $0.path) },
-                        move: { moveFilesToTrash(appState: appState, at: Array($0)) }
-                    ) else {
+                        move: { moveFilesToTrash(appState: appState, at: Array($0)) },
+                        isCurrent: isCurrentApp
+                    ) {
+                    case .superseded: return
+                    case .moved: break
+                    case .failed:
                         printOS("Could not confirm removal of the selected files.")
                         appState.trashError = true
                         return
@@ -336,12 +340,15 @@ struct FilesView: View {
     }
 
     private func finishExternalApp(at currentAppPath: URL, appWasRemoved: Bool) {
+        let appID = appState.appInfo.id
         if let index = appState.externalPaths.firstIndex(of: currentAppPath) {
             appState.externalPaths.remove(at: index)
         }
 
         // Continue processing remaining apps
-        Task {
+        Task { @MainActor in
+            guard appState.currentPage == .applications, appState.currentView == .files,
+                  appState.appInfo.id == appID, appState.appInfo.path == currentAppPath else { return }
             await processRemainingApps(appWasRemoved: appWasRemoved)
         }
     }

@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 2/24/25.
+//  Modified by oldwinter to let review pages own their error indicators.
 //
 
 import Foundation
@@ -59,7 +60,8 @@ class FileManagerUndo {
         return true
     }
 
-    func deleteFiles(at urls: [URL], isCLI: Bool = false, bundleName: String? = nil) -> Bool {
+    func deleteFiles(at urls: [URL], isCLI: Bool = false, bundleName: String? = nil,
+                     reportTrashError: Bool = true) -> Bool {
         // Filter out invalid/dangerous paths before deletion
         let validURLs = urls.filter { validatePath($0.path) }
 
@@ -135,7 +137,8 @@ class FileManagerUndo {
         let finalCommands = "\(createFolderCommand) ; \(mvCommands)"
         let filePairs = tempFilePairs
 
-        if executeFileCommands(finalCommands, isCLI: isCLI, hasProtectedFiles: hasProtectedFiles) {
+        if executeFileCommands(finalCommands, isCLI: isCLI, hasProtectedFiles: hasProtectedFiles,
+                               reportTrashError: reportTrashError) {
             undoManager.registerUndo(withTarget: self) { target in
                 let result = target.restoreFiles(filePairs: filePairs)
                 if !result {
@@ -160,10 +163,7 @@ class FileManagerUndo {
 
             finalStatus = true
         } else {
-            //            printOS("Trash Error: \(isCLI ? "Could not run commands directly with sudo." : "Could not perform privileged commands.")")
-            updateOnMain {
-                AppState.shared.trashError = true
-            }
+            if reportTrashError { updateOnMain { AppState.shared.trashError = true } }
             finalStatus = false
         }
 
@@ -227,7 +227,8 @@ class FileManagerUndo {
     }
 
     // Helper function to perform shell commands based on available privileges
-    private func executeFileCommands(_ commands: String, isCLI: Bool, hasProtectedFiles: Bool, isRestore: Bool = false) -> Bool {
+    private func executeFileCommands(_ commands: String, isCLI: Bool, hasProtectedFiles: Bool,
+                                     isRestore: Bool = false, reportTrashError: Bool = true) -> Bool {
         let semaphore = DispatchSemaphore(value: 0)
         var status = false
 
@@ -242,9 +243,7 @@ class FileManagerUndo {
 
             if !status {
                 printOS(isRestore ? "Restore Error: \(result.1)" : "Trash Error: \(result.1)")
-                updateOnMain {
-                    AppState.shared.trashError = true
-                }
+                if reportTrashError { updateOnMain { AppState.shared.trashError = true } }
 
                 // Fallback to direct shell if appropriate
                 if isCLI || !hasProtectedFiles {
@@ -252,9 +251,7 @@ class FileManagerUndo {
                     status = shellResult.0
                     if !status {
                         printOS(isRestore ? "Restore Error: \(shellResult.1)" : "Trash Error: \(shellResult.1)")
-                        updateOnMain {
-                            AppState.shared.trashError = true
-                        }
+                        if reportTrashError { updateOnMain { AppState.shared.trashError = true } }
                     }
                 }
             }

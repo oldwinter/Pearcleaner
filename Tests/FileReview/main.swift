@@ -1,4 +1,4 @@
-// Added by oldwinter for the unofficial maintenance fork.
+// Added by oldwinter for the unofficial maintenance fork, including late scan and move callbacks.
 import Foundation
 
 let home = "/Users/Fixture"
@@ -160,20 +160,41 @@ let folder = URL(fileURLWithPath: home + "/Archive", isDirectory: true)
 let misplaced = folder.appendingPathComponent("Wrapper/Inner.app", isDirectory: true)
 precondition(removal(misplaced, [folder], wrapped: true) == .init(files: [folder], bundle: nil))
 
+// A cancelled inventory or scan cannot release a later request's progress.
+var scan = OrphanScan(isRunning: true)
+let inventoryID = scan.id
+scan = OrphanScan(isRunning: false)
+precondition(!scan.isRunning && !scan.finish(inventoryID))
+scan = OrphanScan(isRunning: true)
+let oldID = scan.id
+scan = OrphanScan(isRunning: true)
+let activeID = scan.id
+precondition(!scan.finish(oldID) && !scan.finish(inventoryID) && scan.isRunning)
+precondition(scan.finish(activeID) && !scan.isRunning && !scan.finish(activeID))
+
 // The batch can fail or silently skip the main bundle. Keep every effect in memory.
 for plan in [removal(app, [app])!, removal(inner, [app, preference], wrapped: true)!] {
-    precondition(!plan.moveToTrash(exists: { _ in false }, move: { _ in fatalError("Missing bundle") }))
-    precondition(!plan.moveToTrash(exists: { _ in true }, move: { _ in false }))
-    precondition(!plan.moveToTrash(exists: { _ in true }, move: { _ in true }))
+    precondition(plan.moveToTrash(exists: { _ in false }, move: { _ in fatalError("Missing bundle") }, isCurrent: { true }) == .failed)
+    precondition(plan.moveToTrash(exists: { _ in true }, move: { _ in false }, isCurrent: { true }) == .failed)
+    precondition(plan.moveToTrash(exists: { _ in true }, move: { _ in true }, isCurrent: { true }) == .failed)
     var remaining = plan.files
     precondition(plan.moveToTrash(exists: { remaining.contains($0) }, move: { files in
         remaining.subtract(files)
         return true
-    }))
+    }, isCurrent: { true }) == .moved)
     precondition(remaining.isEmpty)
 }
-precondition(preferencesOnly.moveToTrash(exists: { _ in fatalError("Unselected bundle") }, move: { $0 == [preference] }))
-precondition(!preferencesOnly.moveToTrash(exists: { _ in false }, move: { _ in false }))
+for succeeds in [true, false] {
+    for switchApp in [true, false] {
+        var current = app
+        let result = preferencesOnly.moveToTrash(exists: { _ in fatalError("Unselected bundle") }, move: { files in
+            precondition(files == [preference])
+            if switchApp { current = otherCopy }
+            return succeeds
+        }, isCurrent: { current == app })
+        precondition(result == (switchApp ? .superseded : succeeds ? .moved : .failed))
+    }
+}
 
 let copy = review(Set(files), .init(search: "missing")).selectedPaths(home: home)
 precondition(copy == [
