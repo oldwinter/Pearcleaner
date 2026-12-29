@@ -331,7 +331,8 @@ class UpdateManager: ObservableObject {
     func recheckUpdate(for app: UpdateableApp) async -> UpdateableApp? {
         // Get fresh AppInfo from sortedApps (handles case where app was updated externally)
         guard let freshAppInfo = AppState.shared.sortedApps.first(where: {
-            $0.bundleIdentifier == app.uniqueIdentifier && !isSelfUpdate($0)
+            $0.bundleIdentifier == app.uniqueIdentifier && !isSelfUpdate($0) &&
+                (app.source != .homebrew || $0.path.brewBundleURL == app.appInfo.path.brewBundleURL)
         }) else {
             return nil // App no longer exists
         }
@@ -341,7 +342,13 @@ class UpdateManager: ObservableObject {
         let observation = brewOperations.installationChanged.sink { id in
             if id == owner || id.matchesCask(freshAppInfo.cask) { invalidated = true }
         }
-        defer { observation.cancel() }
+        let removals = brewOperations.removedBundlePaths.sink { paths in
+            if paths.contains(freshAppInfo.path.brewBundleURL) { invalidated = true }
+        }
+        defer {
+            removals.cancel()
+            observation.cancel()
+        }
 
         // Call appropriate source-specific checker based on app.source
         let results: [UpdateableApp]
@@ -426,8 +433,9 @@ class UpdateManager: ObservableObject {
         isScanning = true
         // Results from this scan may arrive after Browse (or our own queue)
         // has already changed an installation. The next scan starts fresh.
-        var completed = Set<URL>()
-        let completions = completedPaths.sink { completed.insert($0) }
+        var invalidatedPaths = Set<URL>()
+        let completions = completedPaths.sink { invalidatedPaths.insert($0) }
+        let removals = brewOperations.removedBundlePaths.sink { invalidatedPaths.formUnion($0) }
         // Browse can drop a Caskroom link before notifying us of removal.
         // A renamed or newly adopted app may have no cask hint in AppInfo.
         linksAtScanStart = brewOperations.upgrades.linkedCasks
@@ -441,6 +449,7 @@ class UpdateManager: ObservableObject {
             linksAtScanStart = [:]
             pins.cancel()
             observation.cancel()
+            removals.cancel()
             completions.cancel()
             isScanning = false
             scanningSources.removeAll()  // Always clear scanning state on exit
@@ -549,7 +558,7 @@ class UpdateManager: ObservableObject {
                     }
                     break
                 }
-                let offers = apps.filter { !completed.contains($0.appInfo.path.brewBundleURL) }
+                let offers = apps.filter { !invalidatedPaths.contains($0.appInfo.path.brewBundleURL) }
                 await processSourceResults(source: source, apps: offers, invalidated: invalidated)
                 // Remember which rows only survived because a task was still
                 // running or queued when this particular checker returned.
@@ -657,7 +666,7 @@ class UpdateManager: ObservableObject {
                                   uniquingKeysWith: { first, _ in first })
         let currentApps = visibleApps.compactMap { scanned -> UpdateableApp? in
             guard let app = installed[scanned.path], sameInstallation(scanned, app),
-                  !app.webApp, !offered.contains(app.path), !completed.contains(app.path.brewBundleURL) else { return nil }
+                  !app.webApp, !offered.contains(app.path), !invalidatedPaths.contains(app.path.brewBundleURL) else { return nil }
             var evidence = comparisons[app.path, default: []].intersection(enabled)
             let prior = previous[app.path].flatMap { sameInstallation($0.appInfo, app) ? $0 : nil }
             if let prior { evidence.formUnion(prior.currentSources.intersection(retained)) }
@@ -699,7 +708,7 @@ class UpdateManager: ObservableObject {
         // This ensures ALL hidden apps appear in the sidebar, even those without updates
         await rebuildHiddenAppsList(allApps: apps)
 
-        if !completed.isEmpty || !occupied.isEmpty || !changedPins.isEmpty || !invalidated.isEmpty {
+        if !invalidatedPaths.isEmpty || !occupied.isEmpty || !changedPins.isEmpty || !invalidated.isEmpty {
             lastScanDate = nil
         } else if sources == nil {
             lastScanDate = Date()

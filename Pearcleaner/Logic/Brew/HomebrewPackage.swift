@@ -620,6 +620,8 @@ struct InstalledPackage: Identifiable, Equatable, Hashable {
     var sizeBytes: Int64?   // Size in bytes for sorting - calculated lazily
     var installation: HomebrewInstallation?
     var bundlePaths: Set<URL> = []
+    // Keep Core's version and build comparison on the same copy selected by the updater.
+    var matchedBundle: (appVersion: String, appBuildNumber: String?)?
 
     static func == (lhs: InstalledPackage, rhs: InstalledPackage) -> Bool {
         return lhs.id == rhs.id

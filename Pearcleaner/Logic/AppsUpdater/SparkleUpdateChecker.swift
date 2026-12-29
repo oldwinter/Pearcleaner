@@ -497,15 +497,9 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
         var matchedLatest = latest == nil
         for item in items {
             // Loading precedes Sparkle's channel and platform filters.
-            guard item.isMacOsUpdate, !item.isDeltaUpdate, !item.isInformationOnlyUpdate, item.fileURL != nil,
+            guard item.isMacOsUpdate, !item.isDeltaUpdate,
                   item.channel.map(channels.contains) ?? true,
-                  includePreReleases || !isPreReleaseVersion(item.displayVersionString),
-                  item.minimumOperatingSystemVersionIsOK, item.maximumOperatingSystemVersionIsOK,
-                  [item.minimumSystemVersion, item.maximumSystemVersion].compactMap({ $0 }).allSatisfy({
-                      $0.wholeMatch(of: #/[0-9]+(?:\.[0-9]+)*/#) != nil
-                  }) else { continue }
-            if let min = item.minimumSystemVersion, currentMacOSVersion < Version(versionNumber: min, buildNumber: nil) { continue }
-            if let max = item.maximumSystemVersion, currentMacOSVersion > Version(versionNumber: max, buildNumber: nil) { continue }
+                  includePreReleases || !isPreReleaseVersion(item.displayVersionString) else { continue }
 
             // Neither a failed comparison nor a conflicting build can prove
             // that the installed version is current, even beside an older item.
@@ -521,6 +515,16 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
                 guard !installed.isEmpty, !release.isEmpty,
                       installed == release || (installed > release && installedBuild > remote) else { return false }
             }
+
+            // A newer announcement or malformed OS requirement can disprove
+            // Current above. Only a compatible download can establish it.
+            guard !item.isInformationOnlyUpdate, item.fileURL != nil,
+                  item.minimumOperatingSystemVersionIsOK, item.maximumOperatingSystemVersionIsOK,
+                  [item.minimumSystemVersion, item.maximumSystemVersion].compactMap({ $0 }).allSatisfy({
+                      $0.wholeMatch(of: #/[0-9]+(?:\.[0-9]+)*/#) != nil
+                  }) else { continue }
+            if let min = item.minimumSystemVersion, currentMacOSVersion < Version(versionNumber: min, buildNumber: nil) { continue }
+            if let max = item.maximumSystemVersion, currentMacOSVersion > Version(versionNumber: max, buildNumber: nil) { continue }
             if item === latest { matchedLatest = true }
             confirmed = true
         }

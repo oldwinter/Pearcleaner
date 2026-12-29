@@ -98,6 +98,28 @@ class HomebrewUpdateChecker {
         installedCasks.removeAll { installations[$0.id] == nil }
         installedFormulae.removeAll { installations[$0.id] == nil }
 
+        // A recheck or an auto-update filter can hide a second copy. Only
+        // return an app from this request, but consider all known paths when
+        // deciding whether a legacy token without a staged link is unique.
+        let inventory = await MainActor.run { AppState.shared.sortedApps }
+        let byToken = Dictionary(grouping: apps + inventory) { $0.cask?.split(separator: "/").last }
+        let eligible = Dictionary(grouping: brewApps) { $0.cask?.split(separator: "/").last }
+        var owners: [HomebrewPackageID: AppInfo] = [:]
+        for index in installedCasks.indices {
+            let id = installedCasks[index].id
+            let token = Substring(id.name)
+            guard let candidates = eligible[token] else { continue }
+            let links = HomebrewController.shared.caskBundlePaths(id)
+            let paths = Set(byToken[token, default: []].compactMap { app in
+                id.matchesCask(app.cask) ? app.path.brewBundleURL : nil
+            })
+            let matches = links.isEmpty ? paths : paths.intersection(links)
+            guard matches.count == 1, let path = matches.first,
+                  let app = candidates.first(where: { id.matchesCask($0.cask) && $0.path.brewBundleURL == path }) else { continue }
+            owners[id] = app
+            installedCasks[index].matchedBundle = (app.appVersion, app.appBuildNumber)
+        }
+
         // Step 2: Check outdated using FAST hybrid API approach (~650ms)
         // Much faster than `brew outdated` command (~2.3s) - uses parallel API calls + .rb fallback for taps
         await GlobalConsoleManager.shared.appendOutput("Checking outdated packages (scanning \(installedCasks.count) casks", source: CurrentPage.updater.title)
@@ -115,13 +137,9 @@ class HomebrewUpdateChecker {
             casks: installedCasks,
             onCurrent: { current.insert($0) }
         ).filter { installations[$0.id] != nil && !HomebrewController.shared.isPinned($0.id) }
-        // A token alone cannot distinguish two copies of an app.
-        let tokens = Set(current.flatMap { [$0.name, ($0.tap ?? "homebrew/cask") + "/" + $0.name] })
-        let candidates = brewApps.filter { $0.cask.map(tokens.contains) == true }
         var checked = Set<URL>()
-        let byName = Dictionary(grouping: candidates) { $0.cask?.split(separator: "/").last }
-        for matches in byName.values {
-            guard matches.count == 1, let app = matches.first,
+        for id in current {
+            guard let app = owners[id], !HomebrewController.shared.isPinned(id),
                   !Version(versionNumber: app.appVersion.stripBrewRevisionSuffix(), buildNumber: nil).isEmpty else { continue }
             checked.insert(app.path)
         }
@@ -137,8 +155,7 @@ class HomebrewUpdateChecker {
 
         // Process outdated casks (GUI apps) - no API calls needed, versions already included
         for outdatedPkg in outdatedPackages where outdatedPkg.id.isCask {
-            // Find matching app by cask name
-            guard let appInfo = brewApps.first(where: { outdatedPkg.id.matchesCask($0.cask) }) else { continue }
+            guard let appInfo = owners[outdatedPkg.id] else { continue }
 
             // Use app's ACTUAL version from Info.plist (ground truth) instead of Homebrew's stale record
             // This eliminates false positives for auto-updating apps (Sparkle, direct downloads)

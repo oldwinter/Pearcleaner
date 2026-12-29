@@ -167,6 +167,50 @@ SWIFT
         try run("beta allowed", [modified { $0.channel = "beta" }], true, allowBeta: true)
         try run("unknown channel", [modified { $0.channel = "custom" }], allowBeta: true)
         try run("stable with filtered beta", [equal, modified { $0.channel = "beta" }], true)
+        // The loaded feed precedes the three selection passes. A filtered
+        // announcement can still contradict an otherwise current release.
+        let announcements: [(String, (SUAppcastItem) -> Void)] = [
+            ("web", { item in item.fileURL = nil }),
+            ("information", { item in item.isInformationOnlyUpdate = true }),
+            ("invalid minimum", { item in item.minimumSystemVersion = "macOS 99.0" }),
+            ("invalid maximum", { item in
+                item.maximumSystemVersion = "invalid"
+                item.maximumOperatingSystemVersionIsOK = false
+            })
+        ]
+        for (kind, change) in announcements {
+            let high = SUAppcastItem("2.0", "200"), low = SUAppcastItem("0.9", "90")
+            change(high)
+            change(low)
+            try run("newer \(kind)", [equal, high])
+            try run("newer \(kind) first", [high, equal])
+            try run("older \(kind) only", [low])
+            try run("older \(kind) with valid current", [low, equal], true)
+            try run("older \(kind) with installed ahead", [equal, low], true, local: "3.0", build: "300")
+        }
+        let preview = SUAppcastItem("2.0-rc1", "200")
+        preview.fileURL = nil
+        try run("filtered preview announcement", [preview, equal], true)
+        try run("enabled preview announcement", [preview, equal], allowBeta: true)
+        let announcement = SUAppcastItem("2.0", "200")
+        announcement.isInformationOnlyUpdate = true
+        announcement.channel = "beta"
+        try run("disabled beta announcement", [equal, announcement], true)
+        try run("enabled beta announcement", [equal, announcement], allowBeta: true)
+        announcement.channel = "custom"
+        try run("unsubscribed announcement", [equal, announcement], true, allowBeta: true)
+        announcement.channel = nil
+        announcement.isMacOsUpdate = false
+        try run("other platform announcement", [equal, announcement], true)
+        announcement.isMacOsUpdate = true
+        announcement.isDeltaUpdate = true
+        try run("delta announcement", [equal, announcement], true)
+        let rebuild = SUAppcastItem("1.0", "101")
+        rebuild.fileURL = nil
+        try run("newer build, web only", [rebuild, equal])
+        let build = SUAppcastItem(nil, "101")
+        build.isInformationOnlyUpdate = true
+        try run("build-only announcement", [SUAppcastItem(nil, "100"), build], local: nil)
         if failures != 0 { exit(1) }
     }
 }

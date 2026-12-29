@@ -66,6 +66,14 @@ final class HomebrewOperations: ObservableObject {
         }
     }
     let installationChanged = PassthroughSubject<HomebrewPackageID, Never>()
+    let removedBundlePaths = PassthroughSubject<Set<URL>, Never>()
+
+    // A check may have started before Browse first learned these links.
+    // Publish the verified old targets even after the Caskroom entry is gone.
+    func reportRemoval(_ package: InstalledPackage) {
+        if !package.bundlePaths.isEmpty { removedBundlePaths.send(package.bundlePaths) }
+        installationChanged.send(package.id)
+    }
 
     // Carry the original confirmation through the native and dependency paths.
     // A concurrent Files or Tap command cannot borrow another task's reservation.
@@ -413,13 +421,14 @@ class HomebrewManager: ObservableObject {
         return upgrades.prepareUninstall(package)
     }
 
-    private func matchesInstallation(_ request: HomebrewUninstallRequest) -> Bool {
-        guard let package = installedPackage(for: request.id) else { return false }
-        return package.version == request.version && package.installation == request.installation
+    private func matchingPackage(_ request: HomebrewUninstallRequest) -> InstalledPackage? {
+        guard let package = installedPackage(for: request.id), package.version == request.version,
+              package.installation == request.installation else { return nil }
+        return package
     }
 
     func isCurrentUninstall(_ request: HomebrewUninstallRequest) -> Bool {
-        upgrades.isUninstalling(request.id) && matchesInstallation(request)
+        upgrades.isUninstalling(request.id) && matchingPackage(request) != nil
     }
 
     // Claim synchronously on confirmation, before another row can enqueue a command.
@@ -431,7 +440,7 @@ class HomebrewManager: ObservableObject {
         completion: @escaping @MainActor (Result<Void, Error>) -> Void
     ) -> Task<Void, Never>? {
         let id = request.id
-        guard matchesInstallation(request), let selection = request.installation,
+        guard let package = matchingPackage(request), let selection = request.installation,
               HomebrewController.shared.installation(id) == selection, upgrades.beginUninstall(request) else { return nil }
         return Task {
             @MainActor func isCurrent() -> Bool {
@@ -448,7 +457,7 @@ class HomebrewManager: ObservableObject {
                 guard !Task.isCancelled, isCurrent() || alreadyGone else { throw CancellationError() }
                 if !HomebrewController.shared.installationIsAbsent(id) { try HomebrewController.shared.verify(selection) }
                 removeInstalledPackage(id)
-                operations.installationChanged.send(id)
+                operations.reportRemoval(package)
                 result = .success(())
             } catch {
                 if isCurrentUninstall(request) {
@@ -580,7 +589,7 @@ class HomebrewManager: ObservableObject {
             // Retire all sources while the reservation still knows the
             // bundle paths, even if Stop will skip this queued command.
             upgrades.removed(package.id)
-            operations.installationChanged.send(package.id)
+            operations.reportRemoval(package)
             outdatedPackagesMap[package.id] = nil
         }
         return combined.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }

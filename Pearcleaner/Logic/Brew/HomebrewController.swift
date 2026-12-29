@@ -1652,9 +1652,22 @@ class HomebrewController: ObservableObject {
                 try checkTarget()
                 try beforeLaunch()
             }
+            // A successful Files sync can warn that the moved app is missing.
+            // Its path (e.g. ErrorTracker.app) is not an error diagnostic.
+            if nativeRemoval {
+                let diagnostic = removal == nil ? result.error : result.error.split(whereSeparator: \.isNewline)
+                    .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("Warning:") }
+                    .joined(separator: "\n")
+                if native, !diagnostic.isEmpty { printOS("📤 Homebrew Uninstall Error:\n\(result.error)") }
+                if removal != nil, let conflict = parseDependencyConflict(from: diagnostic, package: package) {
+                    throw conflict
+                }
+                if diagnostic.contains("Error") { throw HomebrewError.commandFailed(result.error) }
+            }
             // Files already removed the app. Notify while its captured links
             // still identify cached offers, before releasing this reservation.
-            if standalone, selected != nil, !result.error.contains("Error") {
+            if standalone, selected != nil {
+                if let removal { operations.removedBundlePaths.send(Set(removal.target.links.map(\.target))) }
                 operations.installationChanged.send(id)
             }
             return result
@@ -1939,10 +1952,13 @@ class HomebrewController: ObservableObject {
             let actualVersion: String
             let installedBundleVersion: String?
             if package.isCask {
-                // Find matching app in sortedApps by cask name (must access on MainActor)
-                let appInfo = await MainActor.run {
-                    let id = package.id
-                    return AppState.shared.sortedApps.first(where: { id.matchesCask($0.cask) })
+                // The updater has already resolved the staged link. Other
+                // callers must not let an arbitrary copy override the receipt.
+                let appInfo = await MainActor.run { () -> (appVersion: String, appBuildNumber: String?)? in
+                    if let bundle = package.matchedBundle { return bundle }
+                    let matches = AppState.shared.sortedApps.lazy.filter { package.id.matchesCask($0.cask) }.prefix(2)
+                    guard matches.count == 1, let app = matches.first else { return nil }
+                    return (app.appVersion, app.appBuildNumber)
                 }
 
                 if let appInfo = appInfo {

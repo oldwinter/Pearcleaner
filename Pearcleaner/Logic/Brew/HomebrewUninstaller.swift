@@ -89,27 +89,8 @@ class HomebrewUninstaller {
 
         UpdaterDebugLogger.shared.log(.homebrew, "  Running: brew \(arguments.joined(separator: " "))")
 
-        // Run command
-        let result = try await HomebrewController.shared.runUninstallCommand(arguments, package: name, selected: selected, native: true)
-
-        // Print full stdout and stderr
-//        if !result.output.isEmpty {
-//            printOS("📤 STDOUT:\n\(result.output)")
-//        }
-        if !result.error.isEmpty {
-            printOS("📤 Homebrew Uninstall Error:\n\(result.error)")
-        }
-
-        // Check for errors
-        if !result.error.isEmpty && result.error.contains("Error") {
-            // Parse specific errors
-            if let depError = parseDependencyConflict(from: result.error, package: name) {
-                throw depError
-            }
-
-            // Fallback to generic error
-            throw HomebrewError.commandFailed(result.error)
-        }
+        // The controller validates exit status and diagnostics before notifying observers.
+        _ = try await HomebrewController.shared.runUninstallCommand(arguments, package: name, selected: selected, native: true)
     }
 
     // MARK: - INSTALL_RECEIPT Helper

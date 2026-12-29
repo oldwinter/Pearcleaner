@@ -188,6 +188,9 @@ struct HomebrewPinTests {
             FileHandle.standardError.write(Data("Error: removal failed\n".utf8))
             return
         }
+        if args.first == "uninstall", let message = try? Data(contentsOf: URL(fileURLWithPath: "uninstall-stderr")) {
+            FileHandle.standardError.write(message)
+        }
         if files.fileExists(atPath: "warn-\(args[0])") {
             FileHandle.standardError.write(Data("Warning: Error reporting is disabled\n".utf8))
         }
@@ -207,10 +210,11 @@ struct HomebrewPinTests {
         if files.fileExists(atPath: "interrupt-\(args[0])") { exit(25) }
     }
 
-    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false, id: UUID = UUID(), store: Bool = false, build: String? = nil) -> AppInfo {
+    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false, id: UUID = UUID(),
+                          store: Bool = false, build: String? = nil, version: String = "1", identifier: String? = nil) -> AppInfo {
         AppInfo(
-            id: id, path: URL(fileURLWithPath: home + "/\(name).app"), bundleIdentifier: "invalid.example.\(name)",
-            appName: "Sample", appVersion: "1", appBuildNumber: build, appIcon: nil, webApp: false, wrapped: wrapped,
+            id: id, path: URL(fileURLWithPath: home + "/\(name).app"), bundleIdentifier: identifier ?? "invalid.example.\(name)",
+            appName: "Sample", appVersion: version, appBuildNumber: build, appIcon: nil, webApp: false, wrapped: wrapped,
             system: false, arch: .universal, cask: cask, steam: false, hasSparkle: !store, isAppStore: store,
             adamID: nil, autoUpdates: auto, bundleSize: 0, lipoSavings: nil, fileSize: [:], fileIcon: [:],
             creationDate: nil, contentChangeDate: nil, lastUsedDate: nil, dateAdded: nil, entitlements: nil, teamIdentifier: nil
