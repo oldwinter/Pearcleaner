@@ -6,6 +6,8 @@
 # Modified by oldwinter to drive the full scan and suspend a Store download during a mixed batch.
 # Modified by oldwinter to exercise the real dispatch branches against offline installer callbacks.
 
+# Modified by oldwinter to cover the in-memory inventory mutation after Browse updates.
+# Modified by oldwinter to exercise Browse row values and button conditions without creating a view.
 import os
 from pathlib import Path
 import signal
@@ -22,6 +24,29 @@ def section(source, begin, end):
     return source[start:source.index(end, start)]
 
 
+def browse_row(view):
+    row = view[view.index("struct SearchResultRowView:"):]
+    version = section(row, "// Show version if available", "if isAlreadyInstalled {")
+    version = section(version, "if let version = ", " {").split(" = ", 1)[1]
+    def disabled(after):
+        return section(row[row.index(after):], ".disabled(", ")\n")[len(".disabled("):]
+    return (
+        "@MainActor struct BrowseRow {\n    let brewManager: HomebrewManager, result: HomebrewSearchResult\n"
+        + section(row, "    private var installedPackage:", "    private var appIcon:")
+        + section(row, "    private var displayedName:", "    private func getPackageSize()")
+        + "    var version: String? { " + version + " }\n"
+        + "    var pinDisabled: Bool {\n        let canPin = brewManager.pinSupport.allows(result.id)\n"
+        + "        return " + disabled("let canPin = ") + "\n    }\n"
+        + "    var actionsDisabled: Bool { " + disabled("// Install/Uninstall/Update action buttons") + " }\n"
+        + "    private func showPackageError(_ error: Error) {}\n"
+        + section(row, "    private func performUpdate(", "        Task { @MainActor in") + "    }\n"
+        + "    func confirm(_ selection: InstalledPackage) { performUpdate(selection) }\n}\n"
+        + "@MainActor func visitBrowse(_ brewManager: HomebrewManager) async {\n"
+        + section(view, "                    if !brewManager.hasLoadedInstalledPackages", "                }\n\n                // Debounce")
+        + "}\n"
+    )
+
+
 def updater_sources():
     # Keep the app model, checker, categorization, badge and both queues. Omit
     # preferences, network services and the unrelated store/Sparkle installers.
@@ -29,6 +54,8 @@ def updater_sources():
     model = (updater / "Models.swift").read_text()
     manager = (updater / "UpdateManager.swift").read_text()
     view = (logic.parent / "Views/AppsUpdaterView/AppsUpdaterView.swift").read_text()
+    browse = (logic.parent / "Views/Brew/SearchInstallSection.swift").read_text()
+    replace_app = section(browse, "    // Replace existing entry in sortedApps array", "        invalidateCaskLookupCache()")
     detail = (logic.parent / "Views/AppsUpdaterView/UpdateDetailView.swift").read_text()
     toolbar = section(view, ".help(updateManager.isUpdatingAll", "                if updateManager.isScanning")
     primary = section(detail, "// Apps with updates: Update (primary)", "                action: {")
@@ -57,6 +84,7 @@ def updater_sources():
     return (
         section(app, "struct AppInfo:", "    var totalSize:") + "}\n"
         + section(model, "enum UpdateSource:", "// Conform to FuzzySearchable")
+        + browse_row(browse)
         + "@MainActor final class FilesDriver: FileCallbacks {\n    typealias AppState = FileCallbacks\n" + review
         + "    func review() { " + ("reviewTarget()" if review else "") + " }\n"
         + "    func click() { handleUninstallAction() }\n"
@@ -88,6 +116,7 @@ def updater_sources():
         + section(manager, "    func updateAll(source:", "    /// Update the status and progress")
         + section(manager, "    private func updateStatus(", "    /// Refresh all apps after an update")
         + "}\n"
+        + "func replaceCaskApp(_ newAppInfo: AppInfo) async {\n" + replace_app + "    }\n}\n"
         + "@MainActor func visitUpdater(_ updateManager: UpdateManager) async {\n"
         + section(view, "        .task {\n", "        }\n        .onDisappear").split("\n", 1)[1]
         + "}\n"
@@ -153,7 +182,7 @@ with tempfile.TemporaryDirectory(prefix="brew-pins-", dir="/tmp") as directory:
     env = dict(HOME=str(home), TMPDIR=str(home), CFFIXED_USER_HOME=str(home), PATH=str(home), SHELL=str(binary))
     subprocess.run([binary], cwd=home, env=env, check=True, timeout=20)
     failures = []
-    for suite in ("ownership", "adoption", "receipts", "files", "queue"):
+    for suite in ("ownership", "adoption", "receipts", "files", "queue", "edges", "browse"):
         prefix = work / suite
         prefix.mkdir()
         (prefix / "fake").symlink_to(binary)

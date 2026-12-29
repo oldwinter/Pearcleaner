@@ -10,6 +10,8 @@
 // Modified by oldwinter to announce pin actions and report batch and uninstall retry failures.
 // Modified by oldwinter to retain the user's pin choice across update confirmation.
 // Modified by oldwinter to report lost pin support when confirming a pinned upgrade.
+// Modified by oldwinter to display only the copy linked to the installed cask.
+// Modified by oldwinter to share installed versions across lists and retry incomplete receipts on entry.
 
 import SwiftUI
 import AlinFoundation
@@ -353,7 +355,7 @@ struct SearchInstallSection: View {
             Task {
                 // Start loading installed packages immediately
                 let loadInstalledTask = Task {
-                    if !brewManager.hasLoadedInstalledPackages {
+                    if !brewManager.hasLoadedInstalledPackages || brewManager.hasReceiptChanges() {
                         await brewManager.loadInstalledPackages()
                     }
                 }
@@ -422,6 +424,8 @@ struct SearchResultRowView: View {
     private var appIcon: NSImage? {
         guard isCask else { return nil }
 
+        if isAlreadyInstalled { return brewManager.linkedApps[result.id]?.appIcon }
+
         let id = result.id
         let shortName = id.name
 
@@ -452,20 +456,12 @@ struct SearchResultRowView: View {
     }
 
     private var displayedName: String {
-        // For installed casks, prefer the actual app name over the cask display name
-        if isCask && isAlreadyInstalled {
-            let id = result.id
+        brewManager.linkedApps[result.id]?.appName ?? result.displayName ?? result.name
+    }
 
-            // Find matching app in AppState.shared.sortedApps by cask name
-            if let app = AppState.shared.sortedApps.first(where: { appInfo in
-                id.matchesCask(appInfo.cask)
-            }) {
-                return app.appName  // Use the actual app name (e.g., "Yandex Disk")
-            }
-        }
-
-        // Fallback to cask display name or name
-        return result.displayName ?? result.name
+    private var displayedVersion: String? {
+        if let installedPackage { return brewManager.displayVersion(for: installedPackage) }
+        return result.version
     }
 
     private func getPackageSize() -> String? {
@@ -631,7 +627,7 @@ struct SearchResultRowView: View {
                         .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
 
                     // Show version if available
-                    if let version = installedPackage?.version ?? result.version {
+                    if let version = displayedVersion {
                         if isAlreadyInstalled {
                             // Installed package - check if outdated and show update arrow
                             if let versions = brewManager.outdatedPackagesMap[result.id] {
@@ -802,6 +798,10 @@ struct SearchResultRowView: View {
     private func performUpdate(_ selected: InstalledPackage) {
         let id = selected.id
         guard id == result.id else { return }
+        guard installedPackage?.installation != nil else {
+            showPackageError(HomebrewInstallationChanged(id: id))
+            return
+        }
         let allowUnpin = selected.isPinned
         if isPinned && !allowUnpin {
             showPackageError(HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(id.fullName)"))
@@ -831,10 +831,11 @@ struct SearchResultRowView: View {
             await brewManager.refreshSpecificPackages([id])
 
             if isCask {
-                if let matchingApp = findAppByCask(result.name) {
+                if let matchingApp = brewManager.linkedApps[id] {
                     flushBundleCaches(for: [matchingApp])
                 }
                 await loadAndUpdateCaskApp(caskName: result.name)
+                brewManager.updateInstalledCategories()
             }
         }
     }
@@ -855,6 +856,7 @@ struct SearchResultRowView: View {
     private func performUninstall(_ request: HomebrewUninstallRequest) {
         pendingUninstall = nil
         let manager = brewManager
+        let matchingApp = manager.linkedApps[request.id]
         let task = manager.startUninstall(request) { id in
             try await HomebrewUninstaller.shared.uninstallPackage(name: id.fullName, cask: id.isCask, zap: true)
         } completion: { outcome in
@@ -863,7 +865,7 @@ struct SearchResultRowView: View {
                 guard request.id.isCask else { return }
                 Task { @MainActor in
                     let folderPaths = FolderSettingsManager.shared.folderPaths
-                    if let matchingApp = findAppByCask(request.id.name) {
+                    if let matchingApp {
                         flushBundleCaches(for: [matchingApp])
                     } else {
                         flushBundleCaches(for: AppState.shared.sortedApps)
@@ -2708,16 +2710,6 @@ struct AvailableCategoryView: View {
 
 // MARK: - Helper Functions
 
-/// Find AppInfo matching the given cask identifier
-/// Used for optimized bundle flushing after Homebrew operations
-fileprivate func findAppByCask(_ caskName: String) -> AppInfo? {
-    let shortName = caskName.components(separatedBy: "/").last ?? caskName
-
-    return AppState.shared.sortedApps.first(where: { appInfo in
-        appInfo.cask == caskName || appInfo.cask == shortName
-    })
-}
-
 /// Load a newly installed cask app from Caskroom and add it to sortedApps
 /// Used after installing new casks to sync AppState without full rescan
 fileprivate func loadAndAddCaskApp(caskName: String) async {
@@ -2798,7 +2790,7 @@ fileprivate func loadAndUpdateCaskApp(caskName: String) async {
 
     // Replace existing entry in sortedApps array and re-sort
     await MainActor.run {
-        if let index = AppState.shared.sortedApps.firstIndex(where: { $0.bundleIdentifier == newAppInfo.bundleIdentifier }) {
+        if let index = AppState.shared.sortedApps.firstIndex(where: { $0.path.brewBundleURL == newAppInfo.path.brewBundleURL }) {
             AppState.shared.sortedApps[index] = newAppInfo
         } else {
             // Fallback: if not found, just append (shouldn't happen for upgrades)

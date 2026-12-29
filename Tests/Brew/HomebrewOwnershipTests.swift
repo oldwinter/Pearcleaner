@@ -1,5 +1,7 @@
 // Added by oldwinter for isolated installation ownership and scan interleavings.
 // Compiled alongside HomebrewPinTests.swift. No system installer is linked.
+// Modified by oldwinter to replay disappearing installs, duplicate copies and incomplete scans.
+// Modified by oldwinter to replay both Browse row sources and receipt loss across visits.
 import Foundation
 import Combine
 
@@ -46,7 +48,7 @@ extension UpdateQueue {
 
     @MainActor func addOperation(_ operation: SparkleUpdateOperation, _ owner: UpdateManager) {
         owner.observeOtherSource?(owner.totalAppsToUpdate, owner.completedAppsCount, owner.updateAllProgress)
-        if home.hasSuffix("/queue") { addOperation(operation) }
+        if home.hasSuffix("/queue") || home.hasSuffix("/edges") { addOperation(operation) }
         else if pause { pending = operation }
         else { operation.complete(false, CancellationError()) }
     }
@@ -1076,11 +1078,14 @@ extension HomebrewPinTests {
         updater.lastScanDate = Date()
         let original = manager.installedPackage(for: cask)!.installation!
         try hold("uninstall")
+        try Data().write(to: URL(fileURLWithPath: "remove-rack"))
         let zap = Task { try await NativeRemoval().filesZap(original) }
         try await waitForChild("uninstall")
         expect(updater.detailDisabled(stale), "M2 directory URL survives dangling link")
         try files.removeItem(atPath: "gate-uninstall-active")
         try await zap.value
+        try files.moveItem(atPath: "retired", toPath: "Caskroom/sample")
+        try files.removeItem(atPath: "remove-rack")
         expect(updater.lastScanDate == nil && updater.updatesBySource[.sparkle]?.isEmpty == true, "M2 notify before release")
         let peer = HomebrewPackageID(name: "other/tap/sample", isCask: true)
         let other = copy.path.brewBundleURL
@@ -1089,6 +1094,7 @@ extension HomebrewPinTests {
         expect(manager.upgrades.linkedCasks == [other: peer] && !manager.upgrades.linkedTokens.contains(cask.fullName) &&
                manager.upgrades.linkedTokens.contains(peer.fullName), "BUG2 forget only removed installation")
         try pinSample()
+        try files.createDirectory(atPath: target, withIntermediateDirectories: false)
         updater.updatesBySource[.sparkle] = [stale]
         updater.removePinnedUpdates()
         expect(updater.updatesBySource[.sparkle]?.count == 1, "BUG2 unrelated replacement path independent")
@@ -1734,7 +1740,7 @@ extension HomebrewPinTests {
         let link = "Caskroom/sample/1,42/Editor.app"
         let receipt = URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json")
         let operations = HomebrewOperations.shared
-        for route in ["app", "directory", "nonzero", "diagnostic", "dependency", "bare dependency"] {
+        for route in ["app", "directory", "multiline", "intact", "replacement", "nonzero", "diagnostic", "dependency", "bare dependency"] {
             let name = route == "directory" ? "Error Logs/Editor" : "ErrorTracker"
             let app = sampleApp(cask: "sample", name: name)
             try files.createDirectory(at: app.path, withIntermediateDirectories: true)
@@ -1744,6 +1750,12 @@ extension HomebrewPinTests {
                                        "uninstall_artifacts": [["app": artifact]]]
             try JSONSerialization.data(withJSONObject: json).write(to: receipt)
             var message = "Warning: It seems there is no App at '\(app.path.path)'; not moving.\n"
+            let success = ["app", "directory", "multiline"].contains(route)
+            if success { try Data().write(to: URL(fileURLWithPath: "remove-rack")) }
+            if route == "replacement" { try Data().write(to: URL(fileURLWithPath: "replace-rack")) }
+            if route == "multiline" { message = "Warning: Skipped files:\n  \(app.path.path)\n" }
+            let manager = HomebrewManager()
+            await manager.refreshSpecificPackages([cask])
             if route == "diagnostic" { message += "  Error: removal failed\n" }
             if route.hasSuffix("dependency") {
                 if route == "dependency" { message += "Error: " }
@@ -1771,7 +1783,6 @@ extension HomebrewPinTests {
             await view.task?.value
             observation.cancel()
             removals.cancel()
-            let success = route == "app" || route == "directory"
             let detail = GlobalConsoleManager.shared.log
             let ok = view.removed && files.fileExists(atPath: "moved") && view.events == ["stop", "move"] &&
                 commands() == "uninstall --cask vendor/apps/sample\n" && notices == (success ? [cask] : []) &&
@@ -1781,6 +1792,22 @@ extension HomebrewPinTests {
                 (!route.hasSuffix("dependency") || detail.contains("required by: helper")) && !operations.upgrades.isBusy(cask)
             print(ok ? "PASS" : "FAIL", "File sync warning", route, notices.count, commands().debugDescription)
             if !ok { failures += 1 }
+            if route == "replacement" {
+                let current = HomebrewController.shared.installation(cask)
+                let kept = current != nil && current != manager.installedPackage(for: cask)?.installation &&
+                    operations.upgrades.linkedCasks[app.path.brewBundleURL] == cask
+                print(kept ? "PASS" : "FAIL", "F6 keep new rack on ordinary sync")
+                if !kept { failures += 1 }
+                try files.removeItem(atPath: "retired")
+                try files.removeItem(atPath: "replace-rack")
+            }
+            if success {
+                let cleared = operations.upgrades.linkedCasks[app.path.brewBundleURL] == nil
+                print(cleared ? "PASS" : "FAIL", "F6 clear obsolete link", route)
+                if !cleared { failures += 1 }
+                try files.moveItem(atPath: "retired", toPath: "Caskroom/sample")
+                try files.removeItem(atPath: "remove-rack")
+            }
             try files.removeItem(atPath: link)
             for path in ["moved", "commands", "uninstall-stderr", "interrupt-uninstall"] where files.fileExists(atPath: path) {
                 try files.removeItem(atPath: path)
@@ -1954,5 +1981,495 @@ extension HomebrewPinTests {
         try await NativeRemoval().zap(cask)
         check(commands() == "uninstall --cask --zap --force vendor/apps/sample\n", "explicit zap")
         return failures
+    }
+}
+
+extension HomebrewPinTests {
+    static func checkBoundaries() async throws {
+        var failures = 0
+        func check(_ ok: Bool, _ label: String) {
+            print(ok ? "PASS" : "FAIL", label)
+            if !ok { failures += 1 }
+        }
+        try JSONSerialization.data(withJSONObject: ["explicit": ["appdir": home]])
+            .write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/config.json"))
+        try await checkMissingApps(check)
+        try await checkLinkedCopies(check)
+        try await checkIncompleteScans(check)
+        if failures != 0 { exit(1) }
+    }
+
+    static func checkMissingApps(_ check: (Bool, String) -> Void) async throws {
+        typealias Feed = SparkleUpdateChecker
+        typealias Driver = SparkleUpdateDriver
+        let state = HomebrewOperations.shared
+        let link = "Caskroom/sample/1,42/Editor.app"
+        let copy = sampleApp(cask: nil, name: "Other/Editor", identifier: "invalid.example.Editor")
+        for route in ["failed", "skipped", "disabled", "late"] {
+            let app = sampleApp(cask: "sample", name: "Editor", auto: true)
+            try files.createSymbolicLink(atPath: link, withDestinationPath: app.path.path)
+            try writeAppReceipt()
+            if route == "skipped" { try writeReceipt("Caskroom/sample/.metadata", tap: "vendor/apps") }
+            if route == "failed" { try Data().write(to: URL(fileURLWithPath: "error-uninstall")) }
+            let warm = Bundle(url: app.path)!
+            let updater = UpdateManager()
+            updater.observePins()
+            updater.checkSparkle = true
+            let offer = Feed.offer(app), other = Feed.offer(copy)
+            Feed.offers = [offer, other]
+            AppState.shared.sortedApps = [app, copy]
+            Feed.pause = route == "late"
+            let scan = Task { await updater.scanForUpdates() }
+            if Feed.pause { try await waitUntil { Feed.gate != nil } }
+            else {
+                await scan.value
+                check(updater.lastScanDate != nil && updater.updatesBySource[.sparkle]?.contains(offer) == true &&
+                      updater.updatesBySource[.homebrew]?.isEmpty == true, "F5 Sparkle wins auto update " + route)
+            }
+            let view = FilesDriver(app, app.path)
+            view.brew = route == "failed" || route == "skipped"
+            view.onMove = { items in
+                precondition(items == [app.path])
+                try! files.removeItem(at: app.path)
+                return true
+            }
+            var notices = 0
+            let observation = state.installationChanged.sink { _ in notices += 1 }
+            GlobalConsoleManager.shared.log = ""
+            view.review()
+            view.click()
+            view.confirm?()
+            await view.task?.value
+            observation.cancel()
+            AppState.shared.sortedApps = [copy]
+            check(view.removed && notices == 0 && !files.fileExists(atPath: app.path.path) &&
+                  (route != "failed" || GlobalConsoleManager.shared.log.contains("removal failed")) &&
+                  commands() == (route == "failed" ? "uninstall --cask vendor/apps/sample\n" : ""),
+                  "F5 Files removes without Brew success " + route)
+            print("BUNDLE", route, "on disk", files.fileExists(atPath: app.path.path), "cached", Bundle(url: app.path) === warm)
+            if Feed.pause {
+                Feed.gate!.resume(returning: Feed.offers!)
+                Feed.gate = nil
+                Feed.pause = false
+                await scan.value
+            } else if route != "skipped" {
+                await visitUpdater(updater)
+            }
+            Driver.started = []
+            if route == "disabled" { await updater.updateSelectedApps() }
+            else { await updater.updateApp(offer) }
+            try await waitUntil { !state.upgrades.claims([app.path.brewBundleURL]) || Driver.running["sample"] != nil }
+            if route == "disabled" { try await waitUntil { !state.upgrades.claims([copy.path.brewBundleURL]) || Driver.running["Editor"] != nil } }
+            print("DISPATCH", route, Driver.started)
+            let valid = (route != "disabled" || Driver.started == ["Editor"]) && updater.updatesBySource[.sparkle]?.map(\.id) == [other.id] && !Driver.started.contains("sample")
+            for done in Driver.running.values { done(false, CancellationError()) }
+            Driver.running = [:]
+            try await waitUntil { !updater.isUpdatingAll && state.upgrades.appPaths.isEmpty && !UpdateQueue.shared.containsOperation(for: app.bundleIdentifier) }
+            check(valid && !state.upgrades.isBusy(cask) && updater.refreshed == 0 &&
+                  !GlobalConsoleManager.shared.log.contains("Successfully updated"), "F5 retired before dispatch " + route)
+            for path in ["error-uninstall", "commands"] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
+            try files.removeItem(atPath: link)
+        }
+        Feed.offers = nil
+        let apps = (1...4).map { sampleApp(cask: nil, name: "Slot\($0)") }
+        let updater = UpdateManager()
+        AppState.shared.sortedApps = []
+        Driver.started = []
+        updater.updatesBySource[.sparkle] = apps.map { Feed.offer($0) }
+        await updater.updateSelectedApps()
+        try await waitUntil { Driver.running.count == 3 }
+        let queued = apps.first { !Driver.started.contains($0.path.deletingPathExtension().lastPathComponent) }!
+        try files.removeItem(at: queued.path)
+        let active = Driver.started[0]
+        try files.removeItem(atPath: active + ".app")
+        updater.removePinnedUpdates()
+        check(updater.updatesBySource[.sparkle]?.count == 4 && updater.totalAppsToUpdate == 4, "F5 active and pending leases survive refresh")
+        Driver.running.removeValue(forKey: active)!(false, URLError(.timedOut))
+        try await waitUntil { Driver.started.count == 4 || !state.upgrades.claims([queued.path.brewBundleURL]) }
+        for done in Driver.running.values { done(false, CancellationError()) }
+        Driver.running = [:]
+        try await waitUntil { !updater.isUpdatingAll && state.upgrades.appPaths.isEmpty &&
+            !UpdateQueue.shared.containsOperation(for: queued.bundleIdentifier) }
+        updater.removePinnedUpdates()
+        check(Driver.started.count == 3 && updater.totalUpdateCount == 2 && updater.refreshed == 0 &&
+              updater.updatesBySource[.sparkle]?.contains { $0.status == .failed(URLError(.timedOut).localizedDescription) } == true,
+              "F5 queued disappearance drains and preserves failure")
+    }
+
+    static func checkLinkedCopies(_ check: (Bool, String) -> Void) async throws {
+        typealias Feed = SparkleUpdateChecker
+        typealias Driver = SparkleUpdateDriver
+        let ops = HomebrewOperations.shared
+        let meta = "Caskroom/sample/.metadata", link = "Caskroom/sample/1,42/Original.app"
+        let identifier = "invalid.example.Editor"
+        let managed = sampleApp(cask: "sample", name: "Managed/Editor", build: "200", version: "2",
+                                identifier: identifier, displayName: "Real")
+        let copy = sampleApp(cask: "sample", name: "Other/Editor", build: "100",
+                             identifier: identifier, displayName: "Backup")
+        try files.createSymbolicLink(atPath: link, withDestinationPath: managed.path.path)
+        VersionProbe.version = "3"
+        for loaded in [false, true] {
+            let manager = HomebrewManager()
+            if loaded { await manager.refreshSpecificPackages([cask]) }
+            let updater = UpdateManager()
+            updater.observePins()
+            updater.checkSparkle = true
+            updater.checkHomebrew = false
+            let row = Feed.offer(copy)
+            AppState.shared.sortedApps = [managed, copy]
+            try pinSample()
+            Feed.offers = [Feed.offer(managed), row]
+            await updater.scanForUpdates()
+            check(updater.updatesBySource[.sparkle]?.map(\.id) == [row.id], "F1 pinned copy only Browse \(loaded)")
+            Feed.offers = []
+            Feed.current = [managed.path, copy.path]
+            await updater.scanForUpdates()
+            check(updater.updatesBySource[.current]?.map(\.appInfo.path) == [copy.path], "F1 current copy Browse \(loaded)")
+            let shop = Feed.offer(copy, source: .appStore)
+            AppStoreUpdateChecker.offers = [shop]
+            let store = await updater.recheckUpdate(for: shop)
+            check(store?.appInfo.path == copy.path, "F1 Store recheck Browse \(loaded)")
+            AppStoreUpdateChecker.offers = nil
+            Feed.current = []
+            Feed.offers = nil
+            let pinned = await updater.recheckUpdate(for: row)
+            check(pinned?.appInfo.path == copy.path, "F1 recheck while pinned Browse \(loaded)")
+            try files.removeItem(atPath: caskPin)
+            let result = await updater.recheckUpdate(for: row)
+            check(result?.appInfo.path == copy.path, "F1 recheck by exact path Browse \(loaded)")
+            Feed.duringCheck = { ops.installationChanged.send(cask) }
+            let unaffected = await updater.recheckUpdate(for: row)
+            let changed = await updater.recheckUpdate(for: Feed.offer(managed))
+            Feed.duringCheck = nil
+            check(unaffected?.appInfo.path == copy.path && changed == nil, "F1 recheck invalidation Browse \(loaded)")
+            Feed.pause = true
+            Feed.current = [managed.path, copy.path]
+            let duringPin = Task { await updater.scanForUpdates() }
+            try await waitUntil { Feed.gate != nil }
+            try pinSample()
+            NotificationCenter.default.post(name: .homebrewPinsChanged, object: Set([cask]))
+            Feed.gate!.resume(returning: [])
+            Feed.gate = nil
+            await duringPin.value
+            check(updater.updatesBySource[.current]?.map(\.appInfo.path) == [copy.path],
+                  "F1 late pin preserves independent Current Browse \(loaded)")
+            try files.removeItem(atPath: caskPin)
+            Feed.current = []
+            let scan = Task { await updater.scanForUpdates() }
+            try await waitUntil { Feed.gate != nil }
+            precondition(ops.upgrades.beginAppUpdates([cask]))
+            ops.installationChanged.send(cask)
+            ops.upgrades.endAppUpdates([cask])
+            Feed.gate!.resume(returning: [Feed.offer(managed), row])
+            Feed.gate = nil
+            Feed.pause = false
+            await scan.value
+            check(updater.updatesBySource[.sparkle]?.map(\.id) == [row.id], "F1 delayed result Browse \(loaded)")
+            AppState.shared.sortedApps = [copy, managed]
+            let brew = await HomebrewUpdateChecker.checkForUpdates(apps: [copy, managed], includeFormulae: false)
+            for batch in [false, true] {
+                Driver.started = []
+                updater.updatesBySource = [.homebrew: brew, .sparkle: [row, Feed.offer(managed)]]
+                if batch { await updater.updateSelectedApps() }
+                else if let offer = brew.first { await updater.updateApp(offer) }
+                try await waitUntil { !ops.upgrades.claims([copy.path.brewBundleURL]) || Driver.running["sample"] != nil }
+                check(commands() == "upgrade --cask vendor/apps/sample\n" &&
+                      updater.updatesBySource[.sparkle]?.map(\.id) == [row.id] && Driver.started.count == (batch ? 1 : 0),
+                      "F1 retain independent offer Browse \(loaded) batch \(batch)")
+                for done in Driver.running.values { done(false, CancellationError()) }
+                Driver.running = [:]
+                try await waitUntil { !updater.isUpdatingAll && ops.upgrades.appPaths.isEmpty }
+                if files.fileExists(atPath: "commands") { try files.removeItem(atPath: "commands") }
+            }
+        }
+        let replacement = sampleApp(cask: "sample", name: "Managed/Editor", version: "3", identifier: identifier)
+        await replaceCaskApp(replacement)
+        check(Set(AppState.shared.sortedApps.map(\.id)) == [copy.id, replacement.id], "F2 upgrade refresh replaces the linked copy only")
+        VersionProbe.version = "2"
+        let core = HomebrewPackageID(name: "sample", isCask: true)
+        try writeReceipt(meta, tap: "homebrew/cask")
+        VersionProbe.apiBuild = "200"
+        let manager = HomebrewManager()
+        for reversed in [true, false] {
+            AppState.shared.sortedApps = reversed ? [copy, managed] : [managed, copy]
+            await manager.refreshSpecificPackages([core])
+            check(manager.outdatedPackagesMap[core] == nil &&
+                  manager.installedByCategory[.casks]?.first?.displayName == "Real" &&
+                  manager.installedByCategory[.casks]?.first?.version == "2", "F2 linked Browse reversed \(reversed)")
+        }
+        let other = sampleApp(cask: "sample", name: "Other/Editor", build: "200", version: "2", displayName: "Backup")
+        AppState.shared.sortedApps = [other]
+        await manager.refreshSpecificPackages([core])
+        check(manager.outdatedPackagesMap[core] != nil && manager.installedByCategory[.casks]?.first?.displayName != "Backup",
+              "F2 receipt when linked app is not in inventory")
+        VersionProbe.version = "1"
+        AppState.shared.sortedApps = [copy]
+        await manager.refreshSpecificPackages([core])
+        check(manager.outdatedPackagesMap[core] == nil, "F2 unrelated build cannot trigger update")
+        VersionProbe.version = "2"
+        VersionProbe.apiBuild = nil
+        try writeReceipt(meta, tap: "vendor/apps")
+        AppState.shared.sortedApps = []
+        try files.removeItem(atPath: link)
+    }
+
+    static func checkIncompleteScans(_ check: (Bool, String) -> Void) async throws {
+        let root = "Caskroom/sample", state = HomebrewOperations.shared
+        let meta = root + "/.metadata", receipt = meta + "/INSTALL_RECEIPT.json"
+        let link = root + "/1,42/Target.app"
+        try files.createSymbolicLink(atPath: link, withDestinationPath: home + "/Target.app")
+        let manager = HomebrewManager()
+        await manager.refreshSpecificPackages([cask, formula])
+        var changes = [HomebrewPackageID](), paths = [Set<URL>]()
+        let observer = state.installationChanged.sink { changes.append($0) }
+        let removals = state.removedBundlePaths.sink { paths.append($0) }
+        defer { observer.cancel(); removals.cancel() }
+        for dir in ["Caskroom", "Cellar"] {
+            try files.setAttributes([.posixPermissions: 0], ofItemAtPath: dir)
+            let inaccessible = (try? files.contentsOfDirectory(atPath: dir)) == nil
+            await manager.loadInstalledPackages()
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
+            try await waitUntil { !manager.isLoadingOutdated }
+            check(inaccessible && manager.allPackages.count == 2 && changes.isEmpty && paths.isEmpty &&
+                  !manager.hasLoadedInstalledPackages, "F3 unreadable " + dir)
+            await manager.refreshSpecificPackages([cask, formula])
+            changes = []; paths = []
+        }
+        let app = sampleApp(cask: "sample", name: "Target")
+        let updater = UpdateManager()
+        updater.observePins()
+        let offer = await HomebrewUpdateChecker.checkForUpdates(apps: [app], includeFormulae: false).first!
+        updater.updatesBySource = [.homebrew: [offer], .sparkle: [SparkleUpdateChecker.offer(app)]]
+        precondition(state.upgrades.beginAppUpdates([cask]))
+        try files.removeItem(atPath: receipt)
+        await manager.loadInstalledPackages()
+        try await waitUntil { !manager.isLoadingOutdated }
+        check(!state.upgrades.wasRemoved(cask) && changes.isEmpty && paths.isEmpty &&
+              manager.installedPackage(for: cask) != nil && !manager.hasLoadedInstalledPackages,
+              "F3 keep queued tap when receipt disappears")
+        state.upgrades.endAppUpdates([cask])
+        check(manager.installedPackage(for: cask)?.installation == nil && !manager.canUpgradeInBatch(cask) &&
+              manager.canUpgradeInBatch(formula), "Browse queued tap stays unavailable after release")
+        check(manager.prepareUninstall(cask) == nil && commands().isEmpty, "F3 no unverifiable uninstall")
+        await updater.updateApp(offer)
+        check(commands().isEmpty && changes.isEmpty && paths.isEmpty && !state.upgrades.isBusy(cask) &&
+              updater.updatesBySource[.sparkle]?.count == 1, "F3 dispatch rejects unreadable receipt without removal")
+        try writeReceipt(meta, tap: "vendor/apps")
+        await manager.loadInstalledPackages()
+        try await waitUntil { !manager.isLoadingOutdated }
+        check(manager.hasLoadedInstalledPackages && manager.installedPackage(for: cask)?.installation != nil, "F3 receipt retry")
+        changes = []; paths = []
+        var failure: Error?
+        let request = manager.prepareUninstall(cask)!
+        try hold("uninstall")
+        try Data("Error: cannot remove app artifact\n".utf8).write(to: URL(fileURLWithPath: "uninstall-stderr"))
+        try Data().write(to: URL(fileURLWithPath: "interrupt-uninstall"))
+        let removal = manager.startUninstall(request) { try await NativeRemoval().zap($0) }
+            completion: { if case .failure(let error) = $0 { failure = error } }
+        try await waitForChild("uninstall")
+        try files.moveItem(atPath: meta, toPath: "missing-meta")
+        await manager.refreshSpecificPackages([cask])
+        try files.removeItem(atPath: "gate-uninstall-active")
+        await removal?.value
+        for path in ["commands", "uninstall-stderr", "interrupt-uninstall"] { try files.removeItem(atPath: path) }
+        check(failure?.localizedDescription.contains("cannot remove app artifact") == true && changes.isEmpty &&
+              paths.isEmpty && manager.installedPackage(for: cask) != nil && !state.upgrades.isBusy(cask),
+              "F3 real diagnostic survives incomplete scan")
+        try files.moveItem(atPath: "missing-meta", toPath: meta)
+        for route in ["warning", "multiline", "diagnostic", "dependency", "intact", "replacement"] {
+            await manager.refreshSpecificPackages([cask])
+            changes = []; paths = []
+            let deleted = route == "warning" || route == "multiline"
+            if deleted { try Data().write(to: URL(fileURLWithPath: "remove-rack")) }
+            var detail = "Warning: missing /Applications/ErrorTracker.app\n"
+            if route == "intact" || route == "replacement" { detail = "" }
+            if route == "multiline" { detail = "Warning: Skipping:\n  /Applications/ErrorTracker.app\n" }
+            if route == "diagnostic" { detail += "  Error: cannot remove artifact\n" }
+            if route == "dependency" { detail += "Refusing to uninstall sample because it is required by helper, which is installed\n" }
+            try Data(detail.utf8).write(to: URL(fileURLWithPath: "uninstall-stderr"))
+            let request = manager.prepareUninstall(cask)!
+            failure = nil
+            await manager.startUninstall(request) { id in
+                try await NativeRemoval().zap(id)
+                if route == "replacement" {
+                    try files.moveItem(atPath: root, toPath: "old")
+                    try files.copyItem(atPath: "old", toPath: root)
+                }
+            } completion: { if case .failure(let error) = $0 { failure = error } }?.value
+            check((failure == nil) == deleted && (manager.installedPackage(for: cask) == nil) == deleted &&
+                  changes == (deleted ? [cask] : []) && paths.count == (deleted ? 1 : 0) &&
+                  (route != "dependency" || failure?.localizedDescription.contains("required by: helper") == true) &&
+                  (route != "diagnostic" || failure?.localizedDescription.contains("cannot remove artifact") == true),
+                  "F4/F6 explicit uninstall " + route)
+            if deleted {
+                try files.moveItem(atPath: "retired", toPath: root)
+                try files.removeItem(atPath: "remove-rack")
+            }
+            if route == "replacement" {
+                await manager.refreshSpecificPackages([cask])
+                check(manager.installedPackage(for: cask)?.installation != request.installation &&
+                      manager.upgrades.linkedCasks[URL(fileURLWithPath: home + "/Target.app").brewBundleURL] == cask,
+                      "F6 retain replacement after refresh")
+            }
+            try files.removeItem(atPath: "commands")
+            try files.removeItem(atPath: "uninstall-stderr")
+        }
+    }
+}
+
+extension HomebrewPinTests {
+    static func checkBrowse() async throws {
+        var failed = false
+        func expect(_ ok: Bool, _ label: String) {
+            print(ok ? "PASS" : "FAIL", "Browse", label)
+            if !ok { failed = true }
+        }
+        let root = "Caskroom/sample", meta = root + "/.metadata", receipt = meta + "/INSTALL_RECEIPT.json"
+        let core = HomebrewPackageID(name: "sample", isCask: true)
+        let manager = HomebrewManager()
+        manager.brewVersion = "5.1.12"
+        try writeReceipt(meta, tap: "homebrew/cask")
+        let original = sampleApp(cask: "sample", version: "1.0")
+        let copy = sampleApp(cask: "sample", name: "Other/sample", version: "90", identifier: original.bundleIdentifier)
+        try files.createSymbolicLink(atPath: root + "/1,42/Sample.app", withDestinationPath: original.path.path)
+        try files.moveItem(atPath: meta + "/1,42", toPath: meta + "/1.0")
+        AppState.shared.sortedApps = [copy, original]
+        VersionProbe.version = "2.0"
+        VersionProbe.apiBuild = "1"
+        _ = await manager.loadAvailablePackages(appState: .shared)
+        let catalog = manager.allAvailableCasks.first!
+        func row(_ manager: HomebrewManager) -> BrowseRow {
+            BrowseRow(brewManager: manager, result: manager.installedByCategory[.casks]!.first!)
+        }
+        func checkVersion(_ expected: String?, _ label: String) {
+            let installed = row(manager)
+            let available = BrowseRow(brewManager: manager, result: catalog)
+            print("DISPLAY", label, installed.result.version ?? "-", installed.version ?? "-", available.version ?? "-")
+            expect(installed.result.version == expected && installed.version == expected && available.version == expected, label)
+        }
+        expect(BrowseRow(brewManager: manager, result: catalog).version == "99.0", "available only")
+        await manager.refreshSpecificPackages([core])
+        checkVersion("1.0", "before Update All")
+        try hold("upgrade")
+        let batch = manager.startBatchUpgrade([core])!
+        try await waitForChild("upgrade")
+        try files.moveItem(atPath: meta + "/1.0", toPath: meta + "/2.0")
+        try files.moveItem(atPath: root + "/1,42", toPath: root + "/2.0")
+        try files.removeItem(atPath: "gate-upgrade-active")
+        let failure = await batch.value
+        expect(failure == nil && manager.installedPackage(for: core)?.version == "2.0" &&
+               manager.linkedApps[core]?.appVersion == "1.0" && manager.outdatedPackagesMap[core] == nil &&
+               commands() == "upgrade --cask sample\n", "package refreshed before inventory")
+        try files.removeItem(atPath: "commands")
+        checkVersion("2.0", "C4a after Update All")
+        for (version, expected, label) in [("", "2.0", "C4b missing short version"), (" \t", "2.0", "blank"),
+                                           ("unknown", "2.0", "unknown app"), ("2", "2.0", "equal"),
+                                           ("2.1", "2.1", "newer linked app")] {
+            AppState.shared.sortedApps = [copy, sampleApp(cask: "sample", version: version)]
+            manager.updateInstalledCategories()
+            checkVersion(expected, label)
+        }
+        try files.moveItem(atPath: meta + "/2.0", toPath: meta + "/116.0.6,7")
+        VersionProbe.version = "116.0.6"
+        AppState.shared.sortedApps = [sampleApp(cask: "sample", version: "116.0"), copy]
+        await manager.refreshSpecificPackages([core])
+        checkVersion("116.0.6", "C4c abbreviated app")
+        AppState.shared.sortedApps = [sampleApp(cask: "sample", version: "116.0.7")]
+        await manager.refreshSpecificPackages([core])
+        checkVersion("116.0.7", "self update")
+        AppState.shared.sortedApps = [copy]
+        manager.updateInstalledCategories()
+        checkVersion("116.0.6", "only unlinked copy")
+        try files.moveItem(atPath: meta + "/116.0.6,7", toPath: meta + "/latest")
+        AppState.shared.sortedApps = [original]
+        await manager.refreshSpecificPackages([core])
+        checkVersion("latest", "incomparable receipt")
+        try files.moveItem(atPath: meta + "/latest", toPath: meta + "/1.0")
+        VersionProbe.apiBuild = nil
+        VersionProbe.version = "2"
+        try files.removeItem(atPath: receipt)
+
+        func enter(_ manager: HomebrewManager) async throws {
+            await visitBrowse(manager)
+            try await waitUntil { !manager.isLoadingPackages }
+        }
+        func expectCached(_ manager: HomebrewManager, _ label: String) async throws {
+            var scans = 0
+            let observation = manager.$installedCasks.dropFirst().sink { _ in scans += 1 }
+            defer { observation.cancel() }
+            try await enter(manager)
+            expect(manager.hasLoadedInstalledPackages && scans == 0 && row(manager).actionsDisabled, label)
+        }
+        let cold = HomebrewManager()
+        cold.brewVersion = "5.1.12"
+        try await enter(cold)
+        expect(row(cold).pinDisabled && row(cold).actionsDisabled && !cold.canUpgradeInBatch(core), "cold withheld")
+        expect(!cold.hasLoadedInstalledPackages, "cold retry scheduled")
+        try writeReceipt(meta, tap: "homebrew/cask")
+        try await enter(cold)
+        expect(cold.hasLoadedInstalledPackages && !row(cold).pinDisabled && !row(cold).actionsDisabled &&
+               cold.canUpgradeInBatch(core), "cold recovery on entry")
+
+        for pinned in [false, true] {
+            if pinned { try files.createSymbolicLink(atPath: caskPin, withDestinationPath: "../../../Caskroom/sample/2.0") }
+            await manager.loadInstalledPackages()
+            try await waitUntil { !manager.isLoadingPackages }
+            let selection = manager.installedPackage(for: core)!
+            expect(selection.isPinned == pinned && !row(manager).pinDisabled && !row(manager).actionsDisabled &&
+                   manager.canUpgradeInBatch(core) != pinned, "verified controls pinned \(pinned)")
+            try files.moveItem(atPath: meta, toPath: "missing-meta")
+            await manager.loadInstalledPackages()
+            try await waitUntil { !manager.isLoadingPackages }
+            let old = row(manager)
+            expect(!manager.hasLoadedInstalledPackages && manager.installedPackage(for: core)?.isPinned == pinned &&
+                   manager.outdatedPackagesMap[core] != nil && manager.canUpgradeInBatch(formula),
+                   "preserve old row and healthy peer pinned \(pinned)")
+            expect(manager.installedPackage(for: core)?.installation == nil && old.pinDisabled &&
+                   old.actionsDisabled && !manager.canUpgradeInBatch(core),
+                   "disable unverifiable controls pinned \(pinned)")
+            old.confirm(selection)
+            let reserved = manager.upgrades.inProgress.contains(core)
+            if reserved { manager.upgrades.finish(core) }
+            expect(!reserved, "late confirmation pinned \(pinned)")
+            let change = manager.startPinChange(!pinned, for: core)
+            _ = try? await change?.value
+            let pending = manager.startBatchUpgrade([core])
+            _ = await pending?.value
+            expect(change == nil && pending == nil && commands().isEmpty && !manager.upgrades.isBusy(core),
+                   "no stale reservations pinned \(pinned)")
+            let ids = manager.beginBatchUpgrade([core, formula])
+            expect(ids == [formula], "mixed batch pinned \(pinned)")
+            for id in ids { manager.upgrades.finish(id) }
+            if !pinned {
+                try await enter(manager)
+                try await expectCached(manager, "persistent missing receipt avoids repeated full scans")
+            }
+            try files.moveItem(atPath: "missing-meta", toPath: meta)
+            try await enter(manager)
+            expect(manager.hasLoadedInstalledPackages && !old.pinDisabled && !old.actionsDisabled &&
+                   manager.canUpgradeInBatch(core) != pinned, "hot recovery on entry pinned \(pinned)")
+            if pinned { try files.removeItem(atPath: caskPin) }
+        }
+
+        let legacy = HomebrewManager()
+        legacy.brewVersion = "5.1.12"
+        try files.removeItem(atPath: receipt)
+        try await enter(legacy)
+        try await enter(legacy)
+        try await expectCached(legacy, "stable legacy no repeated full scan")
+        try writeReceipt(meta, tap: "homebrew/cask")
+        try await enter(legacy)
+        expect(legacy.hasLoadedInstalledPackages && !row(legacy).actionsDisabled &&
+               legacy.canUpgradeInBatch(core), "late recovery on entry after stable legacy")
+        try files.removeItem(atPath: receipt)
+        await legacy.loadInstalledPackages()
+        try await waitUntil { !legacy.isLoadingPackages }
+        expect(row(legacy).actionsDisabled, "repeated loss withheld")
+        try writeReceipt(meta, tap: "homebrew/cask")
+        await legacy.loadInstalledPackages()
+        try await waitUntil { !legacy.isLoadingPackages }
+        expect(legacy.hasLoadedInstalledPackages && !row(legacy).actionsDisabled && legacy.canUpgradeInBatch(core),
+               "explicit refresh restores legacy controls")
+        if failed { exit(1) }
     }
 }

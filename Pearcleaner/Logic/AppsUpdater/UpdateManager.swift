@@ -13,6 +13,7 @@
 // Modified by oldwinter to honor Brew reservations across page changes and refreshes.
 // Modified by oldwinter to protect temporarily unpinned apps and release completed Brew commands individually.
 // Modified by oldwinter to reconcile shared installations and late scan results across update sources.
+// Modified by oldwinter to scope updates to the installed copy and reject removed hosts.
 
 import Foundation
 import os
@@ -327,20 +328,31 @@ class UpdateManager: ObservableObject {
         app.bundleIdentifier == Bundle.main.bundleIdentifier || app.path == Bundle.main.bundleURL
     }
 
+    // A catalog reload can temporarily omit a valid app. Conversely, both
+    // AppInfo and Foundation's Bundle cache can outlive a removed directory.
+    private func hasAppTarget(_ row: UpdateableApp) -> Bool {
+        if row.source == .unsupported || row.homebrewPackageID?.isCask == false { return true }
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: row.appInfo.path.path, isDirectory: &directory) && directory.boolValue
+    }
+
     /// Rescan a single app to get fresh update data
     func recheckUpdate(for app: UpdateableApp) async -> UpdateableApp? {
         // Get fresh AppInfo from sortedApps (handles case where app was updated externally)
         guard let freshAppInfo = AppState.shared.sortedApps.first(where: {
             $0.bundleIdentifier == app.uniqueIdentifier && !isSelfUpdate($0) &&
-                (app.source != .homebrew || $0.path.brewBundleURL == app.appInfo.path.brewBundleURL)
+                $0.path.brewBundleURL == app.appInfo.path.brewBundleURL
         }) else {
             return nil // App no longer exists
         }
-        guard !isPinned(app), !isPinned(cask: freshAppInfo.cask, path: freshAppInfo.path) else { return nil }
+        let token = caskToken(for: freshAppInfo, in: installedCasksByPath)
+        guard hasAppTarget(app), !isPinned(app), !isPinned(cask: token, path: freshAppInfo.path) else { return nil }
         var invalidated = false
-        let owner = brewOperations.upgrades.linkedCasks[freshAppInfo.path.brewBundleURL]
-        let observation = brewOperations.installationChanged.sink { id in
-            if id == owner || id.matchesCask(freshAppInfo.cask) { invalidated = true }
+        let path = freshAppInfo.path.brewBundleURL
+        let links = token.map { HomebrewController.shared.caskBundlePaths(HomebrewPackageID(name: $0, isCask: true)) } ?? []
+        let observation = brewOperations.installationChanged.sink { [brewOperations] id in
+            let paths = brewOperations.removedPaths.isEmpty ? links : brewOperations.removedPaths
+            if id.matchesCask(token) && (paths.isEmpty || paths.contains(path)) { invalidated = true }
         }
         let removals = brewOperations.removedBundlePaths.sink { paths in
             if paths.contains(freshAppInfo.path.brewBundleURL) { invalidated = true }
@@ -376,7 +388,7 @@ class UpdateManager: ObservableObject {
             return nil // Already current, no update available
         }
         // Adoption, removal or an external pin can happen while a checker is suspended.
-        guard !Task.isCancelled, !invalidated, let result = results.first,
+        guard !Task.isCancelled, !invalidated, let result = results.first, hasAppTarget(result),
               AppState.shared.sortedApps.contains(where: {
                   $0.path == freshAppInfo.path && $0.bundleIdentifier == app.uniqueIdentifier && !isSelfUpdate($0)
               }), !isPinned(result) else { return nil }
@@ -440,7 +452,13 @@ class UpdateManager: ObservableObject {
         // A renamed or newly adopted app may have no cask hint in AppInfo.
         linksAtScanStart = brewOperations.upgrades.linkedCasks
         var invalidated = Set<HomebrewPackageID>()
-        let observation = brewOperations.installationChanged.sink { invalidated.insert($0) }
+        let observation = brewOperations.installationChanged.sink { [weak self] id in
+            invalidated.insert(id)
+            // Browse may have learned and lost the link during this scan.
+            guard let self else { return }
+            let paths = self.brewOperations.changedBundlePaths(for: id)
+            for path in paths { self.linksAtScanStart[path] = id }
+        }
         var changedPins = Set<HomebrewPackageID>()
         let pins = NotificationCenter.default.publisher(for: .homebrewPinsChanged).sink { note in
             if let ids = note.object as? Set<HomebrewPackageID> { changedPins.formUnion(ids) }
@@ -584,6 +602,7 @@ class UpdateManager: ObservableObject {
             let remaining = rows.filter { row in
                 if isActive(row) && !row.canStartUpdate { return true }
                 guard !isPinned(row, casks: casks) else { return false }
+                if row.status == .idle && !hasAppTarget(row) { return false }
                 return !retainedForWork.contains(row.id) || row.status != .idle || isActive(row)
             }
             if rows.count != remaining.count { updatesBySource[source] = remaining }
@@ -702,6 +721,11 @@ class UpdateManager: ObservableObject {
 
         // The checker may have deliberately skipped an app before it was unpinned.
         let uncertain = changedPins.union(invalidated).union(occupied)
+        // A pin or reservation can change before the first Browse scan.
+        // Resolve only affected tokens, once per scan, never once per app.
+        for id in uncertain.subtracting(linksAtScanStart.values) {
+            for path in brewOperations.changedBundlePaths(for: id) { linksAtScanStart[path] = id }
+        }
         await processSourceResults(source: .current, apps: currentApps, invalidated: uncertain)
 
         // Rebuild hidden apps list for display
@@ -800,14 +824,16 @@ class UpdateManager: ObservableObject {
         }
         let livePaths = Set(live.map { $0.appInfo.path.brewBundleURL })
         let superseded = invalidated.union(live.compactMap(\.homebrewPackageID))
+        // When the exact targets are known, a token alone cannot retire a copy.
+        let unresolved = invalidated.subtracting(linksAtScanStart.values)
         let sortedApps = apps.filter { app in
-            guard !isPinned(app, casks: casks) else { return false }
+            guard hasAppTarget(app), !isPinned(app, casks: casks) else { return false }
             if let package = app.homebrewPackageID { return !superseded.contains(package) }
             let path = app.appInfo.path.brewBundleURL
             guard !livePaths.contains(path) else { return false }
             if let owner = linksAtScanStart[path], invalidated.contains(owner) { return false }
             let token = caskToken(for: app.appInfo, in: casks)
-            return !invalidated.contains { $0.matchesCask(token) }
+            return !unresolved.contains { $0.matchesCask(token) }
         }.sorted { $0.appInfo.appName.sortKey < $1.appInfo.appName.sortKey }
 
         // Filter ignored and version-skipped apps
@@ -905,6 +931,9 @@ class UpdateManager: ObservableObject {
         guard let token = casks[path] ?? app.cask else { return nil }
         let state = brewOperations.upgrades
         if state.linkedCasks[path] == nil && state.linkedTokens.contains(token) { return nil }
+        // Reservations capture exact targets even before Browse loads.
+        if let (_, paths) = brewOperations.occupiedPaths.first(where: { $0.key.matchesCask(token) }),
+           !paths.isEmpty && !paths.contains(path) { return nil }
         return token
     }
 
@@ -957,11 +986,13 @@ class UpdateManager: ObservableObject {
 
     private func retireOffers(for package: HomebrewPackageID) {
         let casks = installedCasksByPath
+        let paths = brewOperations.changedBundlePaths(for: package)
         for source in [UpdateSource.sparkle, .appStore, .current] where package.isCask {
             updatesBySource[source]?.removeAll { app in
-                guard appClaims[app.id]?.cask == package ||
-                      linksAtScanStart[app.appInfo.path.brewBundleURL] == package ||
-                      package.matchesCask(caskToken(for: app.appInfo, in: casks)) else { return false }
+                let path = app.appInfo.path.brewBundleURL
+                guard appClaims[app.id]?.cask == package || linksAtScanStart[path] == package ||
+                      (paths.isEmpty ? package.matchesCask(caskToken(for: app.appInfo, in: casks)) : paths.contains(path))
+                else { return false }
                 // A queued driver must revalidate at its slot. A running
                 // driver still owns progress and the terminal diagnostic.
                 guard appClaims[app.id] != nil else { return true }
@@ -975,10 +1006,16 @@ class UpdateManager: ObservableObject {
 
     private func isPinned(cask: String?, path: URL) -> Bool {
         if brewOperations.temporaryPins.contains(where: { id, paths in
-            id.matchesCask(cask) || paths.contains(path.brewBundleURL)
+            paths.isEmpty ? id.matchesCask(cask) : paths.contains(path.brewBundleURL)
         }) { return true }
         guard let cask, !cask.isEmpty else { return false }
-        return HomebrewController.shared.isPinned(HomebrewPackageID(name: cask, isCask: true))
+        let id = HomebrewPackageID(name: cask, isCask: true)
+        let brew = HomebrewController.shared
+        guard brew.isPinned(id) else { return false }
+        // A name-only hint may refer to a pinned copy elsewhere. Inspect
+        // only this marker's rack, never the entire Caskroom or app library.
+        let links = brew.caskBundlePaths(id)
+        return links.isEmpty || links.contains(path.brewBundleURL)
     }
 
     private func isPinned(_ app: UpdateableApp, casks: [URL: String]? = nil) -> Bool {
@@ -1002,7 +1039,8 @@ class UpdateManager: ObservableObject {
                 if row.id != finishing {
                     if isActive(row) { return true }
                     switch row.status {
-                    case .idle, .failed: break
+                    case .idle: guard hasAppTarget(row) else { return false }
+                    case .failed: break
                     default: return true
                     }
                 }
@@ -1029,7 +1067,7 @@ class UpdateManager: ObservableObject {
     private func canLaunch(_ app: UpdateableApp, claim: AppClaim, pinnedByPath: Bool) -> Bool {
         guard appClaims[app.id]?.lease == claim.lease, updatesBySource[app.source]?.contains(app) == true else { return false }
         let brew = HomebrewController.shared
-        if appClaims[app.id]?.invalidated == true || pinnedByPath || isPinned(app) || claim.cask.map(brew.isPinned) == true {
+        if !hasAppTarget(app) || appClaims[app.id]?.invalidated == true || pinnedByPath || isPinned(app) || claim.cask.map(brew.isPinned) == true {
             updatesBySource[app.source]?.removeAll { $0.id == app.id }
             return false
         }
@@ -1109,7 +1147,11 @@ class UpdateManager: ObservableObject {
                         updateStatus(for: app, status: previous.status, progress: previous.progress)
                         return
                     }
-                    if error is HomebrewInstallationChanged || brewOperations.upgrades.wasRemoved(package) {
+                    // Losing the receipt during a refresh is not proof of removal.
+                    // Leave the failed quote retryable until its root or owner changes.
+                    if brewOperations.upgrades.wasRemoved(package) ||
+                        (error is HomebrewInstallationChanged &&
+                         !HomebrewController.shared.receiptUnavailable(package, root: previous.homebrewSelection?.root)) {
                         brewOperations.installationChanged.send(package)
                         updatesBySource[.homebrew]?.removeAll { $0.id == app.id }
                         if error is CancellationError { throw error }

@@ -3,10 +3,11 @@
 // Modified by oldwinter to test batch feedback and capability recovery after Refresh.
 // Modified by oldwinter to cover Stop, stale maintenance checks and offline refresh feedback.
 // Modified by oldwinter to distinguish stale reservations and confirmed actions from Stop.
+// Modified by oldwinter to simulate a completed uninstall and provide bundle identity for Browse.
 // Run from the repository root on macOS. The temporary module supplies only Combine.
 // tmp=$(mktemp -d)
 // echo '@_exported import Combine' | swiftc -j 1 -emit-module -module-name AlinFoundation -emit-module-path "$tmp/AlinFoundation.swiftmodule" -
-// swiftc -j 1 -I "$tmp" Pearcleaner/Logic/Brew/Homebrew{Manager,Package,Tap}.swift Tests/Brew/HomebrewManagerTests.swift -o "$tmp/check" && HOME="$tmp" CFFIXED_USER_HOME="$tmp" "$tmp/check"
+// swiftc -j 1 -I "$tmp" Pearcleaner/Logic/AppsUpdater/VersionComparison.swift Pearcleaner/Logic/Brew/Homebrew{Manager,Package,Tap}.swift Tests/Brew/HomebrewManagerTests.swift -o "$tmp/check" && HOME="$tmp" CFFIXED_USER_HOME="$tmp" "$tmp/check"
 
 import Foundation
 
@@ -309,6 +310,7 @@ struct HomebrewManagerTests {
         precondition(manager.installedPackage(for: formula) != nil)
         let success = manager.startUninstall(manager.prepareUninstall(formula)!) { id in
             precondition(id == formula)
+            brew.installed[id] = nil
         } completion: { result in
             guard case .success = result else { fatalError() }
         }
@@ -536,6 +538,9 @@ enum FixtureError: LocalizedError {
     var checkGate: CheckedContinuation<Void, Never>?
 
     func installationRootNumber(_ id: HomebrewPackageID) -> UInt64? { installed[id] == nil ? nil : 1 }
+    func receiptUnavailable(_ id: HomebrewPackageID, root: UInt64?) -> Bool {
+        !installationIsAbsent(id) && installation(id) == nil
+    }
     func installationIsAbsent(_ id: HomebrewPackageID) -> Bool { installed[id] == nil }
     func caskBundlePaths(_ id: HomebrewPackageID) -> Set<URL> { [] }
     func installation(_ id: HomebrewPackageID) -> HomebrewInstallation? {
@@ -635,9 +640,12 @@ enum FixtureError: LocalizedError {
     func getAnalyticsStatus() async throws -> Bool { fatalError() }
 }
 
+struct AppInfo {
+    let appName: String, cask: String?, path: URL, appVersion: String, appBuildNumber: String?
+}
 struct AppState {
     static let shared = AppState()
-    let sortedApps: [(appName: String, cask: String?, path: URL)] = []
+    let sortedApps: [AppInfo] = []
 }
 struct UpdaterDebugLogger {
     static let shared = UpdaterDebugLogger()

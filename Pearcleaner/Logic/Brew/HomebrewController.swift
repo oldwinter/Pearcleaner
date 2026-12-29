@@ -14,6 +14,7 @@
 // Modified by oldwinter to distinguish warnings from errors on a confirmed uninstall retry.
 // Modified by oldwinter to recheck the target pin after login shell setup, immediately before launch.
 // Modified by oldwinter to verify installation identity and temporary pins through dependency retries.
+// Modified by oldwinter to distinguish unreadable roots and verify successful removals.
 
 import Foundation
 import AlinFoundation
@@ -530,9 +531,11 @@ class HomebrewController: ObservableObject {
             GlobalConsoleManager.shared.appendOutput("Loading installed \(cask ? "casks" : "formulae")...\n", source: CurrentPage.homebrew.title)
         }
 
-        guard let packageDirs = try? FileManager.default.contentsOfDirectory(atPath: baseDir) else {
-            logger.log(.homebrew, "⚠️ Could not read directory: \(baseDir)")
-            return
+        let packageDirs: [String]
+        do {
+            packageDirs = try FileManager.default.contentsOfDirectory(atPath: baseDir)
+        } catch CocoaError.fileReadNoSuchFile {
+            return // The prefix may never have had a Cellar or Caskroom.
         }
 
         let packageCount = packageDirs.filter { !$0.hasPrefix(".") }.count
@@ -829,6 +832,13 @@ class HomebrewController: ObservableObject {
     func installationIsAbsent(_ id: HomebrewPackageID) -> Bool {
         var info = stat()
         return lstat(installationRoot(id), &info) != 0 && errno == ENOENT
+    }
+
+    func receiptUnavailable(_ id: HomebrewPackageID, root: UInt64?) -> Bool {
+        guard !installationIsAbsent(id) else { return false }
+        if let root, let current = installationRootNumber(id), current != root { return false }
+        let short = HomebrewPackageID(name: id.name, isCask: id.isCask)
+        return installation(short, resolveShortName: true) == nil
     }
 
     // Read the receipt even for core. A missing or malformed receipt is not
@@ -1655,20 +1665,19 @@ class HomebrewController: ObservableObject {
             // A successful Files sync can warn that the moved app is missing.
             // Its path (e.g. ErrorTracker.app) is not an error diagnostic.
             if nativeRemoval {
-                let diagnostic = removal == nil ? result.error : result.error.split(whereSeparator: \.isNewline)
-                    .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("Warning:") }
-                    .joined(separator: "\n")
-                if native, !diagnostic.isEmpty { printOS("📤 Homebrew Uninstall Error:\n\(result.error)") }
-                if removal != nil, let conflict = parseDependencyConflict(from: diagnostic, package: package) {
-                    throw conflict
+                if let conflict = parseDependencyConflict(from: result.error, package: package) { throw conflict }
+                if result.error.contains("Error:") {
+                    if native { printOS("📤 Homebrew Uninstall Error:\n\(result.error)") }
+                    throw HomebrewError.commandFailed(result.error)
                 }
-                if diagnostic.contains("Error") { throw HomebrewError.commandFailed(result.error) }
             }
             // Files already removed the app. Notify while its captured links
             // still identify cached offers, before releasing this reservation.
             if standalone, selected != nil {
-                if let removal { operations.removedBundlePaths.send(Set(removal.target.links.map(\.target))) }
-                operations.installationChanged.send(id)
+                guard installationIsAbsent(id) else { throw HomebrewInstallationChanged(id: id) }
+                let paths = removal.map { Set($0.target.links.map(\.target)) } ?? operations.occupiedPaths[id] ?? []
+                operations.upgrades.linkedCasks = operations.upgrades.linkedCasks.filter { $0.value != id }
+                operations.reportRemoval(id, paths: paths)
             }
             return result
         } catch HomebrewError.commandFailed(let message) {
@@ -1952,16 +1961,8 @@ class HomebrewController: ObservableObject {
             let actualVersion: String
             let installedBundleVersion: String?
             if package.isCask {
-                // The updater has already resolved the staged link. Other
-                // callers must not let an arbitrary copy override the receipt.
-                let appInfo = await MainActor.run { () -> (appVersion: String, appBuildNumber: String?)? in
-                    if let bundle = package.matchedBundle { return bundle }
-                    let matches = AppState.shared.sortedApps.lazy.filter { package.id.matchesCask($0.cask) }.prefix(2)
-                    guard matches.count == 1, let app = matches.first else { return nil }
-                    return (app.appVersion, app.appBuildNumber)
-                }
-
-                if let appInfo = appInfo {
+                // Both callers already resolved ownership before the asynchronous lookup.
+                if let appInfo = package.matchedBundle {
                     let appBundleVersion = appInfo.appVersion
                     let homebrewMetadataVersion = installedVersion  // Already cleaned via stripBrewRevisionSuffix()
 

@@ -6,6 +6,8 @@
 // Modified by oldwinter to drive both pages against the same suspended child processes.
 // Modified by oldwinter to exercise temporary pins across sources and release queued installations individually.
 // Modified by oldwinter to interleave installation changes, dependency retry and progressive scans.
+// Modified by oldwinter to put queued app fixtures on disk and model successful rack removal.
+// Modified by oldwinter to supply the offline Browse catalog and a separate receipt fixture.
 import Combine
 import Foundation
 
@@ -121,6 +123,7 @@ struct KeychainPasswordManager {
 }
 extension HomebrewController {
     func loadMinimalPackageMetadata(cask: Bool) async throws -> [(String, String?, String?, String?, String?)] {
+        if cask && home.hasSuffix("/browse") { return [("sample", "Catalog", nil, "99.0", nil)] }
         try Data().write(to: URL(fileURLWithPath: cask ? "metadata-cask" : "metadata-formula"))
         return []
     }
@@ -208,13 +211,30 @@ struct HomebrewPinTests {
         default: exit(24)
         }
         if files.fileExists(atPath: "interrupt-\(args[0])") { exit(25) }
+        if args.first == "uninstall" {
+            let replace = files.fileExists(atPath: "replace-rack")
+            if replace || files.fileExists(atPath: "remove-rack") {
+                try files.moveItem(atPath: "Caskroom/sample", toPath: "retired")
+                if replace { try files.copyItem(atPath: "retired", toPath: "Caskroom/sample") }
+            }
+        }
     }
 
     static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false, id: UUID = UUID(),
-                          store: Bool = false, build: String? = nil, version: String = "1", identifier: String? = nil) -> AppInfo {
-        AppInfo(
-            id: id, path: URL(fileURLWithPath: home + "/\(name).app"), bundleIdentifier: identifier ?? "invalid.example.\(name)",
-            appName: "Sample", appVersion: version, appBuildNumber: build, appIcon: nil, webApp: false, wrapped: wrapped,
+                          store: Bool = false, build: String? = nil, version: String = "1", identifier: String? = nil,
+                          displayName: String = "Sample") -> AppInfo {
+        let path = URL(fileURLWithPath: home + "/\(name).app", isDirectory: true)
+        let bundleID = identifier ?? "invalid.example.\(name)"
+        if !home.hasSuffix("/files") || name == "sample" {
+            let plist = path.appendingPathComponent("Contents/Info.plist")
+            try! files.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let info = ["CFBundleIdentifier": bundleID, "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
+                        "CFBundleVersion": build ?? "1", "SUFeedURL": "https://example.invalid/feed"]
+            try! PropertyListEncoder().encode(info).write(to: plist)
+        }
+        return AppInfo(
+            id: id, path: path, bundleIdentifier: bundleID,
+            appName: displayName, appVersion: version, appBuildNumber: build, appIcon: nil, webApp: false, wrapped: wrapped,
             system: false, arch: .universal, cask: cask, steam: false, hasSparkle: !store, isAppStore: store,
             adamID: nil, autoUpdates: auto, bundleSize: 0, lipoSavings: nil, fileSize: [:], fileIcon: [:],
             creationDate: nil, contentChangeDate: nil, lastUsedDate: nil, dateAdded: nil, entitlements: nil, teamIdentifier: nil
@@ -790,6 +810,7 @@ struct HomebrewPinTests {
                 case "upgrade": try await manager.upgradePackage(cask)
                 default:
                     let request = manager.prepareUninstall(cask)!
+                    try Data().write(to: URL(fileURLWithPath: "remove-rack"))
                     let task = manager.startUninstall(request) { try await NativeRemoval().zap($0) } completion: { _ in }
                     await task!.value
                 }
@@ -803,6 +824,10 @@ struct HomebrewPinTests {
             try files.removeItem(atPath: "gate-\(gate)-active")
             try await task.value
             expect(launches == 1, "B2 independent dispatch only during \(route), launches \(launches)")
+            if gate == "uninstall" {
+                try files.moveItem(atPath: "retired", toPath: "Caskroom/sample")
+                try files.removeItem(atPath: "remove-rack")
+            }
             if gate == "upgrade" || gate == "uninstall" {
                 await updater.updateApp(store)
                 expect(updater.updatesBySource[.sparkle] == [other] && updater.updatesBySource[.appStore]?.isEmpty == true &&
@@ -1203,6 +1228,8 @@ struct HomebrewPinTests {
         try Data().write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/1,42/123/Casks/sample.rb"))
         try Data(#"{"tap":"vendor/apps"}"#.utf8).write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json"))
         try writeReceipt("Cellar/sample/1", tap: "homebrew/core")
+        if home.hasSuffix("/browse") { return try await checkBrowse() }
+        if home.hasSuffix("/edges") { return try await checkBoundaries() }
         if home.hasSuffix("/queue") { return try await checkQueuedDrivers() }
         if home.hasSuffix("/files") { return try await checkFileRemoval() }
         if home.hasSuffix("/receipts") { return try await checkReceipts() }

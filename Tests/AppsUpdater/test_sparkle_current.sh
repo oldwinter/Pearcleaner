@@ -23,6 +23,9 @@ export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work"
             /^    private func extractResultFromNoUpdateError(/,/^    }$/p
             /^    private func processResult(/,/^    }$/p
             /^    func allowedChannels(/,/^}$/p' "$src/SparkleUpdateChecker.swift"
+    sed -n '/^class SparkleUpdateDriver:/,/^}$/p' "$src/SparkleUpdateDriver.swift"
+    cat "$src/SparkleUpdateOperation.swift"
+    echo
     cat <<'SWIFT'
 import Foundation
 struct AppInfo {
@@ -35,9 +38,30 @@ protocol SPUUpdaterDelegate {}
 extension SPUUpdaterDelegate {
     func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) {}
 }
-struct SPUUpdater {}
+enum SPUUpdateCheck { case updates, updatesInBackground }
+struct SPUUpdatePermissionRequest {}
+struct SUUpdatePermissionResponse { let automaticUpdateChecks: Bool, sendSystemProfile: Bool }
+struct SPUDownloadData {}
+final class SPUUpdater {
+    static var starts = 0, acknowledgements = 0
+    weak var driver: SparkleUpdateDriver?
+    init() {}
+    init(hostBundle: Bundle, applicationBundle: Bundle, userDriver: SPUUserDriver, delegate: SPUUpdaterDelegate) {
+        driver = userDriver as? SparkleUpdateDriver
+    }
+    func start() throws { Self.starts += 1 }
+    func checkForUpdates() {
+        driver?.showUpdateNotFoundWithError(URLError(.resourceUnavailable)) { Self.acknowledgements += 1 }
+    }
+}
+enum UpdaterDebugLogger { static let shared = SparkleUpdateChecker.logger }
+struct GlobalConsoleManager {
+    static let shared = Self()
+    func appendOutput(_ text: String, source: String) {}
+}
+enum CurrentPage { case updater; var title: String { "" } }
 struct SPUUserUpdateState {}
-enum SPUUserUpdateChoice { case dismiss }
+enum SPUUserUpdateChoice { case dismiss, install }
 enum SPUNoUpdateFoundReason: Int32 { case unknown, onLatestVersion, onNewerThanLatestVersion, systemIsTooOld }
 enum SUError: Int { case noUpdateError }
 let SUSparkleErrorDomain = "fixture", SPULatestAppcastItemFoundKey = "item", SPUNoUpdateFoundReasonKey = "reason"
@@ -58,6 +82,8 @@ final class SUAppcastItem {
     init(_ name: String?, _ build: String) { displayVersionString = name ?? build; versionString = build }
 }
 struct SparkleUpdateChecker {
+    static func feedURL(from bundle: Bundle) -> URL? { URL(string: "https://example.invalid/feed") }
+    static let currentMacOSVersion = Version(versionNumber: "13.0", buildNumber: nil)
     static let logger = Self()
     enum Source { case sparkle }
     func log(_ source: Source, _ text: String) {}
@@ -68,7 +94,7 @@ extension SparkleCheckerOperation {
 }
 
 @main struct Check {
-    static func main() throws {
+    @MainActor static func main() async throws {
         let root = FileManager.default.temporaryDirectory
         let updater = SPUUpdater()
         let equal = SUAppcastItem("1.0", "100"), newer = SUAppcastItem("1.1", "110")
@@ -211,6 +237,39 @@ SWIFT
         let build = SUAppcastItem(nil, "101")
         build.isInformationOnlyUpdate = true
         try run("build-only announcement", [SUAppcastItem(nil, "100"), build], local: nil)
+        // Exercise the production operation and driver. The framework boundary
+        // above returns a terminal no-update callback synchronously, without UI.
+        let queue = OperationQueue()
+        for mode in ["no offer", "cached removal", "missing"] {
+            let path = root.appendingPathComponent(UUID().uuidString + ".app")
+            let plist = path.appendingPathComponent("Contents/Info.plist")
+            let app = AppInfo(path: path, appVersion: "1.0", appBuildNumber: "100")
+            let info = ["CFBundleIdentifier": app.bundleIdentifier, "CFBundleVersion": "100", "CFBundlePackageType": "APPL"]
+            if mode != "missing" {
+                try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try PropertyListEncoder().encode(info).write(to: plist)
+            }
+            let warm = Bundle(url: path)
+            if mode == "cached removal" { try FileManager.default.removeItem(at: path) }
+            let offer = UpdateableApp(appInfo: app, availableVersion: "1.1", availableBuildNumber: nil,
+                source: .sparkle, adamID: nil, appStoreURL: nil, releaseTitle: nil, releaseDescription: nil,
+                releaseNotesLink: nil, releaseDate: nil, isPreRelease: false, isIOSApp: false, foundInRegion: nil,
+                appcastItem: newer)
+            var completions: [Bool] = []
+            SPUUpdater.starts = 0
+            SPUUpdater.acknowledgements = 0
+            let operation = SparkleUpdateOperation(app: offer, includePreReleases: false, canStart: { true },
+                progressCallback: { _, _ in fatalError("Unexpected progress") },
+                completionCallback: { ok, error in completions.append(!ok && error != nil) })
+            queue.addOperation(operation)
+            for _ in 0..<200 where !operation.isFinished { try await Task.sleep(nanoseconds: 5_000_000) }
+            withExtendedLifetime(warm) {}
+            let expected = mode == "no offer" ? 1 : 0
+            let ok = operation.isFinished && completions == [true] && SPUUpdater.starts == expected &&
+                SPUUpdater.acknowledgements == expected
+            print(ok ? "PASS" : "FAIL", "F5 driver", mode, "starts", SPUUpdater.starts, "callbacks", completions.count)
+            if !ok { failures += 1 }
+        }
         if failures != 0 { exit(1) }
     }
 }

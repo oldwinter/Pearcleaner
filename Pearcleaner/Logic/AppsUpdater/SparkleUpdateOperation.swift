@@ -55,7 +55,7 @@ class SparkleUpdateOperation: Operation, @unchecked Sendable {
                 semaphore.signal()
                 return
             }
-            let driver = SparkleUpdateDriver(
+            let driver: SparkleUpdateDriver? = SparkleUpdateDriver(
                 appInfo: app.appInfo,
                 includePreReleases: includePreReleases,
                 cachedAppcastItem: app.appcastItem,  // Pass cached item from check phase
@@ -71,6 +71,11 @@ class SparkleUpdateOperation: Operation, @unchecked Sendable {
                 }
             )
 
+            guard let driver else {
+                completionCallback(false, CocoaError(.fileReadNoSuchFile))
+                semaphore.signal()
+                return
+            }
             driver.startUpdate()
         }
 

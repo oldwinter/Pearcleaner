@@ -14,6 +14,8 @@
 // Modified by oldwinter to share installation reservations and successful upgrades with Apps Updater.
 // Modified by oldwinter to keep confirmed pins effective for app updates through restoration.
 // Modified by oldwinter to distinguish an active cask metadata swap from a replacement installation.
+// Modified by oldwinter to retain incomplete scans and match Browse rows by staged app path.
+// Modified by oldwinter to compare linked versions and withhold actions while receipts are unavailable.
 
 import Foundation
 import Combine
@@ -70,9 +72,22 @@ final class HomebrewOperations: ObservableObject {
 
     // A check may have started before Browse first learned these links.
     // Publish the verified old targets even after the Caskroom entry is gone.
-    func reportRemoval(_ package: InstalledPackage) {
-        if !package.bundlePaths.isEmpty { removedBundlePaths.send(package.bundlePaths) }
-        installationChanged.send(package.id)
+    private(set) var removedPaths: Set<URL> = []
+
+    func reportRemoval(_ id: HomebrewPackageID, paths: Set<URL>) {
+        // The ID notification is synchronous. Let its consumers distinguish
+        // the removed target from unrelated copies with the same cask hint.
+        let previous = removedPaths
+        removedPaths = paths
+        defer { removedPaths = previous }
+        if !paths.isEmpty { removedBundlePaths.send(paths) }
+        installationChanged.send(id)
+    }
+
+    func changedBundlePaths(for id: HomebrewPackageID) -> Set<URL> {
+        guard id.isCask else { return [] }
+        if !removedPaths.isEmpty { return removedPaths }
+        return occupiedPaths[id] ?? HomebrewController.shared.caskBundlePaths(id)
     }
 
     // Carry the original confirmation through the native and dependency paths.
@@ -86,11 +101,6 @@ final class HomebrewOperations: ObservableObject {
         guard let selection, selection.id == id else { throw HomebrewInstallationChanged(id: id) }
         try HomebrewController.shared.verify(selection)
         activeUpgrades[id] = selection
-    }
-
-    func sameRoot(_ id: HomebrewPackageID) -> Bool {
-        guard let original = activeUpgrades[id], !upgrades.wasRemoved(id) else { return false }
-        return HomebrewController.shared.installationRootNumber(id) == original.root
     }
 
     func checkUpgrade(_ id: HomebrewPackageID, allowVersionChange: Bool = false, allowAddedKeg: Bool = false) throws {
@@ -198,9 +208,25 @@ class HomebrewManager: ObservableObject {
         allPackages.filter { outdatedPackagesMap[$0.id] != nil }
     }
 
-    func installedPackage(for id: HomebrewPackageID) -> InstalledPackage? {
+    // Keep the last verified identity for pending commands and replacement
+    // detection, but never offer it as a new selection after a failed read.
+    private var missingReceipts = Set<HomebrewPackageID>()
+
+    private func cachedPackage(for id: HomebrewPackageID) -> InstalledPackage? {
         let packages = id.isCask ? installedCasks : installedFormulae
         return packages.first { $0.id == id }
+    }
+
+    func installedPackage(for id: HomebrewPackageID) -> InstalledPackage? {
+        guard var package = cachedPackage(for: id) else { return nil }
+        if missingReceipts.contains(id) { package.installation = nil }
+        return package
+    }
+
+    // After one retry, recheck only unresolved receipts on entry. Legacy
+    // packages can lack a receipt permanently without forcing a full scan.
+    func hasReceiptChanges() -> Bool {
+        missingReceipts.contains { !HomebrewController.shared.receiptUnavailable($0, root: nil) }
     }
 
     func setPinned(_ pinned: Bool, for id: HomebrewPackageID) async throws {
@@ -213,11 +239,10 @@ class HomebrewManager: ObservableObject {
     @discardableResult
     func startPinChange(_ pinned: Bool, for id: HomebrewPackageID) -> Task<Void, Error>? {
         let support = pinSupport
-        guard support.allows(id), let selected = installedPackage(for: id),
+        guard support.allows(id), let original = installedPackage(for: id)?.installation,
               upgrades.startCommand(id, upgrading: false) else { return nil }
         return Task {
             defer { upgrades.endCommand(id) }
-            guard let original = selected.installation else { throw HomebrewInstallationChanged(id: id) }
             try await writePin(pinned, for: id, using: support) {
                 try self.upgrades.checkInstallation(id)
                 try HomebrewController.shared.verify(original)
@@ -422,7 +447,7 @@ class HomebrewManager: ObservableObject {
     }
 
     private func matchingPackage(_ request: HomebrewUninstallRequest) -> InstalledPackage? {
-        guard let package = installedPackage(for: request.id), package.version == request.version,
+        guard let package = cachedPackage(for: request.id), package.version == request.version,
               package.installation == request.installation else { return nil }
         return package
     }
@@ -440,7 +465,7 @@ class HomebrewManager: ObservableObject {
         completion: @escaping @MainActor (Result<Void, Error>) -> Void
     ) -> Task<Void, Never>? {
         let id = request.id
-        guard let package = matchingPackage(request), let selection = request.installation,
+        guard !missingReceipts.contains(id), let package = matchingPackage(request), let selection = request.installation,
               HomebrewController.shared.installation(id) == selection, upgrades.beginUninstall(request) else { return nil }
         return Task {
             @MainActor func isCurrent() -> Bool {
@@ -455,9 +480,11 @@ class HomebrewManager: ObservableObject {
                 // which already saw the removal does not turn success into Stop.
                 let alreadyGone = installedPackage(for: id) == nil && HomebrewController.shared.installationIsAbsent(id)
                 guard !Task.isCancelled, isCurrent() || alreadyGone else { throw CancellationError() }
-                if !HomebrewController.shared.installationIsAbsent(id) { try HomebrewController.shared.verify(selection) }
-                removeInstalledPackage(id)
-                operations.reportRemoval(package)
+                if !alreadyGone {
+                    guard HomebrewController.shared.installationIsAbsent(id) else { throw HomebrewInstallationChanged(id: id) }
+                    removeInstalledPackage(id)
+                    operations.reportRemoval(id, paths: package.bundlePaths)
+                }
                 result = .success(())
             } catch {
                 if isCurrentUninstall(request) {
@@ -472,6 +499,7 @@ class HomebrewManager: ObservableObject {
     }
 
     func removeInstalledPackage(_ id: HomebrewPackageID) {
+        missingReceipts.remove(id)
         upgrades.removed(id)
         if id.isCask {
             installedCasks.removeAll { $0.id == id }
@@ -527,13 +555,14 @@ class HomebrewManager: ObservableObject {
             casks = needsCasks ? try await scanPackages(cask: true) : []
         } catch {
             refreshes.finish(scan)
+            hasLoadedInstalledPackages = false
             printOS("Error loading packages: \(error)")
             return
         }
 
         // A change during disk reads invalidates this snapshot. Removals
         // published by replacingPackages below are already reflected in it.
-        let stillCurrent = revision == installationRevision
+        var complete = revision == installationRevision
         refreshes.beginCheck(scan, targets: targets)
         let currentFormulae = formulae.filter { refreshes.owns($0.id, scan: scan) }
             .map { refreshes.applyingPin(to: $0, scan: scan) }
@@ -541,10 +570,10 @@ class HomebrewManager: ObservableObject {
             .map { refreshes.applyingPin(to: $0, scan: scan) }
         let previousPins = Set(allPackages.filter(\.isPinned).map(\.id))
         if needsFormulae {
-            installedFormulae = replacingPackages(in: installedFormulae, with: currentFormulae, scan: scan)
+            installedFormulae = replacingPackages(in: installedFormulae, with: currentFormulae, scan: scan, complete: &complete)
         }
         if needsCasks {
-            installedCasks = replacingPackages(in: installedCasks, with: currentCasks, scan: scan)
+            installedCasks = replacingPackages(in: installedCasks, with: currentCasks, scan: scan, complete: &complete)
             var links: [URL: HomebrewPackageID] = [:]
             for package in installedCasks {
                 for path in package.bundlePaths { links[path] = package.id }
@@ -559,7 +588,7 @@ class HomebrewManager: ObservableObject {
         // Publish the accepted disk snapshot before the network check can suspend.
         updateInstalledCategories()
         if targets == nil {
-            if stillCurrent { hasLoadedInstalledPackages = true }
+            hasLoadedInstalledPackages = complete
             // Keep the initial list responsive while the version check runs.
             Task {
                 await checkVersions(formulae: currentFormulae, casks: currentCasks, scan: scan)
@@ -568,28 +597,45 @@ class HomebrewManager: ObservableObject {
                 }
             }
         } else {
+            if !complete { hasLoadedInstalledPackages = false }
             await checkVersions(formulae: currentFormulae, casks: currentCasks, scan: scan)
         }
     }
 
-    private func replacingPackages(in installed: [InstalledPackage], with refreshed: [InstalledPackage], scan: Int) -> [InstalledPackage] {
-        // A new keg can precede its receipt. Such a scan reports a bogus
-        // core ID even for a tapped package. Keep the active selection only
-        // while its own root survives and there is no verified successor.
-        let retained = installed.filter { package in
-            refreshes.owns(package.id, scan: scan) && operations.sameRoot(package.id) &&
-                !refreshed.contains { $0.name == package.name && $0.installation != nil }
+    private func replacingPackages(in installed: [InstalledPackage], with refreshed: [InstalledPackage],
+                                   scan: Int, complete: inout Bool) -> [InstalledPackage] {
+        // A missing receipt can also turn a tapped package into an apparent
+        // core package. Keep the last verified selection for display only.
+        // Commands still have to revalidate its receipt immediately before launch.
+        let verified = Set(refreshed.compactMap { $0.installation?.id.name })
+        let brew = HomebrewController.shared
+        var held = Set<String>()
+        for package in installed where refreshes.owns(package.id, scan: scan) && !verified.contains(package.name) {
+            guard !brew.installationIsAbsent(package.id) else { continue }
+            if let root = package.installation?.root, let current = brew.installationRootNumber(package.id), root != current {
+                complete = false
+                continue // A different installation must not inherit the old selection.
+            }
+            if missingReceipts.insert(package.id).inserted { complete = false }
+            refreshes.invalidate(package.id)
+            held.insert(package.name)
         }
-        let held = Set(retained.map(\.name))
-        for package in retained { refreshes.invalidate(package.id) }
-        let combined = installed.filter { !refreshes.owns($0.id, scan: scan) } +
-            refreshed.filter { !held.contains($0.name) }
+        let accepted = refreshed.filter { !held.contains($0.name) }
+        for package in accepted {
+            if package.installation != nil {
+                missingReceipts.remove(package.id)
+            } else if missingReceipts.insert(package.id).inserted {
+                complete = false
+            }
+        }
+        let combined = installed.filter { !refreshes.owns($0.id, scan: scan) } + accepted
         let current = Set(combined.map(\.id))
         for package in installed where !current.contains(package.id) {
+            missingReceipts.remove(package.id)
             // Retire all sources while the reservation still knows the
             // bundle paths, even if Stop will skip this queued command.
             upgrades.removed(package.id)
-            operations.reportRemoval(package)
+            operations.reportRemoval(package.id, paths: package.bundlePaths)
             outdatedPackagesMap[package.id] = nil
         }
         return combined.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
@@ -597,8 +643,15 @@ class HomebrewManager: ObservableObject {
 
     private func checkVersions(formulae: [InstalledPackage], casks: [InstalledPackage], scan: Int) async {
         defer { refreshes.finish(scan) }
+        let verifiedCasks = casks.filter { $0.installation != nil }.map { package in
+            var package = package
+            if let app = linkedApps[package.id], package.bundlePaths.contains(app.path.brewBundleURL) {
+                package.matchedBundle = (app.appVersion, app.appBuildNumber)
+            }
+            return package
+        }
         let outdated = await HomebrewController.shared.getOutdatedPackagesHybrid(
-            formulae: formulae.filter { $0.installation != nil }, casks: casks.filter { $0.installation != nil }
+            formulae: formulae.filter { $0.installation != nil }, casks: verifiedCasks
         )
         outdatedPackagesMap = refreshes.merging(outdated, from: scan, into: outdatedPackagesMap)
         updateInstalledCategories()
@@ -621,8 +674,24 @@ class HomebrewManager: ObservableObject {
         return Array(packages.values)
     }
 
+    private var appsByPath: [URL: AppInfo] {
+        Dictionary(AppState.shared.sortedApps.map { ($0.path.brewBundleURL, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func linkedApp(_ package: InstalledPackage, in apps: [URL: AppInfo]) -> AppInfo? {
+        guard package.installation != nil, package.bundlePaths.count == 1, let path = package.bundlePaths.first,
+              let app = apps[path], app.cask == nil || package.id.matchesCask(app.cask) else { return nil }
+        return app
+    }
+
+    private(set) var linkedApps: [HomebrewPackageID: AppInfo] = [:]
+
     // Update the installedByCategory dictionary (matches UpdateManager pattern)
     func updateInstalledCategories() {
+        let apps = appsByPath
+        linkedApps = Dictionary(uniqueKeysWithValues: installedCasks.compactMap { package in
+            linkedApp(package, in: apps).map { (package.id, $0) }
+        })
         let allPackages = installedFormulae + installedCasks
         let allConverted = allPackages.map { convertToSearchResult($0) }
 
@@ -651,22 +720,27 @@ class HomebrewManager: ObservableObject {
         installedByCategory[.casks] = casks.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
     }
 
+    // Match Core's short-version comparison. Update All can refresh the
+    // receipt before the app inventory catches up, or an app can self-update.
+    func displayVersion(for package: InstalledPackage) -> String? {
+        guard package.isCask else { return package.version }
+        let installed = package.version?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = installed?.isEmpty == false ? installed : nil
+        guard let app = linkedApps[package.id] else { return version }
+        let short = app.appVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let linked = Version(versionNumber: short, buildNumber: nil)
+        guard !linked.isEmpty else { return version }
+        guard let version else { return short }
+        return linked > Version(versionNumber: version, buildNumber: nil) ? short : version
+    }
+
     private func convertToSearchResult(_ package: InstalledPackage) -> HomebrewSearchResult {
         let id = package.id
         let availablePackages = package.isCask ? allAvailableCasks : allAvailableFormulae
         let matchingPackage = package.installation != nil && id.tap == nil ? availablePackages.first { $0.name == id.name } : nil
 
-        // For installed casks, prefer AppInfo name over Homebrew displayName for consistent sorting
-        let finalDisplayName: String? = {
-            if package.isCask {
-                // Look up app in sortedApps to get actual app name
-                if let appInfo = AppState.shared.sortedApps.first(where: { id.matchesCask($0.cask) }) {
-                    return appInfo.appName  // Use AppInfo name (e.g., "AppCleaner")
-                }
-            }
-            // Fallback: Ruby file → JWS lookup
-            return package.displayName ?? matchingPackage?.displayName
-        }()
+        let app = linkedApps[id]
+        let finalDisplayName = app?.appName ?? package.displayName ?? matchingPackage?.displayName
 
         return HomebrewSearchResult(
             name: package.name,
@@ -675,7 +749,7 @@ class HomebrewManager: ObservableObject {
             description: package.description,
             homepage: nil,
             license: nil,
-            version: package.version,
+            version: displayVersion(for: package),
             dependencies: nil,
             caveats: nil,
             tap: package.tap,
