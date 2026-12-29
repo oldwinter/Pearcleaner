@@ -103,6 +103,21 @@ precondition(mixedReview(available).reviewedSelection == available)
 precondition(mixedReview(available, search: "~/Library/Preferences").togglingMatches() == [nearName, log])
 precondition(mixedReview(protected).reviewedSelection == nil)
 
+// Removing an old exclusion may only invalidate data. The next scan decides what returns.
+for name in ["org.cups.PrintingPrefs.plist", "group.is.workflow.my.app", "com.apple.QuickLook.thumbnailcache",
+             "org.cups.PrintingPrefsPlus.plist", "LinkedGone", "Broken"] {
+    let path = home + "/Library/Caches/" + name
+    let file = URL(fileURLWithPath: path, isDirectory: false)
+    let folder = URL(fileURLWithPath: path, isDirectory: true)
+    let similar = URL(fileURLWithPath: path + ".old", isDirectory: false)
+    let prior: Set<URL> = [log, similar, file]
+    let rows = FileReview.cachedRows(forExclusion: path, selected: prior, sizes: [folder: 1], icons: [file: 1])
+    precondition(rows == [file, folder] && prior.subtracting(rows) == [log, similar])
+    precondition(FileReview.cachedRows(forExclusion: path, selected: [log], sizes: sizes, icons: [log: 1]).isEmpty)
+    let checking = FileReview(files: [log], sizes: [log: 1], selected: [log, similar], filter: .init())
+    precondition(checking.reviewedSelection == nil && !checking.selectable.contains(file))
+}
+
 // A related file, another copy or a bundle already in Trash cannot authorize package removal.
 let app = URL(fileURLWithPath: home + "/Apps/Demo.app", isDirectory: true)
 let otherCopy = URL(fileURLWithPath: home + "/Downloads/Demo.app", isDirectory: true)
@@ -131,6 +146,11 @@ precondition(removal(app, [app, preference], search: "Preferences") == nil)
 precondition(removal(app, [otherCopy]) == .init(files: [otherCopy], bundle: nil))
 precondition(removal(trashMe, [preference]) == preferencesOnly)
 precondition(removal(trashMe, [trashMe])?.bundle == trashMe)
+for rawPath in ["/Apps/./Demo.app", "/Apps/Other/../Demo.app", "/Apps//Demo.app"] {
+    let ambiguous = URL(fileURLWithPath: home + rawPath, isDirectory: true)
+    precondition(removal(ambiguous, [app]) == nil && removal(ambiguous, [ambiguous]) == nil)
+    precondition(removal(ambiguous, [preference]) == preferencesOnly)
+}
 precondition(removal(inner, [app]) == .init(files: [app], bundle: nil))
 precondition(removal(inner, [inner], wrapped: true)?.bundle == inner)
 precondition(removal(inner, [app], wrapped: true)?.bundle == app)

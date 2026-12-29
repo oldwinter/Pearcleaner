@@ -44,6 +44,13 @@ struct FileReview {
         Set(files.filter { !isInTrash($0) })
     }
 
+    // A saved exclusion has no directory flag. Invalidate both URL spellings without
+    // inspecting the file, following a link or restoring an unverified candidate.
+    static func cachedRows<Icon>(forExclusion path: String, selected: Set<URL>,
+                                 sizes: [URL: Int64], icons: [URL: Icon]) -> Set<URL> {
+        selected.union(sizes.keys).union(icons.keys).filter { $0.path == path }
+    }
+
     struct Removal: Equatable {
         let files: Set<URL>
         let bundle: URL?
@@ -61,6 +68,10 @@ struct FileReview {
         let filesOnly = Removal(files: files, bundle: nil)
         guard app.isFileURL, app.pathExtension.lowercased() == "app", !Self.isInTrash(app) else {
             return filesOnly
+        }
+        // Never infer bundle authority by collapsing a deep link across possible links.
+        if app.pathComponents.contains(".") || app.pathComponents.contains("..") || app.path.contains("//") {
+            return files.contains { $0.pathExtension.lowercased() == "app" } ? nil : filesOnly
         }
         if files.contains(app) { return Removal(files: files, bundle: app) }
 

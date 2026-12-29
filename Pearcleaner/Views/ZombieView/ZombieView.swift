@@ -1,4 +1,4 @@
-// Modified by oldwinter to review filtered selections and copy selected paths locally.
+// Modified by oldwinter to review selected paths and recheck exclusions only through a fresh scan.
 //
 //  ZombieView.swift
 //  Pearcleaner
@@ -33,7 +33,8 @@ struct ZombieView: View {
     @State private var collapsedCategories: Set<FileCategory> = []
     @State private var infoSidebar: Bool = false
     @State private var lastRefreshDate: Date?
-    @State private var isRefreshing: Bool = false
+    @State private var scanID = UUID()
+    @State private var inventoryFailed = false
     @State private var currentSearcher: ReversePathsSearcher?
 
     private var fileReview: FileReview {
@@ -53,12 +54,19 @@ struct ZombieView: View {
                             expand: { collapsedCategories.subtract($0.map(categorizeFile)) }
                         )
 
-                        if appState.zombieFile.fileSize.isEmpty && !appState.showProgress {
+                        if appState.orphanExclusionsChanged && !appState.showProgress {
+                            Text(inventoryFailed ? String(localized: "Installed apps could not be verified. Refresh to retry.") :
+                                    String(localized: "Refresh to check whether previously excluded items can be shown."))
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if appState.zombieFile.fileSize.isEmpty && !appState.showProgress && !appState.orphanExclusionsChanged {
                             Text("No orphaned files found")
                                 .font(.title2)
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if review.matches.isEmpty && !appState.showProgress {
+                        } else if review.matches.isEmpty && !appState.showProgress && !appState.zombieFile.fileSize.isEmpty {
                             FileReviewEmptyView(filter: $filter, selectionEmpty: review.selected.isEmpty)
                         } else {
                             ScrollView() {
@@ -194,7 +202,7 @@ struct ZombieView: View {
                         selectedCount: selectedZombieItemsLocal.count,
                         totalCount: appState.zombieFile.fileSize.count,
                         fsm: fsm,
-                        onRestoreFile: restoreFileToZombieList
+                        removeExclusion: removeExclusion
                     )
             }
             .animation(animationEnabled ? .spring(response: 0.35, dampingFraction: 0.8) : .none, value: infoSidebar)
@@ -206,7 +214,9 @@ struct ZombieView: View {
                 }
             }
             .onChange(of: appState.zombieFile.fileSize) { _ in
-                selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
+                if !appState.orphanExclusionsChanged || currentSearcher == nil {
+                    selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
+                }
                 updateSortedFiles()
             }
             .sheet(isPresented: $showAlert, content: {
@@ -239,6 +249,9 @@ struct ZombieView: View {
                 // Only trigger scan if warning has been acknowledged
                 startFileScan()
             }
+        }
+        .onDisappear {
+            invalidateSearch()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ZombieViewShouldRefresh"))) { _ in
             // Refresh orphaned files search
@@ -319,45 +332,90 @@ struct ZombieView: View {
 
     }
 
+    private func invalidateSearch() {
+        scanID = UUID()
+        currentSearcher?.stop()
+        currentSearcher = nil
+        selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
+    }
+
     private func startSearch() {
+        guard appState.currentPage == .orphans else { return }
+        invalidateSearch()
+        let request = scanID
+        appState.showProgress = true
+        inventoryFailed = false
+        guard appState.orphanExclusionsChanged else {
+            scan(request, inventory: nil)
+            return
+        }
+
+        // The GUI app list can still be streaming. Only an explicit refresh after
+        // removing an exclusion needs the same complete inventory as the CLI.
+        let folders = fsm.folderPaths
+        let roots = Set(FolderSettingsManager.defaultAppPaths + folders)
+        let userApps = FolderSettingsManager.userApplications
+        Task {
+            let inventory = await Task.detached(priority: .utility) { () -> OrphanInventory? in
+                guard !folders.isEmpty, roots.allSatisfy({ path in
+                    let parts = path.split(separator: "/")
+                    return path.hasPrefix("/") && !parts.isEmpty && !parts.contains(".") && !parts.contains("..")
+                }) else { return nil }
+                return try? OrphanInventory(roots: roots, userApplications: userApps)
+            }.value
+            guard scanID == request, appState.currentPage == .orphans else { return }
+            guard let inventory, fsm.folderPaths == folders else {
+                inventoryFailed = true
+                appState.showProgress = false
+                return
+            }
+            // Discard confirmations made while the previous results were still visible.
+            scanID = UUID()
+            scan(scanID, inventory: inventory)
+        }
+    }
+
+    private func scan(_ request: UUID, inventory: OrphanInventory?) {
         GlobalConsoleManager.shared.appendOutput("Starting orphan file search...\n", source: CurrentPage.orphans.title)
-        updateOnMain {
-            appState.zombieFile = .empty
-            appState.showProgress = true
-            selectedZombieItemsLocal.removeAll()
-
-            let searcher = ReversePathsSearcher(appState: appState, locations: locations, fsm: fsm, sortedApps: appState.sortedApps, streamingMode: true)
-            currentSearcher = searcher
-
-            searcher.reversePathsSearch {
-                updateOnMain {
-                    self.lastRefreshDate = Date()
-                    self.currentSearcher = nil
-                    GlobalConsoleManager.shared.appendOutput("✓ Completed orphan file search\n", source: CurrentPage.orphans.title)
-                }
+        // A recheck keeps prior choices pending until the complete set of matches is known.
+        // FileReview blocks actions while any of those URLs are missing.
+        if inventory == nil { selectedZombieItemsLocal.removeAll() }
+        let searcher = ReversePathsSearcher(appState: appState, locations: locations, fsm: fsm,
+                                            sortedApps: appState.sortedApps, inventory: inventory)
+        currentSearcher = searcher
+        appState.zombieFile = .empty
+        searcher.reversePathsSearch {
+            updateOnMain {
+                guard scanID == request, appState.currentPage == .orphans else { return }
+                selectedZombieItemsLocal.formIntersection(appState.zombieFile.fileSize.keys)
+                lastRefreshDate = Date()
+                currentSearcher = nil
+                appState.orphanExclusionsChanged = false
+                GlobalConsoleManager.shared.appendOutput("✓ Completed orphan file search\n", source: CurrentPage.orphans.title)
             }
         }
     }
 
     private func stopSearch() {
-        GlobalConsoleManager.shared.appendOutput("Stopping orphan search...\n", source: CurrentPage.orphans.title)
-        currentSearcher?.stop()
-        updateOnMain {
-            appState.showProgress = false
-            currentSearcher = nil
-            GlobalConsoleManager.shared.appendOutput("✓ Orphan search stopped\n", source: CurrentPage.orphans.title)
-        }
+        invalidateSearch()
+        appState.showProgress = false
+        GlobalConsoleManager.shared.appendOutput("✓ Orphan search stopped\n", source: CurrentPage.orphans.title)
     }
 
     private func startFileScan() {
+        guard !appState.orphanExclusionsChanged else {
+            appState.showProgress = false
+            return
+        }
         startSearch()
     }
 
     private func handleUninstallAction() {
         guard appState.currentPage == .orphans, let selection = fileReview.reviewedSelection else { return }
+        let request = scanID
         showCustomAlert(enabled: confirmAlert, title: String(localized: "Warning"), message: String(localized: "Are you sure you want to remove these files?"), style: .warning, onOk: {
             Task {
-                guard appState.currentPage == .orphans, fileReview.reviewedSelection == selection else { return }
+                guard scanID == request, appState.currentPage == .orphans, fileReview.reviewedSelection == selection else { return }
                 GlobalConsoleManager.shared.appendOutput("Starting deletion of \(selectedZombieItemsLocal.count) orphaned file(s)...\n", source: CurrentPage.orphans.title)
 
                 let selectedItemsArray = Array(selection)
@@ -430,27 +488,21 @@ struct ZombieView: View {
         removeFromResults(selection)
     }
 
-    private func restoreFileToZombieList(_ fileURL: URL) {
-        // Add back to zombie file data if it exists
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            if let fileSize = getFileSize(path: fileURL) {
-                appState.zombieFile.fileSize[fileURL] = fileSize
-                appState.zombieFile.fileIcon[fileURL] = getFileIcon(for: fileURL)
+    private func removeExclusion(_ path: String) {
+        guard appState.currentPage == .orphans, fsm.fileFolderPathsZ.contains(path) else { return }
+        invalidateSearch()
+        appState.showProgress = false
+        appState.orphanExclusionsChanged = true
+        inventoryFailed = false
+        fsm.removePathZ(path)
+        for (app, files) in ZombieFileStorage.shared.associatedFiles {
+            for file in files where file.path == path {
+                ZombieFileStorage.shared.removeAssociation(appPath: app, zombieFilePath: file)
             }
         }
-    }
 
-    private func getFileSize(path: URL) -> Int64? {
-        do {
-            let resourceValues = try path.resourceValues(forKeys: [.fileSizeKey])
-            return Int64(resourceValues.fileSize ?? 0)
-        } catch {
-            return nil
-        }
-    }
-
-    private func getFileIcon(for url: URL) -> NSImage? {
-        return NSWorkspace.shared.icon(forFile: url.path)
+        removeFromResults(FileReview.cachedRows(forExclusion: path, selected: selectedZombieItemsLocal,
+                                               sizes: appState.zombieFile.fileSize, icons: appState.zombieFile.fileIcon))
     }
 
     // Helper function to toggle category expansion

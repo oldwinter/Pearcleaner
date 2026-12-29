@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 3/20/24.
+//  Modified by oldwinter to accept a verified inventory and discard stopped GUI batches.
 //  Modified in the maintenance fork: require a complete CLI inventory, verify linked
 //  directories against actual traversal and stop on unreadable search locations.
 //
@@ -135,18 +136,21 @@ class ReversePathsSearcher {
     private var fileIcon: [URL: NSImage?] = [:]
     private let dispatchGroup = DispatchGroup()
     private let streamingMode: Bool
-    private var shouldStop = false
+    private let stopLock = NSLock()
+    private var stopped = false
+    private var shouldStop: Bool { stopLock.withLock { stopped } }
 
     private let formattedExclusionList: [String]
     private let cachedAppIdentifiers: [OrphanAppIdentity]
 
-    init(appState: AppState? = nil, locations: Locations, fsm: FolderSettingsManager, sortedApps: [AppInfo], streamingMode: Bool = true) {
+    init(appState: AppState? = nil, locations: Locations, fsm: FolderSettingsManager, sortedApps: [AppInfo],
+         streamingMode: Bool = true, inventory: OrphanInventory? = nil) {
         self.appState = appState
         paths = locations.reverse.paths
         formattedExclusionList = fsm.fileFolderPathsZ.map { $0.pearFormat() }
         cachedAppIdentifiers = sortedApps.map {
             OrphanAppIdentity(bundleID: $0.bundleIdentifier, names: [$0.appName], entitlements: $0.entitlements)
-        }
+        } + (inventory?.apps ?? [])
         self.streamingMode = streamingMode
     }
 
@@ -159,7 +163,7 @@ class ReversePathsSearcher {
     }
 
     func stop() {
-        shouldStop = true
+        stopLock.withLock { stopped = true }
     }
 
     func reversePathsSearch(completion: @escaping () -> Void = {}) {
@@ -204,10 +208,9 @@ class ReversePathsSearcher {
 
         // Mark scanning as complete
         await MainActor.run {
+            guard !shouldStop else { return }
             self.appState?.showProgress = false
-            if !shouldStop {
-                GlobalConsoleManager.shared.appendOutput("✓ Orphan scan complete, found \(finalCount) orphaned files\n", source: CurrentPage.orphans.title)
-            }
+            GlobalConsoleManager.shared.appendOutput("✓ Orphan scan complete, found \(finalCount) orphaned files\n", source: CurrentPage.orphans.title)
         }
     }
 
@@ -260,6 +263,7 @@ class ReversePathsSearcher {
         batch.removeAll()
 
         await MainActor.run {
+            guard !shouldStop else { return }
             var updatedZombieFile = self.appState?.zombieFile ?? ZombieFile.empty
             for item in batchCopy {
                 updatedZombieFile.fileSize[item.url] = item.size

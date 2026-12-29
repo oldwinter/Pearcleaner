@@ -1,4 +1,4 @@
-// Modified by oldwinter to group matching rows and keep rows without icons visible.
+// Modified by oldwinter for grouped results and localized unavailable-selection hints.
 //
 //  FileCategory.swift
 //  Pearcleaner
@@ -251,8 +251,8 @@ struct FileCategoryView: View {
                 .opacity(group.canToggle ? 1 : 0.45)
                 .accessibilityLabel(Text(verbatim: group.category.rawValue))
                 .accessibilityAddTraits(group.allSelected ? .isSelected : [])
-                .help(!group.canToggle ? "Disabled" :
-                      group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
+                .help(!group.canToggle ? String(localized: "Selection unavailable") :
+                      group.allSelected ? String(localized: "Deselect all files in this category") : String(localized: "Select all files in this category"))
 
                 // Category name
                 Text(group.category.rawValue)
@@ -341,8 +341,8 @@ struct ZombieFileCategoryView: View {
                 .opacity(group.canToggle ? 1 : 0.45)
                 .accessibilityLabel(Text(verbatim: group.category.rawValue))
                 .accessibilityAddTraits(group.allSelected ? .isSelected : [])
-                .help(!group.canToggle ? "Disabled" :
-                      group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
+                .help(!group.canToggle ? String(localized: "Selection unavailable") :
+                      group.allSelected ? String(localized: "Deselect all files in this category") : String(localized: "Select all files in this category"))
 
                 // Category name
                 Text(group.category.rawValue)
@@ -399,7 +399,7 @@ extension View {
     // The visual checkbox is a custom button. Expose the native checkbox role and state to VoiceOver.
     func fileReviewCheckbox(path: URL, isSelected: Binding<Bool>) -> some View {
         let disabled = !isSelected.wrappedValue && FileReview.isInTrash(path)
-        let hint = Text(verbatim: disabled ? String(localized: "Disabled") + " · " + path.path : path.path)
+        let hint = Text(verbatim: disabled ? String(localized: "Selection unavailable") + " · " + path.path : path.path)
         return self
             .disabled(disabled)
             .opacity(disabled ? 0.45 : 1)

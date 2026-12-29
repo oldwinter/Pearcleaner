@@ -38165,6 +38165,34 @@
         }
       }
     },
+    "Installed apps could not be verified. Refresh to retry." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installed apps could not be verified. Refresh to retry."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法核实已安装的应用，请刷新重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法核實已安裝的應用程式，請重新整理再試一次。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法核實已安裝的應用程式，請重新整理再試。"
+          }
+        }
+      }
+    },
     "Installed from tap: %@" : {
       "localizations" : {
         "de" : {
@@ -58954,6 +58982,34 @@
         }
       }
     },
+    "Refresh to check whether previously excluded items can be shown." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh to check whether previously excluded items can be shown."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刷新后将重新检查已取消排除的项目，只显示符合条件的项目。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新整理後會重新檢查已取消排除的項目，只顯示符合條件的項目。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新整理後會重新檢查已取消排除的項目，只顯示符合條件的項目。"
+          }
+        }
+      }
+    },
     "Refresh updater" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -69488,6 +69544,34 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已選 %lld 項 · 約 %@"
+          }
+        }
+      }
+    },
+    "Selection unavailable" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selection unavailable"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不可勾选"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法勾選"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法勾選"
           }
         }
       }
