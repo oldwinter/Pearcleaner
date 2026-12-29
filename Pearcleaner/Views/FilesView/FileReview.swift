@@ -44,6 +44,35 @@ struct FileReview {
         Set(files.filter { !isInTrash($0) })
     }
 
+    struct Removal: Equatable {
+        let files: Set<URL>
+        let bundle: URL?
+
+        // The batch mover can skip a missing or locked bundle and move only its preferences.
+        func moveToTrash(exists: (URL) -> Bool, move: (Set<URL>) -> Bool) -> Bool {
+            guard let bundle else { return move(files) }
+            guard exists(bundle), move(files) else { return false }
+            return !exists(bundle)
+        }
+    }
+
+    func removal(for app: URL, wrapped: Bool) -> Removal? {
+        guard let files = reviewedSelection else { return nil }
+        let filesOnly = Removal(files: files, bundle: nil)
+        guard app.isFileURL, app.pathExtension.lowercased() == "app", !Self.isInTrash(app) else {
+            return filesOnly
+        }
+        if files.contains(app) { return Removal(files: files, bundle: app) }
+
+        // Match the same Container.app/Wrapper/Inner.app layout as AppFileOwnership.
+        guard wrapped else { return filesOnly }
+        let parent = app.deletingLastPathComponent()
+        let outer = parent.deletingLastPathComponent()
+        guard parent.lastPathComponent == "Wrapper", outer.pathExtension == "app",
+              files.contains(outer) else { return filesOnly }
+        return Removal(files: files, bundle: outer)
+    }
+
     init(files: [URL], sizes: [URL: Int64], selected: Set<URL>, filter: FileReviewFilter,
          home: String? = nil, canSelect: (URL) -> Bool = { _ in true }) {
         self.selected = selected

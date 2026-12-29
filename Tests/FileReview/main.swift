@@ -103,6 +103,58 @@ precondition(mixedReview(available).reviewedSelection == available)
 precondition(mixedReview(available, search: "~/Library/Preferences").togglingMatches() == [nearName, log])
 precondition(mixedReview(protected).reviewedSelection == nil)
 
+// A related file, another copy or a bundle already in Trash cannot authorize package removal.
+let app = URL(fileURLWithPath: home + "/Apps/Demo.app", isDirectory: true)
+let otherCopy = URL(fileURLWithPath: home + "/Downloads/Demo.app", isDirectory: true)
+let trashMe = URL(fileURLWithPath: home + "/.TrashBackup/TrashMe.app", isDirectory: true)
+let inner = app.appendingPathComponent("Wrapper/Inner.app", isDirectory: true)
+func removal(_ target: URL, _ checked: Set<URL>, wrapped: Bool = false, search: String = "") -> FileReview.Removal? {
+    let rows = checked.union([target, preference])
+    let state = FileReview(files: Array(rows), sizes: Dictionary(uniqueKeysWithValues: rows.map { ($0, 1) }),
+                           selected: checked, filter: .init(search: search))
+    return state.removal(for: target, wrapped: wrapped)
+}
+let preferencesOnly = FileReview.Removal(files: [preference], bundle: nil)
+for target in [app, trashedApp, lowerTrash, volumeItem.appendingPathComponent("Demo.app", isDirectory: true),
+               upperVolume.deletingLastPathComponent().appendingPathComponent("Demo.app", isDirectory: true)] {
+    precondition(removal(target, [preference]) == preferencesOnly)
+    let defaults = FileReview.defaultSelection([target, preference])
+    if target == app {
+        precondition(removal(target, defaults) == .init(files: [app, preference], bundle: app))
+    } else {
+        precondition(removal(target, defaults) == preferencesOnly)
+        precondition(removal(target, [target, preference]) == nil)
+    }
+}
+precondition(stale.removal(for: app, wrapped: false) == nil)
+precondition(removal(app, [app, preference], search: "Preferences") == nil)
+precondition(removal(app, [otherCopy]) == .init(files: [otherCopy], bundle: nil))
+precondition(removal(trashMe, [preference]) == preferencesOnly)
+precondition(removal(trashMe, [trashMe])?.bundle == trashMe)
+precondition(removal(inner, [app]) == .init(files: [app], bundle: nil))
+precondition(removal(inner, [inner], wrapped: true)?.bundle == inner)
+precondition(removal(inner, [app], wrapped: true)?.bundle == app)
+let unrelated = app.appendingPathComponent("Contents/Inner.app", isDirectory: true)
+precondition(removal(unrelated, [app], wrapped: true) == .init(files: [app], bundle: nil))
+let folder = URL(fileURLWithPath: home + "/Archive", isDirectory: true)
+let misplaced = folder.appendingPathComponent("Wrapper/Inner.app", isDirectory: true)
+precondition(removal(misplaced, [folder], wrapped: true) == .init(files: [folder], bundle: nil))
+
+// The batch can fail or silently skip the main bundle. Keep every effect in memory.
+for plan in [removal(app, [app])!, removal(inner, [app, preference], wrapped: true)!] {
+    precondition(!plan.moveToTrash(exists: { _ in false }, move: { _ in fatalError("Missing bundle") }))
+    precondition(!plan.moveToTrash(exists: { _ in true }, move: { _ in false }))
+    precondition(!plan.moveToTrash(exists: { _ in true }, move: { _ in true }))
+    var remaining = plan.files
+    precondition(plan.moveToTrash(exists: { remaining.contains($0) }, move: { files in
+        remaining.subtract(files)
+        return true
+    }))
+    precondition(remaining.isEmpty)
+}
+precondition(preferencesOnly.moveToTrash(exists: { _ in fatalError("Unselected bundle") }, move: { $0 == [preference] }))
+precondition(!preferencesOnly.moveToTrash(exists: { _ in false }, move: { _ in false }))
+
 let copy = review(Set(files), .init(search: "missing")).selectedPaths(home: home)
 precondition(copy == [
     nested.path, shared.path, "~/Library/Caches/Sample", "~/Library/Logs/Sample", other.path

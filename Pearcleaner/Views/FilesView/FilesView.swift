@@ -1,4 +1,4 @@
-// Modified by oldwinter to guard removal with the reviewed selection.
+// Modified by oldwinter to require a reviewed, successfully moved bundle for full removal.
 //  Modified by oldwinter for the unofficial build to leave existing Sentinel processes alone.
 //
 //  FilesView.swift
@@ -214,9 +214,17 @@ struct FilesView: View {
 
     // Function to handle the uninstall action
     private func handleUninstallAction() {
-        guard appState.currentPage == .applications, appState.currentView == .files,
-              let selection = fileReview.reviewedSelection else { return }
+        let appPath = appState.appInfo.path
         let appID = appState.appInfo.id
+        func isCurrentApp() -> Bool {
+            appState.currentPage == .applications && appState.currentView == .files &&
+                appState.appInfo.id == appID && appState.appInfo.path == appPath
+        }
+        func reviewedRemoval() -> FileReview.Removal? {
+            guard isCurrentApp() else { return nil }
+            return fileReview.removal(for: appPath, wrapped: appState.appInfo.wrapped)
+        }
+        guard let removal = reviewedRemoval() else { return }
         // Dragged or deep-linked bundles can bypass the application list's name filter.
         guard appState.appInfo.bundleIdentifier != Bundle.main.bundleIdentifier else {
             printOS("Cannot uninstall Pearcleaner with this build.")
@@ -228,81 +236,44 @@ struct FilesView: View {
             style: .warning,
             onOk: {
                 Task {
-                    guard appState.currentPage == .applications, appState.currentView == .files,
-                          appState.appInfo.id == appID, fileReview.reviewedSelection == selection else { return }
+                    guard reviewedRemoval() == removal else { return }
                     GlobalConsoleManager.shared.appendOutput("Starting deletion for \(appState.appInfo.appName)...\n", source: CurrentPage.applications.title)
-                    let selectedItemsArray = Array(selection)
-                    var appWasRemoved = false
 
                     // Kill the app before proceeding
                     await killApp(appId: appState.appInfo.bundleIdentifier)
 
-                    guard appState.currentPage == .applications, appState.currentView == .files,
-                          appState.appInfo.id == appID, fileReview.reviewedSelection == selection else { return }
+                    guard reviewedRemoval() == removal else { return }
                     // Trash the files
-                    let _ = moveFilesToTrash(appState: appState, at: selectedItemsArray)
+                    guard removal.moveToTrash(
+                        exists: { FileManager.default.fileExists(atPath: $0.path) },
+                        move: { moveFilesToTrash(appState: appState, at: Array($0)) }
+                    ) else {
+                        printOS("Could not confirm removal of the selected files.")
+                        appState.trashError = true
+                        return
+                    }
 
-                    // Always cleanup UI, regardless of whether files physically existed
                     updateOnMain {
+                        guard isCurrentApp() else { return }
                         // Remove selected items from app's file list
                         appState.appInfo.fileSize = appState.appInfo.fileSize.filter {
-                            !selectedItemsArray.contains($0.key)
+                            !removal.files.contains($0.key)
                         }
                         appState.appInfo.fileIcon = appState.appInfo.fileIcon.filter {
-                            !selectedItemsArray.contains($0.key)
+                            !removal.files.contains($0.key)
                         }
-                        appState.selectedItems.removeAll()
+                        appState.selectedItems.subtract(removal.files)
                         updateSortedFiles()
                     }
 
-                    // Determine if it's a full delete
-                    let appPath = appState.appInfo.path.absoluteString
-                    let appRemoved = selectedItemsArray.contains(where: {
-                        $0.absoluteString == appPath
-                    })
-
-                    // For wrapped apps, also check if the container is being deleted
-                    let containerRemoved: Bool = {
-                        if appState.appInfo.wrapped {
-                            // Get container path by going up two levels from inner app
-                            // e.g., Container.app/Wrapper/ActualApp.app -> Container.app
-                            let containerPath = appState.appInfo.path
-                                .deletingLastPathComponent()  // Remove ActualApp.app -> Container.app/Wrapper
-                                .deletingLastPathComponent()  // Remove Wrapper -> Container.app
-
-                            return selectedItemsArray.contains(where: {
-                                $0.absoluteString == containerPath.absoluteString
-                            })
-                        }
-                        return false
-                    }()
-
-                    let mainAppRemoved = !appState.appInfo.wrapped && appRemoved
-                    let wrappedAppRemoved = appState.appInfo.wrapped && (appRemoved || containerRemoved)
-
-                    let isInTrash = FileReview.isInTrash(appState.appInfo.path)
-
-                    var deleteType: DeleteType
-
-                    if mainAppRemoved || wrappedAppRemoved || isInTrash {
-                        deleteType = .fullDelete
-                    } else {
-                        deleteType = .semiDelete
-                    }
-
-                    switch deleteType {
-                    case .fullDelete:
-                        // The main app bundle is deleted or is already in Trash (Sentinel delete)
-                        appWasRemoved = true
-                        // Remove the app from the app list
-                        await removeApp(appState: appState, withPath: appState.appInfo.path)
+                    let appWasRemoved = removal.bundle != nil
+                    let isInTrash = FileReview.isInTrash(appPath)
+                    if appWasRemoved {
+                        await removeApp(appState: appState, withPath: appPath)
+                        guard isCurrentApp() else { return }
                         GlobalConsoleManager.shared.appendOutput("✓ Completed full deletion for \(appState.appInfo.appName)\n", source: CurrentPage.applications.title)
-
-                    case .semiDelete:
-                        // Some files deleted but main app bundle remains
-                        // App remains in the list; removes only deleted items
+                    } else {
                         GlobalConsoleManager.shared.appendOutput("✓ Completed partial deletion for \(appState.appInfo.appName)\n", source: CurrentPage.applications.title)
-                        break
                     }
 
                     // Process the next app if in external mode
@@ -317,6 +288,12 @@ struct FilesView: View {
     private func processNextExternalApp(appWasRemoved: Bool, isInTrash: Bool) {
         // Store the current app path before any removal
         let currentAppPath = appState.appInfo.path
+
+        // A request for leftovers can advance the queue but cannot authorize a cask uninstall.
+        guard appWasRemoved, !isInTrash else {
+            finishExternalApp(at: currentAppPath, appWasRemoved: false)
+            return
+        }
 
         // Check if the current app requires brew cleanup (Is brew cleanup enabled, was main app bundle removed or was main bundle in Trash)
         if brew && (appWasRemoved || isInTrash), let caskName = appState.appInfo.cask {
@@ -355,7 +332,10 @@ struct FilesView: View {
             return
         }
 
-        // Remove the CURRENT app from the queue (not necessarily the first)
+        finishExternalApp(at: currentAppPath, appWasRemoved: appWasRemoved)
+    }
+
+    private func finishExternalApp(at currentAppPath: URL, appWasRemoved: Bool) {
         if let index = appState.externalPaths.firstIndex(of: currentAppPath) {
             appState.externalPaths.remove(at: index)
         }
@@ -561,12 +541,6 @@ struct FilesView: View {
         self.permissionsSheetWindow = sheetWindow
     }
 
-}
-
-// Define the DeleteType enum
-enum DeleteType {
-    case fullDelete
-    case semiDelete
 }
 
 struct FileDetailsItem: View {
