@@ -1,4 +1,4 @@
-// Added by oldwinter for the unofficial maintenance fork, including inventory changes and cleanup callbacks.
+// Added by oldwinter for the unofficial maintenance fork, including root changes and cleanup callbacks.
 import Foundation
 
 let home = "/Users/Fixture"
@@ -191,6 +191,30 @@ streaming.exclusions = [cache.path, "Sample"]
 precondition(streaming.addedExclusions(["Sample", cache.path, cache.path]).isEmpty)
 precondition(streaming.addedExclusions([cache.path]).isEmpty)
 precondition(streaming.addedExclusions(["Sample", log.path, cache.path, "Other"]) == [log.path, "Other"])
+
+// The picker, drops and settings edits share the same effective roots.
+// A scope change invalidates a confirmation even if quickly undone.
+var scope = OrphanExclusionReview()
+let defaults = ["/Applications", home + "/Applications"]
+let custom = home + "/Tools"
+precondition(!scope.recordFolders(previous: defaults, current: [defaults[1]], defaults: defaults))
+precondition(!scope.recordFolders(previous: defaults + [custom], current: [custom, custom], defaults: defaults))
+precondition(scope.revision == nil && !scope.foldersChanged)
+precondition(scope.record(previous: [log.path], current: []))
+let beforeChange = scope.revision
+precondition(scope.recordFolders(previous: defaults, current: [custom], defaults: defaults))
+let intermediate = scope.revision
+precondition(scope.recordFolders(previous: [custom], current: defaults, defaults: defaults))
+precondition(scope.revision != beforeChange && scope.revision != intermediate)
+scope.finish(beforeChange)
+scope.beginVerification(intermediate)
+precondition(scope.foldersChanged && scope.pending)
+scope.beginVerification(scope.revision)
+precondition(!scope.foldersChanged && scope.pending)
+scope.finish(scope.revision)
+precondition(!scope.pending)
+precondition(scope.recordFolders(previous: defaults, current: [], defaults: defaults))
+precondition(scope.recordFolders(previous: [], current: defaults, defaults: defaults))
 
 // Settings can edit exclusions without a mounted orphan view. Initial load,
 // duplicate removal and reordering must not turn a normal scan into a recheck.

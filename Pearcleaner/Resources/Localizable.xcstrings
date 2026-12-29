@@ -9688,6 +9688,34 @@
         }
       }
     },
+    "App folders changed. Refresh to verify installed apps." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "App folders changed. Refresh to verify installed apps."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用文件夹已更改。请刷新以重新核实已安装的应用。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "應用程式資料夾已變更。請重新整理以核實已安裝的應用程式。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "應用程式資料夾已更改。請重新整理以核實已安裝的應用程式。"
+          }
+        }
+      }
+    },
     "App is up to date" : {
       "localizations" : {
         "de" : {
@@ -52584,6 +52612,118 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "選項"
+          }
+        }
+      }
+    },
+    "Orphan scan paused. An app could not be identified. Check the app, then refresh." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Orphan scan paused. An app could not be identified. Check the app, then refresh."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立文件扫描已暂停。无法确认应用身份。请检查该应用后刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。無法確認應用程式身分。請檢查該應用程式後重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。無法確認應用程式身份。請檢查該應用程式後重新整理。"
+          }
+        }
+      }
+    },
+    "Orphan scan paused. App folders could not be verified. Reconnect the drive or check Settings → Folders, then refresh." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Orphan scan paused. App folders could not be verified. Reconnect the drive or check Settings → Folders, then refresh."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立文件扫描已暂停。无法核实应用文件夹。请重新连接磁盘或检查“设置 → 文件夹”，然后刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。無法核實應用程式資料夾。請重新連接磁碟或檢查「設定 → 資料夾」，然後重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。無法核實應用程式資料夾。請重新連接磁碟或檢查「設定 → 資料夾」，然後重新整理。"
+          }
+        }
+      }
+    },
+    "Orphan scan paused. Check that the link target is available. Add it in Settings → Folders only if it’s an app folder. Then refresh." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Orphan scan paused. Check that the link target is available. Add it in Settings → Folders only if it’s an app folder. Then refresh."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立文件扫描已暂停。请先确认链接目标可用。仅当目标是应用文件夹时，才在“设置 → 文件夹”中添加它。完成后刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。請先確認連結目標可用。僅當目標是應用程式資料夾時，才將它加入「設定 → 資料夾」。完成後重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。請先確認連結目標可用。只有在目標是應用程式資料夾時，才將它加入「設定 → 資料夾」。完成後重新整理。"
+          }
+        }
+      }
+    },
+    "Orphan scan paused. No apps were found. Check Settings → Folders, then refresh." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Orphan scan paused. No apps were found. Check Settings → Folders, then refresh."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立文件扫描已暂停。未找到应用。请检查“设置 → 文件夹”，然后刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。找不到應用程式。請檢查「設定 → 資料夾」，然後重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。找不到應用程式。請檢查「設定 → 資料夾」，然後重新整理。"
           }
         }
       }

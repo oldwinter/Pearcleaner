@@ -3,7 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 3/20/24.
-//  Modified by oldwinter to verify inventory and isolate orphan progress and stopped batches.
+//  Modified by oldwinter to classify inventory failures and isolate orphan progress and stopped batches.
 //  Modified in the maintenance fork: require a complete CLI inventory, verify linked
 //  directories against actual traversal and stop on unreadable search locations.
 //
@@ -29,8 +29,17 @@ struct OrphanAppIdentity {
 struct OrphanInventory {
     let apps: [OrphanAppIdentity]
 
+    // Only this classification crosses into the GUI. The CLI keeps its original diagnostic.
+    enum Issue: Error {
+        case application(String)
+        case link(String)
+        case folder(String?)
+        case empty
+    }
+
     struct Failure: LocalizedError {
         let reason: String
+        let issue: Issue
         var errorDescription: String? {
             "Incomplete application inventory: \(reason). Nothing removed."
         }
@@ -42,14 +51,17 @@ struct OrphanInventory {
         var scanned = Set<String>()
         var links: [(source: URL, target: URL)] = []
         while let directory = directories.popLast() {
+            var listingDirectory = false
             do {
                 let resolved = directory.resolvingSymlinksInPath()
                 if directory.pathExtension.lowercased() == "app" || resolved.pathExtension.lowercased() == "app" {
                     found.append(try Self.identity(at: directory))
                     continue
                 }
+                listingDirectory = true
                 guard !scanned.contains(resolved.path),
                       let entries = try Self.entries(in: resolved, userApplications: userApplications) else { continue }
+                listingDirectory = false
                 scanned.insert(resolved.path)
                 for entry in entries {
                     if entry.pathExtension.lowercased() == "app" {
@@ -58,13 +70,13 @@ struct OrphanInventory {
                     }
                     let values = try entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                     guard let isDirectory = values.isDirectory, let isLink = values.isSymbolicLink else {
-                        throw Failure(reason: "cannot inspect \(entry.path)")
+                        throw Failure(reason: "cannot inspect \(entry.path)", issue: .folder(nil))
                     }
                     if isLink {
                         let target = entry.resolvingSymlinksInPath()
                         let type = try target.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                         guard type.isSymbolicLink == false, let isFolder = type.isDirectory else {
-                            throw Failure(reason: "broken or cyclic link at \(entry.path)")
+                            throw Failure(reason: "broken or cyclic link at \(entry.path)", issue: .link(entry.lastPathComponent))
                         }
                         if isFolder { links.append((entry, target)) }
                     } else if isDirectory {
@@ -74,16 +86,22 @@ struct OrphanInventory {
             } catch let error as Failure {
                 throw error
             } catch {
-                throw Failure(reason: "cannot scan \(directory.path) (\(error.localizedDescription))")
+                // A child or link failure does not identify its parent as the problem.
+                // Use only the requested folder's own leaf when it distinguishes the root.
+                let leaf = directory.lastPathComponent
+                let unique = !roots.contains { $0 != directory.path && ($0 as NSString).lastPathComponent == leaf }
+                let issue = Issue.folder(listingDirectory && unique ? leaf : nil)
+                throw Failure(reason: "cannot scan \(directory.path) (\(error.localizedDescription))", issue: issue)
             }
         }
         // Only an enumerated directory is covered. A root prefix alone misses
         // directories inside .app bundles, which stop traversal. Check after
         // all roots so a link can safely point to a later configured folder.
         for link in links where !scanned.contains(link.target.path) {
-            throw Failure(reason: "unresolved application folder link at \(link.source.path) to \(link.target.path)")
+            throw Failure(reason: "unresolved application folder link at \(link.source.path) to \(link.target.path)",
+                          issue: .link(link.source.lastPathComponent))
         }
-        guard !found.isEmpty else { throw Failure(reason: "no installed applications found") }
+        guard !found.isEmpty else { throw Failure(reason: "no installed applications found", issue: .empty) }
         apps = found
     }
 
@@ -94,7 +112,7 @@ struct OrphanInventory {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile && folder.path == userApplications {
             // ~/Applications need not exist. A dangling link is a failed scan.
             guard (try? FileManager.default.destinationOfSymbolicLink(atPath: folder.path)) == nil else {
-                throw Failure(reason: "broken link at \(folder.path)")
+                throw Failure(reason: "broken link at \(folder.path)", issue: .link(folder.lastPathComponent))
             }
             return nil
         }
@@ -106,7 +124,9 @@ struct OrphanInventory {
         if FileManager.default.fileExists(atPath: wrapper.path) {
             let wrapped = try FileManager.default.contentsOfDirectory(at: wrapper, includingPropertiesForKeys: nil)
                 .filter { $0.pathExtension.lowercased() == "app" }
-            guard wrapped.count == 1 else { throw Failure(reason: "cannot identify wrapped app at \(app.path)") }
+            guard wrapped.count == 1 else {
+                throw Failure(reason: "cannot identify wrapped app at \(app.path)", issue: .application(app.lastPathComponent))
+            }
             bundle = wrapped[0]
         }
 
@@ -116,7 +136,7 @@ struct OrphanInventory {
         guard let info = NSDictionary(contentsOf: url),
               let id = info["CFBundleIdentifier"] as? String,
               !id.isEmpty, id.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
-            throw Failure(reason: "cannot read a bundle identifier for \(app.path)")
+            throw Failure(reason: "cannot read a bundle identifier for \(app.path)", issue: .application(app.lastPathComponent))
         }
         let names: [String] = [
             app.deletingPathExtension().lastPathComponent, app.localizedName(),

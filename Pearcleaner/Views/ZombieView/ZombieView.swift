@@ -1,4 +1,4 @@
-// Modified by oldwinter to verify installed apps and live exclusions before orphan cleanup.
+// Modified by oldwinter to verify installed apps and report recoverable orphan scan failures.
 //
 //  ZombieView.swift
 //  Pearcleaner
@@ -9,6 +9,34 @@
 import Foundation
 import SwiftUI
 import AlinFoundation
+
+private extension OrphanInventory.Issue {
+    var message: String {
+        switch self {
+        case .application:
+            return String(localized: "Orphan scan paused. An app could not be identified. Check the app, then refresh.")
+        case .link:
+            return String(localized: "Orphan scan paused. Check that the link target is available. Add it in Settings → Folders only if it’s an app folder. Then refresh.")
+        case .folder:
+            return String(localized: "Orphan scan paused. App folders could not be verified. Reconnect the drive or check Settings → Folders, then refresh.")
+        case .empty:
+            return String(localized: "Orphan scan paused. No apps were found. Check Settings → Folders, then refresh.")
+        }
+    }
+
+    // A leaf name can help locate the item that needs attention. Never render
+    // paths, multiline names or formatting controls from the file system.
+    var itemName: String? {
+        switch self {
+        case .application(let name), .link(let name), .folder(let name?):
+            let unsafe = CharacterSet.controlCharacters.union(.newlines)
+            guard name.utf8.count <= 96, !name.trimmingCharacters(in: .whitespaces).isEmpty, !name.contains("/"),
+                  name.rangeOfCharacter(from: unsafe) == nil else { return nil }
+            return name
+        case .folder(nil), .empty: return nil
+        }
+    }
+}
 
 struct ZombieView: View {
     @EnvironmentObject var appState: AppState
@@ -34,7 +62,7 @@ struct ZombieView: View {
     @State private var infoSidebar: Bool = false
     @State private var lastRefreshDate: Date?
     @State private var scanState = OrphanScan(isRunning: false)
-    @State private var inventoryFailed = false
+    @State private var inventoryIssue: OrphanInventory.Issue?
     @State private var currentSearcher: ReversePathsSearcher?
 
     private var fileReview: FileReview {
@@ -43,6 +71,18 @@ struct ZombieView: View {
         let files = rules.isEmpty ? sortedFiles : sortedFiles.filter { !excluded($0, by: rules) }
         return FileReview(files: canReviewResults ? files : [], sizes: appState.zombieFile.fileSize,
                           selected: selectedZombieItemsLocal, filter: filter, home: home)
+    }
+
+    private var inventoryFailed: Bool {
+        inventoryIssue != nil || fsm.orphanReview.foldersChanged
+    }
+
+    private var inventoryMessage: String? {
+        if scanState.revision == fsm.orphanReview.revision, let inventoryIssue { return inventoryIssue.message }
+        if fsm.orphanReview.foldersChanged {
+            return String(localized: "App folders changed. Refresh to verify installed apps.")
+        }
+        return fsm.orphanReview.pending ? String(localized: "Refresh to check whether previously excluded items can be shown.") : nil
     }
 
     private var canReviewResults: Bool {
@@ -66,14 +106,16 @@ struct ZombieView: View {
                             expand: { collapsedCategories.subtract($0.map(categorizeFile)) }
                         )
 
-                        if (inventoryFailed || fsm.orphanReview.pending) && !scanState.isRunning {
-                            Text(inventoryFailed ? String(localized: "Installed apps could not be verified. Refresh to retry.") :
-                                    String(localized: "Refresh to check whether previously excluded items can be shown."))
+                        if !scanState.isRunning, let message = inventoryMessage {
+                            Text(message)
                                 .font(.callout)
                                 .fixedSize(horizontal: false, vertical: true)
+                            if scanState.revision == fsm.orphanReview.revision, let name = inventoryIssue?.itemName {
+                                Text(verbatim: name).font(.caption).lineLimit(1).truncationMode(.middle)
+                            }
                         }
 
-                        if appState.zombieFile.fileSize.isEmpty && !scanState.isRunning && !fsm.orphanReview.pending && !inventoryFailed {
+                        if appState.zombieFile.fileSize.isEmpty && lastRefreshDate != nil && !scanState.isRunning && inventoryMessage == nil {
                             Text("No orphaned files found")
                                 .font(.title2)
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
@@ -224,9 +266,6 @@ struct ZombieView: View {
             .transition(.opacity)
             .onAppear {
                 updateSortedFiles()
-                if lastRefreshDate == nil {
-                    lastRefreshDate = Date()
-                }
             }
             .onChange(of: fsm.orphanReview.revision) { _ in
                 applyExclusionChanges()
@@ -352,6 +391,7 @@ struct ZombieView: View {
     }
 
     private func invalidateSearch(restarting: Bool = false) {
+        inventoryIssue = nil
         // The last delivered batch can precede SwiftUI's change notification.
         reconcileSelection()
         let checkingInventory = currentSearcher == nil && fsm.orphanReview.pending
@@ -386,9 +426,14 @@ struct ZombieView: View {
         guard scanState.revision != review.revision else { return }
         // Keep unrelated intent for the next explicit recheck, never for an old batch.
         invalidateSearch(restarting: review.pending)
-        let waiting = scanState.waiting
+        let waiting = review.foldersChanged ? [] : scanState.waiting
         scanState = OrphanScan(isRunning: false, revision: review.revision, waiting: waiting)
-        inventoryFailed = false
+        if review.foldersChanged {
+            selectedZombieItemsLocal.removeAll()
+            appState.zombieFile = .empty
+            lastRefreshDate = nil
+            return
+        }
         guard review.pending else { return }
         let keywords = review.removed.filter { !$0.hasPrefix("/") }.map { $0.pearFormat() }
         let stale = FileReview.cachedRows(forExclusions: review.removed, selected: selectedZombieItemsLocal.union(waiting),
@@ -405,7 +450,8 @@ struct ZombieView: View {
         applyExclusionChanges()
         invalidateSearch(restarting: true)
         let request = scanState.id
-        inventoryFailed = false
+        lastRefreshDate = nil
+        fsm.beginOrphanVerification(scanState.revision)
         scanState.prepareInventory(&selectedZombieItemsLocal, rechecking: fsm.orphanReview.pending)
         appState.zombieFile = .empty
 
@@ -415,24 +461,31 @@ struct ZombieView: View {
         let userApps = FolderSettingsManager.userApplications
         Task { @MainActor in
             guard scanState.id == request else { return }
-            let inventory = await Task.detached(priority: .utility) { () -> OrphanInventory? in
+            let result = await Task.detached(priority: .utility) { () -> Result<OrphanInventory, OrphanInventory.Issue> in
                 guard !folders.isEmpty, roots.allSatisfy({ path in
                     let parts = path.split(separator: "/")
                     return path.hasPrefix("/") && !parts.isEmpty && !parts.contains(".") && !parts.contains("..")
-                }) else { return nil }
-                return try? OrphanInventory(roots: roots, userApplications: userApps)
+                }) else { return .failure(.folder(nil)) }
+                do {
+                    return .success(try OrphanInventory(roots: roots, userApplications: userApps))
+                } catch let failure as OrphanInventory.Failure {
+                    return .failure(failure.issue)
+                } catch {
+                    return .failure(.folder(nil))
+                }
             }.value
             guard scanState.id == request, scanState.revision == fsm.orphanReview.revision else { return }
             guard appState.currentPage == .orphans else {
                 invalidateSearch()
                 return
             }
-            guard let inventory, fsm.folderPaths == folders else {
-                inventoryFailed = true
+            switch result {
+            case .failure(let issue):
                 invalidateSearch()
-                return
+                inventoryIssue = issue
+            case .success(let inventory):
+                scan(request, inventory: inventory)
             }
-            scan(request, inventory: inventory)
         }
     }
 

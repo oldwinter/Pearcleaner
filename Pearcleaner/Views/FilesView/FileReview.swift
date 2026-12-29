@@ -1,4 +1,4 @@
-// Added by oldwinter for the unofficial maintenance fork, including inventory checks and cleanup ownership.
+// Added by oldwinter for the unofficial maintenance fork, including inventory scope and cleanup ownership.
 
 import Foundation
 
@@ -7,7 +7,22 @@ import Foundation
 struct OrphanExclusionReview {
     private(set) var revision: UUID?
     private(set) var removed = Set<String>()
+    private(set) var foldersChanged = false
     var pending: Bool { !removed.isEmpty }
+
+    // The inventory always includes the defaults, but an empty configuration
+    // fails verification. Even an edit immediately undone retires old requests.
+    mutating func recordFolders(previous: [String], current: [String], defaults: [String]) -> Bool {
+        guard previous.isEmpty != current.isEmpty || Set(defaults + previous) != Set(defaults + current) else { return false }
+        revision = UUID()
+        foldersChanged = true
+        return true
+    }
+
+    mutating func beginVerification(_ reviewed: UUID?) {
+        guard reviewed == revision else { return }
+        foldersChanged = false
+    }
 
     mutating func record(previous: [String], current: [String]) -> Bool {
         let changes = Set(previous).subtracting(current)

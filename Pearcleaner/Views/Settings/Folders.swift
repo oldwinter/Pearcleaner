@@ -4,7 +4,7 @@
 //
 //  Created by Alin Lupascu on 3/20/24.
 //  Modified in the maintenance fork: share default application roots with the read-only CLI.
-//  Modified by oldwinter to invalidate orphan results at the shared exclusion list.
+//  Modified by oldwinter to invalidate orphan results when exclusions or app folders change.
 //
 
 
@@ -412,7 +412,13 @@ struct FolderSettingsTab: View {
 class FolderSettingsManager: ObservableObject {
     static let shared = FolderSettingsManager()
     
-    @Published var folderPaths: [String] = []
+    @Published var folderPaths: [String] = [] {
+        didSet {
+            if orphanReview.recordFolders(previous: oldValue, current: folderPaths, defaults: Self.defaultAppPaths) {
+                orphanSearcher?.stop()
+            }
+        }
+    }
     @Published var fileFolderPathsZ: [String] = [] {
         didSet {
             // All entry points, including settings and deep links, edit this list.
@@ -424,6 +430,10 @@ class FolderSettingsManager: ObservableObject {
     }
     private(set) var orphanReview = OrphanExclusionReview()
     weak var orphanSearcher: ReversePathsSearcher?
+
+    func beginOrphanVerification(_ revision: UUID?) {
+        orphanReview.beginVerification(revision)
+    }
 
     func finishOrphanReview(_ revision: UUID?) {
         orphanReview.finish(revision)
@@ -439,6 +449,8 @@ class FolderSettingsManager: ObservableObject {
 
     init() {
         loadDefaultPathsIfNeeded()
+        // Loading saved settings establishes the initial scope, not a live edit.
+        orphanReview = OrphanExclusionReview()
     }
 
 
