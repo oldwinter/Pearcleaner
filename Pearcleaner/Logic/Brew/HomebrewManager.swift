@@ -13,6 +13,7 @@
 // Modified by oldwinter to stop a cancelled Browse refresh without discarding pin support.
 // Modified by oldwinter to share installation reservations and successful upgrades with Apps Updater.
 // Modified by oldwinter to keep confirmed pins effective for app updates through restoration.
+// Modified by oldwinter to distinguish an active cask metadata swap from a replacement installation.
 
 import Foundation
 import Combine
@@ -49,7 +50,33 @@ enum AvailableCategory: String, CaseIterable {
 final class HomebrewOperations: ObservableObject {
     static let shared = HomebrewOperations()
     @Published var upgrades = HomebrewUpgradeState()
-    let upgraded = PassthroughSubject<HomebrewPackageID, Never>()
+    let installationChanged = PassthroughSubject<HomebrewPackageID, Never>()
+
+    // Only running upgrades can temporarily lose their metadata. Queued items,
+    // pin changes and uninstalls still obey the accepted installation snapshot.
+    private var activeCasks: [HomebrewPackageID: UInt64] = [:]
+
+    func beginUpgrade(_ id: HomebrewPackageID) throws {
+        try upgrades.checkInstallation(id)
+        guard id.isCask else { return }
+        guard let number = HomebrewController.shared.installationNumber(id) else {
+            throw HomebrewInstallationChanged(id: id)
+        }
+        activeCasks[id] = number
+    }
+
+    func sameCask(_ id: HomebrewPackageID, allowMetadataGap: Bool = false) -> Bool {
+        guard let number = activeCasks[id], !upgrades.wasRemoved(id) else { return false }
+        return HomebrewController.shared.installationNumber(id, allowMetadataGap: allowMetadataGap) == number
+    }
+
+    func checkUpgrade(_ id: HomebrewPackageID) throws {
+        guard !upgrades.wasRemoved(id), !id.isCask || sameCask(id) else {
+            throw HomebrewInstallationChanged(id: id)
+        }
+    }
+
+    func endUpgrade(_ id: HomebrewPackageID) { activeCasks[id] = nil }
 
     // A rescan clears sortedApps while reloading. Keep the paths for cached rows
     // that predate cask adoption, as well as the receipt ID for new scan results.
@@ -57,13 +84,13 @@ final class HomebrewOperations: ObservableObject {
 
     func beginTemporaryUnpin(_ id: HomebrewPackageID) {
         temporaryPins[id] = Set(AppState.shared.sortedApps.compactMap { id.matchesCask($0.cask) ? $0.path : nil })
-        NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil)
+        NotificationCenter.default.post(name: .homebrewPinsChanged, object: Set([id]))
     }
 
     func endTemporaryUnpin(_ id: HomebrewPackageID) {
         temporaryPins[id] = nil
         // Invalidate even if restoration failed and the disk marker is still absent.
-        NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil)
+        NotificationCenter.default.post(name: .homebrewPinsChanged, object: Set([id]))
     }
 }
 
@@ -84,7 +111,7 @@ class HomebrewManager: ObservableObject {
         operations.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }.store(in: &observations)
-        operations.upgraded.sink { [weak self] id in
+        operations.installationChanged.sink { [weak self] id in
             self?.clearOutdatedStatus(for: id)
             // An offer is not an installation receipt. Re-read the installed
             // version on the next Browse visit, including after Apps Updater.
@@ -180,7 +207,7 @@ class HomebrewManager: ObservableObject {
         let changed = self[keyPath: list][index].isPinned != pinned
         self[keyPath: list][index].isPinned = pinned
         if changed && operations.temporaryPins[id] == nil {
-            NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil)
+            NotificationCenter.default.post(name: .homebrewPinsChanged, object: Set([id]))
         }
     }
 
@@ -259,6 +286,8 @@ class HomebrewManager: ObservableObject {
 
     private func performUpgrade(_ package: InstalledPackage, using support: HomebrewPinSupport) async throws {
         let id = package.id
+        try operations.beginUpgrade(id)
+        defer { operations.endUpgrade(id) }
         // Confirmation may outlive an external unpin. Only restore a marker
         // present when we actually started lifting it, never a cached pin.
         let liftPin = package.isPinned && HomebrewController.shared.isPinned(id)
@@ -269,32 +298,42 @@ class HomebrewManager: ObservableObject {
         do {
             if liftPin {
                 try await writePin(false, for: id, using: support) {
-                    try self.upgrades.checkInstallation(id)
+                    try self.operations.checkUpgrade(id)
                     guard HomebrewController.shared.isPinned(id) else { throw CancellationError() }
                     unpinStarted = true
                 }
             } else if package.isPinned {
                 try publishPin(false, for: id)
             }
-            try await HomebrewController.shared.upgradePackage(id)
+            try await HomebrewController.shared.upgradePackage(id) { try self.operations.checkUpgrade(id) }
         } catch {
             upgradeError = error
-            // The disk guard can reject a newly pinned package before starting brew.
-            // Publish just the pin so an older scan cannot undo it or lose the update.
-            try publishPin(HomebrewController.shared.isPinned(id), for: id)
         }
 
-        try upgrades.checkInstallation(id)
+        do {
+            try operations.checkUpgrade(id)
+        } catch {
+            if unpinStarted {
+                throw PinRestoreError(id: id, upgradeError: upgradeError, pinError: error)
+            }
+            if let upgradeError, upgradeError is CancellationError { throw upgradeError }
+            throw error
+        }
+        // Reconcile a newly pinned package rejected at the launch boundary.
+        if upgradeError != nil { try publishPin(HomebrewController.shared.isPinned(id), for: id) }
         // Commit the upgrade before re-pinning or starting another version check.
         // A later full scan can supersede the targeted check while it is pending.
-        if upgradeError == nil { operations.upgraded.send(id) }
+        if upgradeError == nil { operations.installationChanged.send(id) }
         // Even an interrupted unpin may already have removed the link.
         if unpinStarted && installedPackage(for: id)?.isPinned == false {
             do {
                 // Cancellation of the upgrade must not cancel the restore as well.
-                try await Task { try await writePin(true, for: id, using: support) }.value
+                try await Task {
+                    try await writePin(true, for: id, using: support) {
+                        try self.operations.checkUpgrade(id)
+                    }
+                }.value
             } catch {
-                try upgrades.checkInstallation(id)
                 throw PinRestoreError(id: id, upgradeError: upgradeError, pinError: error)
             }
         }
@@ -341,13 +380,14 @@ class HomebrewManager: ObservableObject {
                 try await operation(id)
                 guard isCurrent() else { throw CancellationError() }
                 removeInstalledPackage(id)
+                operations.installationChanged.send(id)
                 result = .success(())
             } catch {
                 if isCurrentUninstall(request) {
                     try? publishPin(HomebrewController.shared.isPinned(id), for: id)
                 }
                 // Never offer a dependency override for a replacement installation.
-                result = .failure(isCurrent() ? error : CancellationError())
+                result = .failure(isCurrent() || error is HomebrewUninstallPinError ? error : CancellationError())
             }
             upgrades.endCommand(id)
             completion(result)
@@ -424,8 +464,9 @@ class HomebrewManager: ObservableObject {
         if needsCasks {
             installedCasks = replacingPackages(in: installedCasks, with: currentCasks, scan: scan)
         }
-        if previousPins != Set(allPackages.filter(\.isPinned).map(\.id)) {
-            NotificationCenter.default.post(name: .homebrewPinsChanged, object: nil)
+        let changedPins = previousPins.symmetricDifference(allPackages.filter(\.isPinned).map(\.id))
+        if !changedPins.isEmpty {
+            NotificationCenter.default.post(name: .homebrewPinsChanged, object: changedPins)
         }
 
         // Publish the accepted disk snapshot before the network check can suspend.
@@ -445,9 +486,15 @@ class HomebrewManager: ObservableObject {
     }
 
     private func replacingPackages(in installed: [InstalledPackage], with refreshed: [InstalledPackage], scan: Int) -> [InstalledPackage] {
-        let combined = installed.filter { !refreshes.owns($0.id, scan: scan) } + refreshed
+        var combined = installed.filter { !refreshes.owns($0.id, scan: scan) } + refreshed
         let current = Set(combined.map(\.id))
         for package in installed where !current.contains(package.id) {
+            if operations.sameCask(package.id, allowMetadataGap: true),
+               !current.contains(where: { $0.isCask && $0.name == package.name }) {
+                combined.append(package)
+                refreshes.invalidate(package.id)
+                continue
+            }
             upgrades.removed(package.id)
             outdatedPackagesMap[package.id] = nil
         }

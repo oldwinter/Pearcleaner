@@ -10,11 +10,32 @@
 // Modified by oldwinter to limit private details in Homebrew error messages.
 // Modified by oldwinter to signal pin changes and preserve package names in diagnostics.
 // Modified by oldwinter to claim app updates alongside the Brew page's operations.
+// Modified by oldwinter to identify occupied casks and report unsafe restoration.
 
 import Foundation
 
 extension Notification.Name {
     static let homebrewPinsChanged = Notification.Name("HomebrewPinsChanged")
+}
+
+struct HomebrewInstallationChanged: LocalizedError {
+    let id: HomebrewPackageID
+    var errorDescription: String? {
+        "\(id.fullName) — " + String(localized: "The installation changed or could not be verified. Refresh before retrying.")
+    }
+}
+
+// A stale uninstall request must never prompt a retry, but the original
+// installation's lost pin still needs to reach the caller.
+struct HomebrewUninstallPinError: LocalizedError {
+    let id: HomebrewPackageID
+    let removalError: Error
+    let pinError: Error
+
+    var errorDescription: String? {
+        let pin = String(localized: "Pin version")
+        return "\(pin) — \(id.fullName)\n\(homebrewErrorDetail(pinError))\n\(homebrewErrorDetail(removalError))"
+    }
 }
 
 /// Keep the native diagnostic, without copying home paths, download URLs or credentials into alerts.
@@ -450,6 +471,11 @@ struct HomebrewUpgradeState {
 
     func isBusy(_ id: HomebrewPackageID) -> Bool {
         inProgress.contains(id) || commands[id] != nil
+    }
+
+    func isBusy(cask token: String?) -> Bool {
+        guard let token else { return false }
+        return inProgress.contains { $0.matchesCask(token) } || commands.keys.contains { $0.matchesCask(token) }
     }
 
     func isUninstalling(_ id: HomebrewPackageID) -> Bool {

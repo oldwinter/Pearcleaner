@@ -12,6 +12,7 @@
 // Modified by oldwinter to reserve the Homebrew queue and count only the batch's own rows.
 // Modified by oldwinter to honor Brew reservations across page changes and refreshes.
 // Modified by oldwinter to protect temporarily unpinned apps and release completed Brew commands individually.
+// Modified by oldwinter to reconcile shared installations and late scan results across update sources.
 
 import Foundation
 import Combine
@@ -95,9 +96,8 @@ class UpdateManager: ObservableObject {
         brewOperations.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }.store(in: &brewObservations)
-        brewOperations.upgraded.sink { [weak self] package in
-            // A refresh can replace the row UUID while the command is running.
-            self?.updatesBySource[.homebrew]?.removeAll { $0.homebrewPackageID == package }
+        brewOperations.installationChanged.sink { [weak self] package in
+            self?.retireOffers(for: package)
         }.store(in: &brewObservations)
     }
 
@@ -183,7 +183,7 @@ class UpdateManager: ObservableObject {
     }
 
     func canStartUpdate(_ app: UpdateableApp) -> Bool {
-        guard app.source == .homebrew else { return app.canStartUpdate && !isPinned(app) }
+        guard app.source == .homebrew else { return app.canStartUpdate && !isPinned(app) && !brewBusy(app) }
         guard let package = app.homebrewPackageID else { return false }
         return reservedHomebrew.isEmpty && !brewOperations.upgrades.isBusy(package) && app.canStartUpdate
     }
@@ -194,7 +194,7 @@ class UpdateManager: ObservableObject {
         available[.homebrew] = available[.homebrew]?.filter(canStartUpdate)
         let casks = installedCasksByPath
         for source in [UpdateSource.sparkle, .appStore] {
-            available[source] = available[source]?.filter { !isPinned($0, casks: casks) }
+            available[source] = available[source]?.filter { !isPinned($0, casks: casks) && !brewBusy($0, casks: casks) }
         }
         return available
     }
@@ -326,9 +326,9 @@ class UpdateManager: ObservableObject {
             return nil // App no longer exists
         }
         guard !isPinned(app), !isPinned(cask: freshAppInfo.cask, path: freshAppInfo.path) else { return nil }
-        var upgraded = false
-        let observation = brewOperations.upgraded.sink { id in
-            if id.matchesCask(freshAppInfo.cask) { upgraded = true }
+        var invalidated = false
+        let observation = brewOperations.installationChanged.sink { id in
+            if id.matchesCask(freshAppInfo.cask) { invalidated = true }
         }
         defer { observation.cancel() }
 
@@ -358,7 +358,7 @@ class UpdateManager: ObservableObject {
             return nil // Already current, no update available
         }
         // Adoption, removal or an external pin can happen while a checker is suspended.
-        guard !Task.isCancelled, !upgraded, let result = results.first,
+        guard !Task.isCancelled, !invalidated, let result = results.first,
               AppState.shared.sortedApps.contains(where: {
                   $0.path == freshAppInfo.path && $0.bundleIdentifier == app.uniqueIdentifier && !isSelfUpdate($0)
               }), !isPinned(result) else { return nil }
@@ -414,10 +414,15 @@ class UpdateManager: ObservableObject {
         guard !isScanning else { return }
         isScanning = true
         // Results from this scan may arrive after Browse (or our own queue)
-        // has already upgraded an installation. The next scan starts fresh.
-        var upgraded = Set<HomebrewPackageID>()
-        let observation = brewOperations.upgraded.sink { upgraded.insert($0) }
+        // has already changed an installation. The next scan starts fresh.
+        var invalidated = Set<HomebrewPackageID>()
+        let observation = brewOperations.installationChanged.sink { invalidated.insert($0) }
+        var changedPins = Set<HomebrewPackageID>()
+        let pins = NotificationCenter.default.publisher(for: .homebrewPinsChanged).sink { note in
+            if let ids = note.object as? Set<HomebrewPackageID> { changedPins.formUnion(ids) }
+        }
         defer {
+            pins.cancel()
             observation.cancel()
             isScanning = false
             scanningSources.removeAll()  // Always clear scanning state on exit
@@ -522,7 +527,7 @@ class UpdateManager: ObservableObject {
                     }
                     break
                 }
-                await processSourceResults(source: source, apps: apps, retaining: liveIDs, upgraded: upgraded)
+                await processSourceResults(source: source, apps: apps, retaining: liveIDs, invalidated: invalidated)
             }
         }
 
@@ -543,6 +548,8 @@ class UpdateManager: ObservableObject {
             // 2. Sparkle framework (exists in Sparkle category)
             let deduplicatedHomebrew = homebrewApps.filter { brewApp in
                 if liveIDs.contains(brewApp.id) { return true }
+                if let id = brewApp.homebrewPackageID, reservedHomebrew.contains(id) { return true }
+                if case .failed = brewApp.status { return true }
                 guard let autoUpdates = brewApp.appInfo.autoUpdates, autoUpdates else {
                     return true  // Keep: no auto_updates flag
                 }
@@ -622,13 +629,14 @@ class UpdateManager: ObservableObject {
             )
         }
 
-        await processSourceResults(source: .current, apps: currentApps, upgraded: upgraded)
+        // The checker may have deliberately skipped an app before it was unpinned.
+        await processSourceResults(source: .current, apps: currentApps, invalidated: invalidated.union(changedPins))
 
         // Rebuild hidden apps list for display
         // This ensures ALL hidden apps appear in the sidebar, even those without updates
         await rebuildHiddenAppsList(allApps: apps)
 
-        lastScanDate = Date()
+        lastScanDate = changedPins.isEmpty && invalidated.isEmpty ? Date() : nil
 
         // Print formatted debug report to console after scan completes
         if debugLogging {
@@ -688,18 +696,18 @@ class UpdateManager: ObservableObject {
 
     private func processSourceResults(
         source: UpdateSource, apps: [UpdateableApp],
-        retaining liveIDs: Set<UUID> = [], upgraded: Set<HomebrewPackageID> = []
+        retaining liveIDs: Set<UUID> = [], invalidated: Set<HomebrewPackageID> = []
     ) async {
         // A pinned cask is neither an upgrade offer nor evidence the app is current.
         // The same installation can also be returned by another update source.
         let casks = installedCasksByPath
         let live = updatesBySource[source, default: []].filter { liveIDs.contains($0.id) }
-        let superseded = upgraded.union(live.compactMap(\.homebrewPackageID))
+        let superseded = invalidated.union(live.compactMap(\.homebrewPackageID))
         let sortedApps = apps.filter { app in
             guard !isPinned(app, casks: casks) else { return false }
             if let package = app.homebrewPackageID { return !superseded.contains(package) }
             let token = casks[app.appInfo.path] ?? app.appInfo.cask
-            return !upgraded.contains { $0.matchesCask(token) }
+            return !invalidated.contains { $0.matchesCask(token) }
         }.sorted { $0.appInfo.appName.sortKey < $1.appInfo.appName.sortKey }
 
         // Filter ignored and version-skipped apps
@@ -770,9 +778,34 @@ class UpdateManager: ObservableObject {
     // A cached Sparkle, Store or Current row can predate adoption as a cask.
     // Index once per list so pin checks don't walk the app library for each row.
     private var installedCasksByPath: [URL: String] {
-        AppState.shared.sortedApps.reduce(into: [:]) { result, app in
+        var result: [URL: String] = [:]
+        for app in AppState.shared.sortedApps {
             if let cask = app.cask { result[app.path] = cask }
         }
+        // A reload temporarily empties sortedApps. A receipt-qualified row
+        // still identifies an older Sparkle or Store offer at this path.
+        for row in updatesBySource[.homebrew, default: []] {
+            if let package = row.homebrewPackageID, package.matchesCask(result[row.appInfo.path] ?? row.appInfo.cask) {
+                result[row.appInfo.path] = package.fullName
+            }
+        }
+        return result
+    }
+
+    private func brewBusy(_ app: UpdateableApp, casks: [URL: String]? = nil) -> Bool {
+        let token = (casks ?? installedCasksByPath)[app.appInfo.path] ?? app.appInfo.cask
+        return brewOperations.upgrades.isBusy(cask: token)
+    }
+
+    private func retireOffers(for package: HomebrewPackageID) {
+        let casks = installedCasksByPath
+        for source in [UpdateSource.sparkle, .appStore, .current] where package.isCask {
+            updatesBySource[source]?.removeAll { app in
+                package.matchesCask(casks[app.appInfo.path] ?? app.appInfo.cask)
+            }
+        }
+        updatesBySource[.homebrew]?.removeAll { $0.homebrewPackageID == package }
+        lastScanDate = nil
     }
 
     private func isPinned(cask: String?, path: URL) -> Bool {
@@ -818,6 +851,9 @@ class UpdateManager: ObservableObject {
     private func runUpdate(_ app: UpdateableApp) async throws {
         try Task.checkCancellation()
         guard !isSelfUpdate(app.appInfo) else { return }
+        if app.source != .homebrew {
+            guard !brewBusy(app), updatesBySource[app.source]?.contains(app) == true else { return }
+        }
         guard !isPinned(app) else {
             removePinnedUpdates()
             return
@@ -841,36 +877,47 @@ class UpdateManager: ObservableObject {
                 updatesBySource[.homebrew] = apps
                 GlobalConsoleManager.shared.appendOutput("Starting Homebrew update for \(app.appInfo.appName) (\(package.kindFlag) \(package.fullName))...\n", source: CurrentPage.updater.title)
 
-                // Perform upgrade
+                // A pin may arrive either before dispatch or while brew is running.
+                // Only the former is a skipped command.
+                var passedLaunchChecks = false
                 do {
-                    try await HomebrewController.shared.upgradePackage(package)
-                    try brewOperations.upgrades.checkInstallation(package)
+                    try brewOperations.beginUpgrade(package)
+                    defer { brewOperations.endUpgrade(package) }
+                    try await HomebrewController.shared.upgradePackage(package) {
+                        try self.brewOperations.checkUpgrade(package)
+                        passedLaunchChecks = true
+                    }
+                    try brewOperations.checkUpgrade(package)
 
                     GlobalConsoleManager.shared.appendOutput("✓ Successfully updated \(app.appInfo.appName) to version \(app.availableVersion ?? "unknown")\n", source: CurrentPage.updater.title)
 
                     // Only remove from list if upgrade succeeded
+                    brewOperations.installationChanged.send(package)
                     updatesBySource[.homebrew]?.removeAll { $0.id == app.id }
-                    brewOperations.upgraded.send(package)
 
                     if package.isCask {
                         await refreshApps(updatedApp: app.appInfo)
                     }
                 } catch {
+                    if error is HomebrewInstallationChanged || brewOperations.upgrades.wasRemoved(package) {
+                        updatesBySource[.homebrew]?.removeAll { $0.id == app.id }
+                        if error is CancellationError { throw error }
+                        return
+                    }
                     if error is CancellationError {
                         updateStatus(for: app, status: .idle, progress: 0)
                         removePinnedUpdates()
                         GlobalConsoleManager.shared.appendOutput("Homebrew update cancelled\n", source: CurrentPage.updater.title)
                         throw error
                     }
-                    // The controller also checks the marker at the command boundary.
-                    if isPinned(app) {
-                        removePinnedUpdates()
-                        return
+                    let pinned = isPinned(app)
+                    if passedLaunchChecks || !pinned {
+                        let detail = homebrewErrorDetail(error)
+                        GlobalConsoleManager.shared.appendOutput("✗ Failed to update \(app.appInfo.appName): \(detail)\n", source: CurrentPage.updater.title)
+                        printOS("Error updating Homebrew package \(package.fullName): \(detail)")
+                        if !pinned { updateStatus(for: app, status: .failed(detail), progress: 0) }
                     }
-                    let detail = homebrewErrorDetail(error)
-                    GlobalConsoleManager.shared.appendOutput("✗ Failed to update \(app.appInfo.appName): \(detail)\n", source: CurrentPage.updater.title)
-                    updateStatus(for: app, status: .failed(detail), progress: 0)
-                    printOS("Error updating Homebrew package \(package.fullName): \(detail)")
+                    if pinned { removePinnedUpdates() }
                 }
             }
 
@@ -1006,6 +1053,7 @@ class UpdateManager: ObservableObject {
 
     /// Update an iOS app from the App Store
     func updateIOSApp(_ app: UpdateableApp) async {
+        guard !brewBusy(app), updatesBySource[.appStore]?.contains(app) == true else { return }
         guard !isPinned(app) else {
             removePinnedUpdates()
             return
@@ -1095,11 +1143,18 @@ class UpdateManager: ObservableObject {
     func updateSelectedApps() async {
         guard !isUpdatingAll else { return }
         removePinnedUpdates()
-        let queues = availableUpdates.mapValues { $0.filter(\.isEligibleForBatchUpdate) }
+        var queues = availableUpdates.mapValues { $0.filter(\.isEligibleForBatchUpdate) }
             .filter { !$0.value.isEmpty }
         guard !queues.isEmpty else { return }
         let packages = Set(queues[.homebrew, default: []].compactMap(\.homebrewPackageID))
         guard reserveHomebrewQueue(packages) else { return }
+        // Prefer the reserved command over a second installer for the same bundle.
+        if !packages.isEmpty {
+            let casks = installedCasksByPath
+            for source in [UpdateSource.sparkle, .appStore] {
+                queues[source]?.removeAll { brewBusy($0, casks: casks) }
+            }
+        }
         batchIDs = queues.mapValues { Set($0.map(\.id)) }
         defer { batchIDs = [:] }
 

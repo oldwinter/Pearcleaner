@@ -5,6 +5,7 @@
 // Modified by oldwinter to cover overlapping queue actions, refresh cancellation and uninstall warnings.
 // Modified by oldwinter to drive both pages against the same suspended child processes.
 // Modified by oldwinter to exercise temporary pins across sources and release queued installations individually.
+// Modified by oldwinter to interleave installation changes, dependency retry and progressive scans.
 import Combine
 import Foundation
 
@@ -77,8 +78,11 @@ enum AppStoreUpdateChecker {
 @MainActor enum SparkleUpdateChecker {
     static var checks = 0
     static var duringCheck: (() -> Void)?
+    static var pause = false
+    static var gate: CheckedContinuation<[UpdateableApp], Never>?
     static func checkForUpdates(apps: [AppInfo], includePreReleases: Bool) async -> [UpdateableApp] {
         checks += 1
+        if pause { return await withCheckedContinuation { gate = $0 } }
         await Task.yield()
         duringCheck?()
         return [offer(apps[0])]
@@ -178,12 +182,12 @@ struct HomebrewPinTests {
         if files.fileExists(atPath: "interrupt-\(args[0])") { exit(25) }
     }
 
-    static func sampleApp(cask: String?, name: String = "sample") -> AppInfo {
+    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil) -> AppInfo {
         AppInfo(
             id: UUID(), path: URL(fileURLWithPath: home + "/\(name).app"), bundleIdentifier: "invalid.example.\(name)",
             appName: "Sample", appVersion: "1", appBuildNumber: nil, appIcon: nil, webApp: false, wrapped: false,
             system: false, arch: .universal, cask: cask, steam: false, hasSparkle: true, isAppStore: false,
-            adamID: nil, autoUpdates: nil, bundleSize: 0, lipoSavings: nil, fileSize: [:], fileIcon: [:],
+            adamID: nil, autoUpdates: auto, bundleSize: 0, lipoSavings: nil, fileSize: [:], fileIcon: [:],
             creationDate: nil, contentChangeDate: nil, lastUsedDate: nil, dateAdded: nil, entitlements: nil, teamIdentifier: nil
         )
     }
@@ -570,6 +574,7 @@ struct HomebrewPinTests {
             try files.createSymbolicLink(atPath: caskPin, withDestinationPath: "../../../Caskroom/sample/1,42")
         }
         for route in ["Browse", "batch", "Updater", "selected", "zap", "external unpin", "formula"] {
+            GlobalConsoleManager.shared.log = ""
             if route == "external unpin" { try pin() }
             await manager.refreshSpecificPackages([cask, formula])
             let updater = UpdateManager()
@@ -595,8 +600,25 @@ struct HomebrewPinTests {
             expect(commands() == expected && brew.isPinned(cask) == (route != "external unpin") &&
                    !manager.upgrades.isBusy(cask) && !brew.isOperationRunning,
                    "login shell \(route) \(commands().debugDescription)")
+            if route == "selected" {
+                expect(!GlobalConsoleManager.shared.log.contains("Failed to update") && updater.totalUpdateCount == 0,
+                       "pin before launch skips the update")
+            }
             for path in [caskPin, "commands"] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
         }
+        let updater = UpdateManager()
+        updater.updatesBySource[.homebrew] = [offer]
+        GlobalConsoleManager.shared.log = ""
+        try hold("upgrade")
+        let batch = Task { await updater.updateSelectedApps() }
+        try await waitForChild("upgrade")
+        try pin()
+        try files.removeItem(atPath: "gate-upgrade-active")
+        await batch.value
+        expect(commands() == "upgrade --cask vendor/apps/sample\n" && GlobalConsoleManager.shared.log.contains("Failed to update") &&
+               updater.updatesBySource[.homebrew]?.isEmpty == true && updater.totalUpdateCount == 0,
+               "pin after launch preserves the error without a retry offer")
+        for path in [caskPin, "commands"] { try files.removeItem(atPath: path) }
     }
 
     static func checkScanOverlap(_ app: AppInfo, expect: (Bool, String) -> Void) async throws {
@@ -653,6 +675,248 @@ struct HomebrewPinTests {
             expect(rows.count == 1 && failed.first?.id == offer.id && updater.totalUpdateCount == 1,
                    "failure survives overlapping scan, failure last: \(lateFailure)")
             for path in ["commands", "reject-upgrade"] { try files.removeItem(atPath: path) }
+        }
+    }
+
+    static func pinSample() throws {
+        try files.createSymbolicLink(atPath: caskPin, withDestinationPath: "../../../Caskroom/sample/1,42")
+    }
+
+    static func checkMetadataSwap(_ offer: UpdateableApp, _ peer: UpdateableApp, expect: (Bool, String) -> Void) async throws {
+        let root = "Caskroom/sample"
+        let upgrade = "upgrade --cask vendor/apps/sample\n"
+        for route in ["pinned", "Updater", "Browse", "replacement", "removed", "Updater removal", "Browse removal"] {
+            let pinned = ["pinned", "replacement", "removed"].contains(route)
+            if pinned { try pinSample() }
+            let manager = HomebrewManager()
+            manager.brewVersion = "5.1.12"
+            let updater = UpdateManager()
+            updater.observePins()
+            updater.updatesBySource = [.homebrew: [offer, peer]]
+            await manager.refreshSpecificPackages([cask, formula])
+            try hold("upgrade")
+            let task = Task<String?, Never> {
+                if route.hasPrefix("Updater") { await updater.updateSelectedApps(); return nil }
+                if route.hasPrefix("Browse") { return await manager.startBatchUpgrade([cask, formula])!.value }
+                do { try await manager.upgradePackage(cask, temporarilyUnpin: true); return nil }
+                catch { return error.localizedDescription }
+            }
+            try await waitForChild("upgrade")
+            let path = route.hasSuffix("removal") || (pinned && route != "pinned") ? root : root + "/.metadata/1,42"
+            try files.moveItem(atPath: path, toPath: "held")
+            if route == "replacement" { try files.copyItem(atPath: "held", toPath: path) }
+            await manager.refreshSpecificPackages([cask])
+            let nextVersion = root + "/.metadata/2,42"
+            if path != root { try files.moveItem(atPath: "held", toPath: nextVersion) }
+            try files.removeItem(atPath: "gate-upgrade-active")
+            let message = await task.value
+            if path == root {
+                if pinned {
+                    expect(message?.contains("Pin version") == true && !commands().contains("\npin ") &&
+                           !HomebrewController.shared.isPinned(cask), "B1 unsafe restoration warns for \(route)")
+                } else {
+                    expect(commands() == upgrade + "upgrade --formula sample\n" &&
+                           (route != "Updater removal" || updater.totalUpdateCount == 0), "B1 continue after \(route)")
+                }
+                if route == "replacement" { try files.removeItem(atPath: path) }
+                try files.moveItem(atPath: "held", toPath: path)
+            } else if pinned {
+                expect(message == nil && HomebrewController.shared.isPinned(cask) &&
+                       commands() == "unpin --cask vendor/apps/sample\n" + upgrade + "pin --cask vendor/apps/sample\n",
+                       "B1 metadata gap keeps pin responsibility \(commands().debugDescription)")
+            } else {
+                expect(message == nil && commands() == upgrade + "upgrade --formula sample\n" &&
+                       (route != "Updater" || updater.totalUpdateCount == 0), "B1 metadata gap \(route) \(commands().debugDescription)")
+            }
+            if path != root { try files.moveItem(atPath: nextVersion, toPath: path) }
+            precondition(!manager.upgrades.isBusy(cask))
+            for path in [caskPin, "commands"] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
+        }
+    }
+
+    static func checkSharedApp(_ offer: UpdateableApp, expect: (Bool, String) -> Void) async throws {
+        let manager = HomebrewManager()
+        manager.brewVersion = "5.1.12"
+        await manager.refreshSpecificPackages([cask])
+        let app = offer.appInfo
+        let sparkle = SparkleUpdateChecker.offer(sampleApp(cask: nil))
+        let store = SparkleUpdateChecker.offer(app, source: .appStore)
+        let other = SparkleUpdateChecker.offer(sampleApp(cask: "other/tap/sample", name: "other"))
+        AppState.shared.sortedApps = [app, other.appInfo]
+        defer { AppState.shared.sortedApps = [] }
+        for route in ["pin", "upgrade", "uninstall", "mixed"] {
+            let updater = UpdateManager()
+            updater.observePins()
+            updater.lastScanDate = Date()
+            updater.updatesBySource = [.homebrew: [offer], .sparkle: [sparkle, other], .appStore: [store]]
+            var launches = 0
+            updater.observeOtherSource = { _, _, _ in launches += 1 }
+            let gate = route == "mixed" ? "upgrade" : route
+            try hold(gate)
+            let task = Task {
+                switch route {
+                case "mixed": await updater.updateSelectedApps()
+                case "pin": try await manager.setPinned(true, for: cask)
+                case "upgrade": try await manager.upgradePackage(cask)
+                default:
+                    let request = manager.prepareUninstall(cask)!
+                    let task = manager.startUninstall(request) { try await NativeRemoval().zap($0) } completion: { _ in }
+                    await task!.value
+                }
+            }
+            try await waitForChild(gate)
+            expect(updater.detailDisabled(sparkle) && updater.detailDisabled(store) &&
+                   !updater.detailDisabled(other) && updater.totalUpdateCount == 1, "B2 only another tap available during \(route)")
+            await updater.updateApp(sparkle)
+            await updater.updateApp(store)
+            if route != "mixed" { await updater.updateSelectedApps() }
+            try files.removeItem(atPath: "gate-\(gate)-active")
+            try await task.value
+            expect(launches == 1, "B2 independent dispatch only during \(route), launches \(launches)")
+            if gate == "upgrade" || gate == "uninstall" {
+                await updater.updateApp(store)
+                expect(updater.updatesBySource[.sparkle] == [other] && updater.updatesBySource[.appStore]?.isEmpty == true &&
+                       updater.lastScanDate == nil && launches == 1, "B2 retire same installation after \(route)")
+            }
+            if gate == "upgrade" {
+                var newer = SparkleUpdateChecker.offer(app)
+                newer.availableVersion = "3"
+                await updater.publish(.sparkle, [newer])
+                expect(updater.totalUpdateCount == 1, "B2 fresh offer allowed after \(route)")
+            }
+            if route == "pin" { try files.removeItem(atPath: caskPin) }
+            try files.removeItem(atPath: "commands")
+            await manager.refreshSpecificPackages([cask])
+        }
+    }
+
+    static func checkProgressiveScan(expect: (Bool, String) -> Void) async throws {
+        let app = sampleApp(cask: "sample", auto: true)
+        AppState.shared.sortedApps = [app]
+        SparkleUpdateChecker.pause = true
+        defer { AppState.shared.sortedApps = []; SparkleUpdateChecker.pause = false }
+        for route in ["unpin", "failure first", "scan first"] {
+            let updater = UpdateManager()
+            updater.observePins()
+            let manager = HomebrewManager()
+            manager.brewVersion = "5.1.12"
+            if route == "unpin" { try pinSample() }
+            await manager.refreshSpecificPackages([cask])
+            let scan = Task { await updater.scanForUpdates(sources: [.homebrew, .sparkle]) }
+            for _ in 0..<400 {
+                if SparkleUpdateChecker.gate != nil && updater.updatesBySource[.homebrew] != nil { break }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            let gate = SparkleUpdateChecker.gate!
+            SparkleUpdateChecker.gate = nil
+            if route == "unpin" {
+                try await manager.setPinned(false, for: cask)
+                gate.resume(returning: [])
+                await scan.value
+                expect(updater.lastScanDate == nil && updater.updatesBySource[.current]?.isEmpty == true,
+                       "B3 invalidation survives scan, no false Current")
+                await updater.scanIfNeeded()
+                expect(updater.totalUpdateCount == 1 && updater.lastScanDate != nil, "B3 revisit discovers unpinned cask")
+            } else {
+                let live = updater.updatesBySource[.homebrew]!.first!
+                try hold("upgrade")
+                try Data().write(to: URL(fileURLWithPath: "reject-upgrade"))
+                let updating = Task { await updater.updateApp(live) }
+                try await waitForChild("upgrade")
+                if route == "failure first" {
+                    try files.removeItem(atPath: "gate-upgrade-active")
+                    await updating.value
+                }
+                gate.resume(returning: [SparkleUpdateChecker.offer(app)])
+                await scan.value
+                if route == "scan first" {
+                    expect(updater.updatesBySource[.homebrew]?.first?.status == .downloading, "B4 live row retained")
+                    try files.removeItem(atPath: "gate-upgrade-active")
+                    await updating.value
+                }
+                let failed = updater.updatesBySource[.homebrew]?.first
+                if let failed, case .failed = failed.status { expect(failed.id == live.id && !updater.detailDisabled(failed), "B4 retry \(route)") }
+                else { expect(false, "B4 missing failure \(route)") }
+                try files.removeItem(atPath: "reject-upgrade")
+            }
+            try files.removeItem(atPath: "commands")
+        }
+    }
+
+    static func checkRetryBoundary(expect: (Bool, String) -> Void) async throws {
+        let brew = HomebrewController.shared
+        let updater = UpdateManager()
+        updater.observePins()
+        let sparkle = SparkleUpdateChecker.offer(sampleApp(cask: "sample"))
+        for route in ["external unpin", "replaced keg"] {
+            if route == "external unpin" {
+                try files.createSymbolicLink(atPath: formulaPin, withDestinationPath: "../../../Cellar/sample/1")
+            }
+            try hold("shell")
+            let task = Task { try await brew.uninstallPackage(formula, ignoreDependencies: true, pinSupport: .typed) }
+            try await waitForChild("shell")
+            if route == "external unpin" {
+                try files.removeItem(atPath: formulaPin)
+            } else {
+                try files.moveItem(atPath: "Cellar/sample/1", toPath: "old-keg")
+                try files.createDirectory(atPath: "Cellar/sample/1", withIntermediateDirectories: false)
+            }
+            try files.removeItem(atPath: "gate-shell-active")
+            if case .success = await task.result { expect(false, "B5 unexpected formula success \(route)") }
+            expect(commands().isEmpty && !brew.isPinned(formula), "B5 no dispatch after formula \(route)")
+            if route == "replaced keg" {
+                try files.removeItem(atPath: "Cellar/sample/1")
+                try files.moveItem(atPath: "old-keg", toPath: "Cellar/sample/1")
+            }
+            for path in ["commands", formulaPin] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
+        }
+        for route in ["external unpin", "replacement", "new pin", "failure", "Stop", "restore replacement"] {
+            let removeOnly = route == "replacement" || route == "new pin"
+            let pauseShell = removeOnly || route == "external unpin"
+            if !removeOnly { try pinSample() }
+            let manager = HomebrewManager()
+            await manager.refreshSpecificPackages([cask])
+            let request = manager.prepareUninstall(cask)!
+            try hold(pauseShell ? "shell" : "uninstall")
+            var failure: Error?
+            let retry = manager.startUninstall(request) { id in
+                try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .typed) {
+                    manager.isCurrentUninstall(request)
+                }
+            } completion: { outcome in
+                if case .failure(let error) = outcome { failure = error }
+            }
+            if pauseShell {
+                try await waitForChild("shell")
+                if route == "replacement" { manager.removeInstalledPackage(cask) }
+                else if route == "new pin" { try pinSample() }
+                else { try files.removeItem(atPath: caskPin) }
+                try files.removeItem(atPath: "gate-shell-active")
+            } else {
+                try await waitForChild("uninstall")
+                expect(!brew.isPinned(cask) && HomebrewOperations.shared.temporaryPins[cask] != nil &&
+                       updater.detailDisabled(sparkle), "B5 protected through \(route)")
+                if route == "restore replacement" { try hold("shell") }
+                if route == "Stop" { brew.cancelOperation() }
+                try Data().write(to: URL(fileURLWithPath: "reject-uninstall"))
+                try files.removeItem(atPath: "gate-uninstall-active")
+                if route == "restore replacement" {
+                    try await waitForChild("shell")
+                    manager.removeInstalledPackage(cask)
+                    try files.removeItem(atPath: "gate-shell-active")
+                }
+            }
+            await retry!.value
+            if failure == nil { expect(false, "B5 unexpected success \(route)") }
+            if route == "restore replacement" {
+                expect(failure?.localizedDescription.contains("Pin version") == true, "B5 restoration warning reaches the caller")
+            }
+            let restored = route == "failure" || route == "Stop"
+            let expected = pauseShell ? "" : "unpin --cask vendor/apps/sample\nuninstall --cask vendor/apps/sample --ignore-dependencies\n" +
+                (restored ? "pin --cask vendor/apps/sample\n" : "")
+            expect(commands() == expected && brew.isPinned(cask) == (restored || route == "new pin") &&
+                   HomebrewOperations.shared.temporaryPins[cask] == nil, "B5 \(route) \(commands().debugDescription)")
+            for path in ["commands", "reject-uninstall", caskPin] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
         }
     }
 
@@ -753,6 +1017,10 @@ struct HomebrewPinTests {
         try await checkRemovedQueueEntry(expect: expect)
         try await checkScanOverlap(app, expect: expect)
         try await checkLaunchBoundary(offer, expect: expect)
+        try await checkMetadataSwap(offer, first, expect: expect)
+        try await checkSharedApp(offer, expect: expect)
+        try await checkProgressiveScan(expect: expect)
+        try await checkRetryBoundary(expect: expect)
         try Data().write(to: URL(fileURLWithPath: "hold-formula"))
         for route in ["stop only", "selected", "brew"] {
             console.log = ""

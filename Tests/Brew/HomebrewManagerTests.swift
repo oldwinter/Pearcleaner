@@ -506,7 +506,12 @@ enum FixtureError: LocalizedError {
     var stopNextUpgrade = false
     var checkGate: CheckedContinuation<Void, Never>?
 
-    func upgradePackage(_ id: HomebrewPackageID) async throws {
+    func installationNumber(_ id: HomebrewPackageID, allowMetadataGap: Bool = false) -> UInt64? {
+        installed[id] == nil ? nil : 1
+    }
+
+    func upgradePackage(_ id: HomebrewPackageID, beforeLaunch: @MainActor () throws -> Void = {}) async throws {
+        try beforeLaunch()
         guard !isPinned(id) else { throw FixtureError.pinned }
         attempts.append(id)
         if stopNextUpgrade {
