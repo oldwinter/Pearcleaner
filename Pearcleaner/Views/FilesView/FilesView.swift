@@ -7,6 +7,7 @@
 //
 
 import AlinFoundation
+import Combine
 import Foundation
 import SwiftUI
 
@@ -120,7 +121,7 @@ struct FilesView: View {
                 .background(GlassEffect(material: .hudWindow, blendingMode: .behindWindow))
             }
         )
-        .onChange(of: appState.appInfo.id) { _ in reviewTarget() }
+        .onReceive(reviewChanges) { reviewTarget(for: $0) }
         .onAppear {
             reviewTarget()
             if !warning {
@@ -213,7 +214,19 @@ struct FilesView: View {
     }
 
     private func reviewTarget() {
-        reviewedTarget = HomebrewController.shared.fileTarget(for: appState.appInfo)
+        reviewTarget(for: appState.appInfo)
+    }
+
+    // A refresh publishes empty and then the same ID in one render pass.
+    // Adoption can keep both ID and path. Ignore ordinary size/icon updates.
+    private var reviewChanges: AnyPublisher<AppInfo, Never> {
+        appState.$appInfo.removeDuplicates {
+            $0.id == $1.id && $0.path == $1.path && $0.cask == $1.cask
+        }.dropFirst().eraseToAnyPublisher()
+    }
+
+    private func reviewTarget(for app: AppInfo) {
+        reviewedTarget = app.appName.isEmpty && app.bundleIdentifier.isEmpty ? nil : HomebrewController.shared.fileTarget(for: app)
     }
 
     // Function to handle the uninstall action
@@ -226,12 +239,21 @@ struct FilesView: View {
         let app = appState.appInfo
         let selectedPath = app.path
         let reviewedItems = appState.selectedItems
-        let removesBundle = !HomebrewController.removalPaths(for: app).isDisjoint(with: reviewedItems.map(\.brewBundleURL))
+        let selectedBundles = HomebrewController.removalPaths(for: app).intersection(reviewedItems.map(\.brewBundleURL))
+        let removesBundle = !selectedBundles.isEmpty
+        let transfer = moveFilesToTrash
+        func sameSelection() -> Bool {
+            let current = appState.appInfo
+            return current.id == app.id && current.path == app.path && current.cask == app.cask &&
+                current.wrapped == app.wrapped && appState.selectedItems == reviewedItems
+        }
         func changed() {
             GlobalConsoleManager.shared.appendOutput("✗ \(app.appName) — " + String(localized: "The installation changed or could not be verified. Refresh before retrying.") + "\n",
                                                          source: CurrentPage.applications.title)
         }
-        let fileClaim = removesBundle ? reviewedTarget.map { HomebrewController.FileRemoval(target: $0) } : nil
+        let fileClaim = removesBundle ? reviewedTarget.map {
+            HomebrewController.FileRemoval(target: $0, selectedBundles: selectedBundles)
+        } : nil
         if removesBundle, fileClaim == nil || fileClaim?.target != HomebrewController.shared.fileTarget(for: app) {
             return changed()
         }
@@ -246,15 +268,22 @@ struct FilesView: View {
                     let selectedItemsArray = Array(appState.selectedItems)
                     var appWasRemoved = false
 
-                    guard appState.appInfo.id == app.id, appState.selectedItems == reviewedItems,
-                          fileClaim?.begin() != false else { return changed() }
+                    guard sameSelection(), fileClaim?.begin() != false else { return changed() }
                     defer { fileClaim?.finish() }
-                    guard fileClaim?.matches(app) != false else { return changed() }
+                    guard await fileClaim?.matches(app) != false, sameSelection() else { return changed() }
+
+                    // Record the result for this confirmation only. A successful
+                    // batch can still have skipped the selected application.
+                    var moved = false
+                    @MainActor func moveFilesToTrash(appState: AppState, at paths: [URL]) -> Bool {
+                        guard Set(paths) == reviewedItems else { return false }
+                        moved = transfer(appState, paths) && fileClaim?.moved != false
+                        return moved
+                    }
 
                     // Kill the app before proceeding
                     await killApp(appId: appState.appInfo.bundleIdentifier)
-                    guard appState.appInfo.id == app.id, appState.selectedItems == reviewedItems,
-                          fileClaim?.matches(app) != false else { return changed() }
+                    guard await fileClaim?.matches(app) != false, sameSelection() else { return changed() }
 
                     // Trash the files
                     let _ = moveFilesToTrash(appState: appState, at: selectedItemsArray)
@@ -262,6 +291,7 @@ struct FilesView: View {
                     // Always cleanup UI, regardless of whether files physically existed
                     updateOnMain {
                         // Remove selected items from app's file list
+                        guard moved else { return }
                         appState.appInfo.fileSize = appState.appInfo.fileSize.filter {
                             !selectedItemsArray.contains($0.key)
                         }
@@ -270,6 +300,10 @@ struct FilesView: View {
                         }
                         appState.selectedItems.removeAll()
                         updateSortedFiles()
+                    }
+                    guard moved else {
+                        appState.trashError = true
+                        return
                     }
 
                     // Determine if it's a full delete
@@ -339,7 +373,7 @@ struct FilesView: View {
         let currentAppPath = appState.appInfo.path
 
         // Check if the current app requires brew cleanup (Is brew cleanup enabled, was main app bundle removed or was main bundle in Trash)
-        if brew && (appWasRemoved || isInTrash), let selectedCask {
+        if brew && appWasRemoved && !isInTrash, let selectedCask {
             let caskName = selectedCask.id.fullName
             // Set flag to show progress indicator
             updateOnMain {
@@ -351,10 +385,14 @@ struct FilesView: View {
                 try await HomebrewUninstaller.shared.uninstallPackage(
                     name: caskName,
                     cask: true,
-                    zap: true, selected: selectedCask
+                    zap: false, selected: selectedCask
                 )
             } catch {
-                printOS("Homebrew cleanup failed for \(caskName): \(error.localizedDescription)")
+                let detail = homebrewErrorDetail(error)
+                GlobalConsoleManager.shared.appendOutput(
+                    "✗ Homebrew — \(caskName): \(detail)\n", source: CurrentPage.applications.title
+                )
+                printOS("Homebrew cleanup failed for \(caskName): \(detail)")
             }
 
             // Remove the CURRENT app from the queue (not necessarily the first)

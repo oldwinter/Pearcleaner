@@ -85,11 +85,19 @@ final class HomebrewOperations: ObservableObject {
         return HomebrewController.shared.installationRootNumber(id) == original.root
     }
 
-    func checkUpgrade(_ id: HomebrewPackageID, allowVersionChange: Bool = false) throws {
+    func checkUpgrade(_ id: HomebrewPackageID, allowVersionChange: Bool = false, allowAddedKeg: Bool = false) throws {
         guard let original = activeUpgrades[id], !upgrades.wasRemoved(id),
-              let current = HomebrewController.shared.installation(id),
-              original == current || (allowVersionChange && original.root == current.root) else {
+              let current = HomebrewController.shared.installation(id), current.root == original.root else {
             throw HomebrewInstallationChanged(id: id)
+        }
+        if !allowVersionChange && original != current {
+            // A link/postinstall failure can leave one new keg. Restore only
+            // if the tap and every original version directory are intact.
+            guard allowAddedKeg, !id.isCask, !original.versions.isEmpty,
+                  current.versions.count == original.versions.count + 1,
+                  original.versions.allSatisfy({ current.versions[$0.key] == $0.value }) else {
+                throw HomebrewInstallationChanged(id: id)
+            }
         }
         // Freeze the post-upgrade versions again before waiting to re-pin.
         activeUpgrades[id] = current
@@ -351,7 +359,8 @@ class HomebrewManager: ObservableObject {
         }
 
         do {
-            try operations.checkUpgrade(id, allowVersionChange: launched && upgradeError == nil)
+            try operations.checkUpgrade(id, allowVersionChange: launched && upgradeError == nil,
+                                        allowAddedKeg: launched && unpinStarted && upgradeError != nil)
         } catch {
             if unpinStarted {
                 throw PinRestoreError(id: id, upgradeError: upgradeError, pinError: error)
@@ -455,6 +464,7 @@ class HomebrewManager: ObservableObject {
         upgrades.removed(id)
         if id.isCask {
             installedCasks.removeAll { $0.id == id }
+            upgrades.linkedCasks = upgrades.linkedCasks.filter { $0.value != id }
         } else {
             installedFormulae.removeAll { $0.id == id }
         }

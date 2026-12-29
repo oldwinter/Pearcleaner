@@ -13,7 +13,7 @@ import Foundation
 class SparkleUpdateOperation: Operation, @unchecked Sendable {
     let app: UpdateableApp
     let includePreReleases: Bool
-    let canStart: @MainActor () -> Bool
+    let canStart: @MainActor () async -> Bool
     let progressCallback: (Double, UpdateStatus) -> Void
     let completionCallback: (Bool, Error?) -> Void
 
@@ -26,7 +26,7 @@ class SparkleUpdateOperation: Operation, @unchecked Sendable {
     init(
         app: UpdateableApp,
         includePreReleases: Bool,
-        canStart: @escaping @MainActor () -> Bool,
+        canStart: @escaping @MainActor () async -> Bool,
         progressCallback: @escaping (Double, UpdateStatus) -> Void,
         completionCallback: @escaping (Bool, Error?) -> Void
     ) {
@@ -49,8 +49,8 @@ class SparkleUpdateOperation: Operation, @unchecked Sendable {
         }
 
         // Sparkle must be initialized and started on the main thread
-        DispatchQueue.main.sync {
-            guard !isCancelled, canStart() else {
+        Task { @MainActor [self] in
+            guard !isCancelled, await canStart(), !isCancelled else {
                 completionCallback(false, CancellationError())
                 semaphore.signal()
                 return

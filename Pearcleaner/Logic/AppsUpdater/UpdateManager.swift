@@ -554,6 +554,7 @@ class UpdateManager: ObservableObject {
         for source in sourcesToScan {
             guard let rows = updatesBySource[source] else { continue }
             let remaining = rows.filter { row in
+                if isActive(row) && !row.canStartUpdate { return true }
                 guard !isPinned(row, casks: casks) else { return false }
                 return !retainedForWork.contains(row.id) || row.status != .idle || isActive(row)
             }
@@ -737,6 +738,9 @@ class UpdateManager: ObservableObject {
         // The same installation can also be returned by another update source.
         let casks = installedCasksByPath
         let live = updatesBySource[source, default: []].filter { app in
+            // Keep real progress until the callback. An idle Brew reservation
+            // is still skippable when the external pin predates dispatch.
+            if isActive(app) && !app.canStartUpdate { return true }
             guard !isPinned(app, casks: casks) else { return false }
             if case .failed = app.status { return true }
             return isActive(app)
@@ -888,6 +892,7 @@ class UpdateManager: ObservableObject {
         brewOperations.upgrades.appPaths[claim.lease] = nil
         if let target = claim.cask { brewOperations.upgrades.endCommand(target) }
         pendingBatch.remove(app.id)
+        if isPinned(app) { updatesBySource[app.source]?.removeAll { $0.id == app.id } }
     }
 
     private func retireOffers(for package: HomebrewPackageID) {
@@ -954,7 +959,7 @@ class UpdateManager: ObservableObject {
 
     // Run again when a Sparkle queue slot opens. A later retry may have
     // reused the same row, so only the original lease can retire the offer.
-    private func canLaunch(_ app: UpdateableApp, claim: AppClaim, pinnedByPath: Bool = false) -> Bool {
+    private func canLaunch(_ app: UpdateableApp, claim: AppClaim, pinnedByPath: Bool) -> Bool {
         guard appClaims[app.id]?.lease == claim.lease, updatesBySource[app.source]?.contains(app) == true else { return false }
         let brew = HomebrewController.shared
         if pinnedByPath || isPinned(app) || claim.cask.map(brew.isPinned) == true {
@@ -966,7 +971,7 @@ class UpdateManager: ObservableObject {
 
     private func canDispatchApp(_ app: UpdateableApp) async -> Bool {
         guard let claim = appClaims[app.id] else { return false }
-        let pinned = claim.cask == nil ? await HomebrewController.shared.hasPinnedBundle(app.appInfo.path.brewBundleURL) : false
+        let pinned = claim.cask == nil ? await HomebrewController.shared.hasPinnedBundle([app.appInfo.path.brewBundleURL]) : false
         return !Task.isCancelled && canLaunch(app, claim: claim, pinnedByPath: pinned)
     }
 
@@ -1142,7 +1147,9 @@ class UpdateManager: ObservableObject {
                 canStart: { [weak self] in
                     guard let self, let claim = self.appClaims[app.id], claim.lease == lease else { return false }
                     self.appClaims[app.id]?.started = true
-                    return self.canLaunch(app, claim: claim)
+                    // A previously unmanaged bundle can be adopted under
+                    // an unrelated token while waiting for a driver slot.
+                    return await self.canDispatchApp(app)
                 },
                 progressCallback: { [weak self] progress, status in
                     guard let self = self else { return }
@@ -1349,6 +1356,7 @@ class UpdateManager: ObservableObject {
                 }
                 brewOperations.upgrades.endAppUpdates(reservedHomebrew)
                 reservedHomebrew.removeAll()
+                removePinnedUpdates()
             }
         }
         for app in apps {

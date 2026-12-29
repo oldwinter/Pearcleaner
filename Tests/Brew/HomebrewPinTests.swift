@@ -51,6 +51,7 @@ func loadAppsAsync(folderPaths: [String], useStreaming: Bool) async { fatalError
 @MainActor enum VersionProbe {
     static var paused = false
     static var gate: CheckedContinuation<Void, Never>?
+    static var checked: [HomebrewPackageID] = []
     static var version = "2"
     static func result() async -> String {
         let answer = version
@@ -111,6 +112,7 @@ extension HomebrewController {
     }
 
     func getOutdatedPackagesHybrid(formulae: [InstalledPackage], casks: [InstalledPackage]) async -> [HomebrewOutdatedPackage] {
+        await MainActor.run { VersionProbe.checked += (formulae + casks).map(\.id) }
         let version = await VersionProbe.result()
         return (formulae + casks).map { HomebrewOutdatedPackage(id: $0.id, installedVersion: "1", availableVersion: version) }
     }
@@ -183,9 +185,9 @@ struct HomebrewPinTests {
         if files.fileExists(atPath: "interrupt-\(args[0])") { exit(25) }
     }
 
-    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false) -> AppInfo {
+    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false, id: UUID = UUID()) -> AppInfo {
         AppInfo(
-            id: UUID(), path: URL(fileURLWithPath: home + "/\(name).app"), bundleIdentifier: "invalid.example.\(name)",
+            id: id, path: URL(fileURLWithPath: home + "/\(name).app"), bundleIdentifier: "invalid.example.\(name)",
             appName: "Sample", appVersion: "1", appBuildNumber: nil, appIcon: nil, webApp: false, wrapped: wrapped,
             system: false, arch: .universal, cask: cask, steam: false, hasSparkle: true, isAppStore: false,
             adamID: nil, autoUpdates: auto, bundleSize: 0, lipoSavings: nil, fileSize: [:], fileIcon: [:],

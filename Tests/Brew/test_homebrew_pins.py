@@ -45,17 +45,24 @@ def updater_sources():
     if "private var fileReview: FileReview" in files:
         review += "    let filter = FileReviewFilter()\n    var sortedFiles: [URL] { Array(selectedItems) }\n"
         review += section(files, "    private var fileReview: FileReview", "    var body: some View")
-        action = action.replace("FileManager.default.fileExists(atPath: $0.path)", "self.remaining.contains($0)")
+    if ".onReceive(reviewChanges)" in files:
+        review += "    var observation: AnyCancellable?\n    func observeReview() { observation = reviewChanges.sink { [weak self] app in self?.reviewTarget(for: app) } }\n"
+    else:
+        # The original id-only SwiftUI hook sees no change within one render pass.
+        review += "    func observeReview() {}\n"
+    # Include the public zap argument and follow-up cleanup, excluding only
+    # the disabled manual backend. The command and cleanup run on the fixture.
+    native = section(removal, "    func uninstallPackage(name:", "            } else {\n                // Use manual uninstall method")
+    native += "            }\n" + section(removal, '            UpdaterDebugLogger.shared.log(.homebrew, "✓ Uninstalled', "    // MARK: - Brew Command Method")
     return (
         section(app, "struct AppInfo:", "    var totalSize:") + "}\n"
         + section(model, "enum UpdateSource:", "// Conform to FuzzySearchable")
-        + "@MainActor final class FilesDriver: FileCallbacks {\n" + review
+        + "@MainActor final class FilesDriver: FileCallbacks {\n    typealias AppState = FileCallbacks\n" + review
         + "    func review() { " + ("reviewTarget()" if review else "") + " }\n"
         + "    func click() { handleUninstallAction() }\n"
         + action.replace("onOk: {", "onOk: { [self] in").replace("HomebrewUninstaller.shared", "NativeRemoval.shared") + "}\n"
         + "struct NativeRemoval {\n    static let shared = NativeRemoval()\n"
-        + "    func uninstallPackage(name: String, cask: Bool, zap: Bool, selected: HomebrewInstallation?) async throws {\n"
-        + "        try await uninstallViaBrewCommand(name: name, cask: cask, selected: selected)\n    }\n"
+        + "    private let useBrewUninstallZap = true\n" + native
         + '    func zap(_ id: HomebrewPackageID) async throws { try await uninstallViaBrewCommand(name: id.fullName, cask: true) }\n'
         + '    func filesZap(_ selected: HomebrewInstallation) async throws { try await uninstallViaBrewCommand(name: selected.id.fullName, cask: true, selected: selected) }\n'
         + section(removal, "    private func uninstallViaBrewCommand", "    // MARK: - INSTALL_RECEIPT")

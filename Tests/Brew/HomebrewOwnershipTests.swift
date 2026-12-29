@@ -1,6 +1,7 @@
 // Added by oldwinter for isolated installation ownership and scan interleavings.
 // Compiled alongside HomebrewPinTests.swift. No system installer is linked.
 import Foundation
+import Combine
 
 @MainActor struct AppStoreUpdater {
     let owner: UpdateManager
@@ -26,7 +27,7 @@ extension SparkleUpdateOperation {
     init(appInfo: AppInfo, includePreReleases: Bool, cachedAppcastItem: SUAppcastItem?,
          progressCallback: @escaping (Double, UpdateStatus) -> Void,
          completionCallback: @escaping (Bool, Error?) -> Void) {
-        name = appInfo.cask!
+        name = appInfo.cask ?? appInfo.path.deletingPathExtension().lastPathComponent
         completion = completionCallback
     }
     func startUpdate() {
@@ -649,6 +650,33 @@ extension HomebrewPinTests {
                 try files.removeItem(atPath: path)
             }
         }
+        // A failed link after extraction can leave the entire original rack
+        // plus one new keg. Replacing even one old directory is different.
+        for replaced in [false, true] {
+            let manager = HomebrewManager()
+            manager.brewVersion = "5.1.12"
+            try files.createSymbolicLink(atPath: formulaPin, withDestinationPath: "../../../Cellar/sample/1")
+            await manager.refreshSpecificPackages([tapped])
+            for flag in ["gate-formula", "reject-upgrade"] { try Data().write(to: URL(fileURLWithPath: flag)) }
+            try hold("upgrade")
+            let task = Task { try await manager.upgradePackage(tapped, temporarilyUnpin: true) }
+            try await waitForChild("upgrade")
+            try files.createDirectory(atPath: new, withIntermediateDirectories: false)
+            try writeReceipt(new, tap: "vendor/apps")
+            if replaced {
+                try files.moveItem(atPath: "Cellar/sample/1", toPath: "old")
+                try files.copyItem(atPath: "old", toPath: "Cellar/sample/1")
+            }
+            try files.removeItem(atPath: "gate-upgrade-active")
+            if case .failure(let error) = await task.result {
+                expect(commands().hasSuffix("\npin --formula vendor/apps/sample\n") == !replaced &&
+                       brew.isPinned(tapped) == !replaced && error.localizedDescription.contains("Exit status 23") &&
+                       (error is HomebrewManager.PinRestoreError) == replaced, "BUG14 partial keg replaced \(replaced)")
+            } else { expect(false, "BUG14 lost upgrade failure") }
+            for path in ["old", new, "commands", "gate-formula", "reject-upgrade", formulaPin] where files.fileExists(atPath: path) {
+                try files.removeItem(atPath: path)
+            }
+        }
         try files.removeItem(atPath: receipt)
         try files.createDirectory(atPath: new, withIntermediateDirectories: false)
         try writeReceipt(new, tap: "homebrew/core")
@@ -656,14 +684,57 @@ extension HomebrewPinTests {
         let updater = UpdateManager()
         await manager.loadInstalledPackages()
         let app = sampleApp(cask: "sample")
+        VersionProbe.checked = []
         updater.updatesBySource[.homebrew] = await HomebrewUpdateChecker.checkForUpdates(apps: [app], includeFormulae: true)
+        expect(VersionProbe.checked.isEmpty && updater.updatesBySource[.homebrew]?.isEmpty == true,
+               "BUG7 skip unverifiable casks and mixed taps before version lookup")
         expect(manager.allPackages.count == 2 && manager.allPackages.allSatisfy { !manager.canUpgradeInBatch($0.id) } &&
                updater.totalUpdateCount == 0, "M3 unverifiable installations excluded from Update All")
         try files.removeItem(atPath: new)
         try writeReceipt("Cellar/sample/1", tap: "homebrew/core")
         try writeReceipt(meta, tap: "vendor/apps")
+        try await checkPinnedScan(expect)
         try await checkRetirement(expect)
         if failures > 0 { exit(1) }
+    }
+
+    static func checkPinnedScan(_ expect: (Bool, String) -> Void) async throws {
+        let app = sampleApp(cask: "sample")
+        AppState.shared.sortedApps = [app]
+        defer { AppState.shared.sortedApps = [] }
+        for stop in [false, true] {
+            let updater = UpdateManager()
+            let ids = stop ? [formula, cask] : [cask]
+            VersionProbe.checked = []
+            let offers = await HomebrewUpdateChecker.checkForUpdates(apps: [app], includeFormulae: true)
+            expect(Set(VersionProbe.checked) == [formula, cask], "BUG7 verified IDs reach version lookup")
+            updater.updatesBySource[.homebrew] = ids.map { id in offers.first { $0.homebrewPackageID == id }! }
+            if stop { try Data().write(to: URL(fileURLWithPath: "gate-formula")) }
+            else { try Data().write(to: URL(fileURLWithPath: "reject-upgrade")) }
+            try hold("upgrade")
+            let batch = Task { await updater.updateAll(source: .homebrew) }
+            try await waitForChild("upgrade")
+            try pinSample()
+            updater.removePinnedUpdates()
+            if stop {
+                expect(updater.updatesBySource[.homebrew]?.count == 2, "BUG6 keep pinned peer while reserved")
+                HomebrewController.shared.cancelOperation()
+            } else {
+                await updater.scanForUpdates()
+                expect(updater.updatesBySource[.homebrew]?.map(\.status) == [.downloading], "BUG5 keep active pinned row during scan")
+                GlobalConsoleManager.shared.log = ""
+            }
+            try files.removeItem(atPath: "gate-upgrade-active")
+            await batch.value
+            let rows = updater.updatesBySource[.homebrew] ?? []
+            expect((stop || GlobalConsoleManager.shared.log.contains("Exit status 23")) &&
+                   rows.compactMap(\.homebrewPackageID) == (stop ? [formula] : []) &&
+                   commands() == (stop ? "upgrade --formula sample\n" : "upgrade --cask vendor/apps/sample\n"),
+                   "BUG5/6 retire after release Stop \(stop)")
+            for path in [caskPin, "commands", "gate-formula", "reject-upgrade"] where files.fileExists(atPath: path) {
+                try files.removeItem(atPath: path)
+            }
+        }
     }
 
     static func checkRetirement(_ expect: (Bool, String) -> Void) async throws {
@@ -739,21 +810,37 @@ extension HomebrewPinTests {
         try files.removeItem(atPath: "gate-uninstall-active")
         try await zap.value
         expect(updater.lastScanDate == nil && updater.updatesBySource[.sparkle]?.isEmpty == true, "M2 notify before release")
+        let peer = HomebrewPackageID(name: "other/tap/sample", isCask: true)
+        let other = copy.path.brewBundleURL
+        manager.upgrades.linkedCasks[other] = peer
+        manager.removeInstalledPackage(cask)
+        expect(manager.upgrades.linkedCasks == [other: peer] && !manager.upgrades.linkedTokens.contains(cask.fullName) &&
+               manager.upgrades.linkedTokens.contains(peer.fullName), "BUG2 forget only removed installation")
+        try pinSample()
+        updater.updatesBySource[.sparkle] = [stale]
+        updater.removePinnedUpdates()
+        expect(updater.updatesBySource[.sparkle]?.count == 1, "BUG2 unrelated replacement path independent")
     }
 }
 
-// No SwiftUI, real app, file mover, preferences, or installed tools.
+// Only empty fixture directories are renamed. No system Trash, app or installer.
+extension HomebrewController {
+    func runCleanup() async throws {
+        try (await HomebrewPinTests.commands() + "cleanup\n").write(toFile: "commands", atomically: true, encoding: .utf8)
+    }
+}
 @MainActor class FileCallbacks {
     enum Page { case applications, files }
     enum DeleteType { case fullDelete, semiDelete }
     enum Style { case warning }
     var currentPage = Page.applications, currentView = Page.files
     var appState: FileCallbacks { self }
-    var remaining: Set<URL>
+    var onMove: (([URL]) -> Bool)?
+    var removed = false
     var trashError = false
     var isBrewCleanupInProgress = false
     var externalPaths: [URL] = []
-    var appInfo: AppInfo
+    @Published var appInfo: AppInfo
     var selectedItems: Set<URL>
     var brew = true, confirmAlert = true
     var events: [String] = []
@@ -763,9 +850,8 @@ extension HomebrewPinTests {
     var finished = false
     init(_ app: AppInfo, _ path: URL) {
         appInfo = app
-        appInfo.fileSize[path] = 1
         selectedItems = [path]
-        remaining = [path]
+        appInfo.fileSize[path] = 1
     }
     func showCustomAlert(enabled: Bool, title: String, message: String, style: Style, onOk: @escaping () -> Void) {
         confirm = onOk
@@ -775,10 +861,14 @@ extension HomebrewPinTests {
     func killApp(appId: String) async { events.append("stop"); onStop?() }
     func moveFilesToTrash(appState: FileCallbacks, at items: [URL]) -> Bool {
         events.append("move")
-        remaining.subtract(items)
+        if let onMove { return onMove(items) }
+        for item in items where item.pathExtension == "app" {
+            precondition(item.path == home + "/Editor.app")
+            try! FileManager.default.moveItem(atPath: item.path, toPath: home + "/moved")
+        }
         return true
     }
-    func removeApp(appState: FileCallbacks, withPath: URL) async {}
+    func removeApp(appState: FileCallbacks, withPath: URL) async { removed = true }
     func processRemainingApps(appWasRemoved: Bool) async { finished = true }
 }
 
@@ -828,12 +918,13 @@ extension HomebrewPinTests {
             }
             view.confirm?()
             let valid = ["verified", "wrapped", "copy", "ordinary", "independent"].contains(route)
-            let zap = route == "verified" || route == "wrapped"
+            // Intentional change: reviewed files authorize a plain sync only.
+            let sync = route == "verified" || route == "wrapped"
             await view.task?.value
             if view.events.contains("move") { try await waitUntil { view.finished } }
             let expected = valid ? ["stop", "move"] : route == "before move" ? ["stop"] : []
-            let ok = view.events == expected && (!zap || occupied) &&
-                commands() == (zap ? "uninstall --cask --zap --force vendor/apps/sample\n" : "")
+            let ok = view.events == expected && (!sync || occupied) &&
+                commands() == (sync ? "uninstall --cask vendor/apps/sample\n" : "")
             print(ok ? "PASS" : "FAIL", "Files", route, view.events, commands().debugDescription)
             if !ok { failures += 1 }
             if let op = UpdateQueue.shared.pending {
@@ -842,12 +933,13 @@ extension HomebrewPinTests {
                 try await waitUntil { !updater.detailDisabled(offer) }
             }
             if files.fileExists(atPath: "saved") { try files.moveItem(atPath: "saved", toPath: receipt) }
-            for item in ["commands", "old", folder, caskPin] where files.fileExists(atPath: item) {
+            for item in ["commands", "old", "moved", folder, caskPin] where files.fileExists(atPath: item) {
                 try files.removeItem(atPath: item)
             }
             try files.removeItem(atPath: link)
             precondition(!HomebrewOperations.shared.upgrades.isBusy(cask) && brew.installation(cask) != nil)
         }
+        failures += try await checkFileSync()
         if failures != 0 { exit(1) }
     }
 }
@@ -899,6 +991,195 @@ extension HomebrewPinTests {
             if !ok { failures += 1 }
             if mode == "new pin" { try files.removeItem(atPath: marker) }
         }
+        // No token, Browse snapshot or matching filename. Adopt only after
+        // all three driver slots are occupied and the fourth app is queued.
+        let unknown = names.map { sampleApp(cask: nil, name: "New " + $0) }
+        AppState.shared.sortedApps = unknown
+        let link = "Caskroom/sample/1,42/Chosen.app"
+        for samePath in [false, true] {
+            Driver.started = []
+            let updater = UpdateManager()
+            updater.updatesBySource[.sparkle] = unknown.map { SparkleUpdateChecker.offer($0) }
+            await updater.updateSelectedApps()
+            try await waitUntil { Driver.running.count == 3 }
+            let tail = unknown.first { !Driver.started.contains($0.path.deletingPathExtension().lastPathComponent) }!
+            let path = samePath ? tail.path : tail.path.deletingLastPathComponent().appendingPathComponent("Other").appendingPathComponent(tail.path.lastPathComponent)
+            try files.createSymbolicLink(atPath: link, withDestinationPath: path.path)
+            try pinSample()
+            Driver.running.removeValue(forKey: Driver.started.first!)!(false, CancellationError())
+            try await waitUntil { Driver.started.count == 4 || !state.upgrades.claims([tail.path.brewBundleURL]) }
+            for callback in Driver.running.values { callback(false, CancellationError()) }
+            Driver.running = [:]
+            try await waitUntil { state.upgrades.appPaths.isEmpty && !updater.isUpdatingAll }
+            let ok = Driver.started.count == (samePath ? 3 : 4) && updater.totalUpdateCount == (samePath ? 3 : 4)
+            print(ok ? "PASS" : "FAIL", "BUG1 queue late adoption same path", samePath, Driver.started)
+            if !ok { failures += 1 }
+            for file in [link, caskPin] { try files.removeItem(atPath: file) }
+        }
         if failures != 0 { exit(1) }
+    }
+}
+
+extension HomebrewPinTests {
+    static func checkFileSync() async throws -> Int {
+        var failures = 0
+        func check(_ ok: Bool, _ name: String) {
+            print(ok ? "PASS" : "FAIL", "File sync", name, commands().debugDescription)
+            if !ok { failures += 1 }
+        }
+        let link = "Caskroom/sample/1,42/Editor.app"
+        let bundle = home + "/Editor.app"
+        let data = URL(fileURLWithPath: home + "/unchecked.plist")
+        try Data("untouched".utf8).write(to: data)
+        let manager = HomebrewManager()
+        for route in ["unchecked", "no token", "failed", "silent skip", "failed after move", "reinstalled",
+                      "new during shell", "pin during shell", "other bundle", "other link", "reject", "private tmp",
+                      "uninstall hook", "zap stanza", "cleanup off"] {
+            try files.createDirectory(atPath: bundle, withIntermediateDirectories: false)
+            if route == "uninstall hook" || route == "zap stanza" {
+                let key = route == "uninstall hook" ? "uninstall" : "zap"
+                let receipt = #"{"tap":"vendor/apps","uninstall_artifacts":[{"app":["Editor.app"]},{"\#(key)":[{"delete":"unchecked.plist"}]}]}"#
+                try Data(receipt.utf8).write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json"))
+            } else { try writeReceipt("Caskroom/sample/.metadata", tap: "vendor/apps") }
+            let destination = route == "private tmp" ? "/private" + bundle : bundle
+            try files.createSymbolicLink(atPath: link, withDestinationPath: destination)
+            let extra = "Caskroom/sample/1,42/Another.app"
+            if route == "other bundle" {
+                try files.createSymbolicLink(atPath: extra, withDestinationPath: home + "/Another.app")
+            }
+            if route == "reject" { try Data().write(to: URL(fileURLWithPath: "reject-uninstall")) }
+            await manager.refreshSpecificPackages([cask])
+            let app = sampleApp(cask: route == "no token" ? nil : "sample", name: "Editor")
+            let view = FilesDriver(app, app.path)
+            view.brew = route != "cleanup off"
+            view.appInfo.fileSize[data] = 9 // Explicitly unchecked
+            view.onMove = { items in
+                precondition(items == [app.path])
+                if route == "failed" || route == "silent skip" { return route != "failed" }
+                try! files.moveItem(atPath: bundle, toPath: home + "/moved")
+                if route == "reinstalled" { try! files.createDirectory(atPath: bundle, withIntermediateDirectories: false) }
+                if route == "other link" {
+                    try! files.removeItem(atPath: link)
+                    try! files.createSymbolicLink(atPath: link, withDestinationPath: home + "/Elsewhere/Editor.app")
+                }
+                return route != "failed after move"
+            }
+            GlobalConsoleManager.shared.log = ""
+            view.review()
+            view.click()
+            let shell = route.hasSuffix("during shell")
+            if shell { try hold("shell") }
+            view.confirm?()
+            if shell {
+                try await waitForChild("shell")
+                if route == "pin during shell" { try pinSample() }
+                else { try files.createDirectory(atPath: bundle, withIntermediateDirectories: false) }
+                try files.removeItem(atPath: "gate-shell-active")
+            }
+            await view.task?.value
+            let dispatch = ["unchecked", "no token", "private tmp", "reject", "zap stanza"].contains(route)
+            let failedMove = ["failed", "silent skip", "failed after move", "reinstalled"].contains(route)
+            let detail = GlobalConsoleManager.shared.log
+            let ok = commands() == (dispatch ? "uninstall --cask vendor/apps/sample\n" : "") &&
+                (!failedMove || (view.trashError && !view.removed)) &&
+                (!dispatch || view.removed) &&
+                (!["other bundle", "uninstall hook"].contains(route) || detail.contains("✗ Homebrew")) &&
+                (route != "reject" || detail.contains("Exit status 23")) &&
+                (try? String(contentsOf: data)) == "untouched" && !manager.upgrades.isBusy(cask)
+            check(ok, route)
+            for path in [link, extra, caskPin] where (try? files.destinationOfSymbolicLink(atPath: path)) != nil {
+                try files.removeItem(atPath: path)
+            }
+            for path in [bundle, "moved", "commands", "reject-uninstall"] where files.fileExists(atPath: path) {
+                try files.removeItem(atPath: path)
+            }
+        }
+        // Prove identity across actual dangling links under both Darwin aliases.
+        for base in [home, "/var/tmp/pear-pins-" + UUID().uuidString] {
+            let temporary = base != home
+            if temporary { try files.createDirectory(atPath: base, withIntermediateDirectories: false) }
+            defer { if temporary { try? files.removeItem(atPath: base) } }
+            let name = base + "/Files One.app"
+            try files.createDirectory(atPath: name, withIntermediateDirectories: false)
+            try files.createSymbolicLink(atPath: link, withDestinationPath: "/private" + name)
+            let brew = HomebrewController.shared
+            let before = brew.caskBundlePaths(cask)
+            try files.moveItem(atPath: name, toPath: base + "/moved.app")
+            let after = brew.caskBundlePaths(cask)
+            check(before == [URL(fileURLWithPath: name, isDirectory: true)] && before == after &&
+                  !after.contains(URL(fileURLWithPath: base + "/Elsewhere/Files One.app").brewBundleURL),
+                  temporary ? "var alias" : "tmp alias")
+            try files.removeItem(atPath: link)
+            try files.removeItem(atPath: base + "/moved.app")
+        }
+        let loose = sampleApp(cask: nil, name: "Editor", wrapped: true)
+        check(HomebrewController.removalPaths(for: loose) == [loose.path.brewBundleURL], "BUG10 no parent for outer app")
+        for route in ["late pin", "pin on stop", "different path", "adopt", "refresh", "adopt after click", "old confirmation"] {
+            HomebrewOperations.shared.upgrades.linkedCasks = [:]
+            try files.createDirectory(atPath: bundle, withIntermediateDirectories: false)
+            let app = sampleApp(cask: route == "refresh" || route == "old confirmation" ? "sample" : nil, name: "Editor")
+            let target = route == "different path" ? home + "/Elsewhere/Editor.app" : bundle
+            try files.createSymbolicLink(atPath: link, withDestinationPath: target)
+            let view = FilesDriver(app, app.path)
+            view.review()
+            view.observeReview()
+            let stale = route == "old confirmation" || route == "adopt after click"
+            if stale { view.click() }
+            if route == "adopt" || route == "adopt after click" {
+                view.appInfo = sampleApp(cask: "sample", name: "Editor", id: app.id)
+                view.appInfo.fileSize[app.path] = 1
+            } else if route == "refresh" || route == "old confirmation" {
+                try files.moveItem(atPath: bundle, toPath: "before")
+                try files.createDirectory(atPath: bundle, withIntermediateDirectories: false)
+                let original = view.appInfo
+                view.appInfo = sampleApp(cask: nil, name: "Empty")
+                view.appInfo = original
+            }
+            if !stale { view.click() }
+            if route == "late pin" || route == "different path" { try pinSample() }
+            if route == "pin on stop" { view.onStop = { try! pinSample() } }
+            view.confirm?()
+            await view.task?.value
+            let sync = ["refresh", "adopt"].contains(route)
+            let expectMove = sync || route == "different path"
+            let expected = expectMove ? ["stop", "move"] : route == "pin on stop" ? ["stop"] : []
+            check(view.events == expected && commands() == (sync ? "uninstall --cask vendor/apps/sample\n" : "") &&
+                  HomebrewOperations.shared.upgrades.appPaths.isEmpty, "BUG8/9 " + route)
+            try files.removeItem(atPath: link)
+            for path in ["before", "moved", bundle, "commands", caskPin] where files.fileExists(atPath: path) {
+                try files.removeItem(atPath: path)
+            }
+        }
+        for source in [UpdateSource.sparkle, .appStore] {
+            let updater = UpdateManager()
+            let app = sampleApp(cask: "sample")
+            let offer = SparkleUpdateChecker.offer(app, source: source)
+            updater.updatesBySource[source] = [offer]
+            UpdateQueue.shared.pause = true
+            updater.pauseStore = true
+            let task = Task { await updater.updateApp(offer) }
+            try await waitUntil { updater.storeGate != nil || UpdateQueue.shared.pending != nil }
+            try pinSample()
+            await updater.publish(source, [])
+            check(updater.updatesBySource[source]?.map(\.status) == [.downloading], "BUG5 active \(source)")
+            updater.storeGate?.resume()
+            if let op = UpdateQueue.shared.pending {
+                op.complete(false, CancellationError())
+                UpdateQueue.shared.pending = nil
+            }
+            UpdateQueue.shared.pause = false
+            await task.value
+            try await waitUntil { HomebrewOperations.shared.upgrades.appPaths.isEmpty }
+            check(updater.updatesBySource[source]?.isEmpty == true, "BUG5 released \(source)")
+            try files.removeItem(atPath: caskPin)
+        }
+        // Explicit Browse removal keeps its original flags and pin guard.
+        try pinSample()
+        try? await NativeRemoval().zap(cask)
+        check(commands().isEmpty && HomebrewController.shared.isPinned(cask), "explicit zap pinned")
+        try files.removeItem(atPath: caskPin)
+        try await NativeRemoval().zap(cask)
+        check(commands() == "uninstall --cask --zap --force vendor/apps/sample\n", "explicit zap")
+        return failures
     }
 }

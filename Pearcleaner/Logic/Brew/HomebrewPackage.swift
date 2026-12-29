@@ -473,9 +473,15 @@ struct HomebrewUninstallRequest {
 }
 
 extension URL {
-    // A bundle moved to Trash leaves a dangling Caskroom link. Never
-    // infer a trailing slash by testing whether its target still exists.
-    var brewBundleURL: URL { URL(fileURLWithPath: standardizedFileURL.path, isDirectory: true) }
+    // Standardize dot segments lexically. Foundation's standardizedFileURL
+    // can switch back to /private after the last component disappears.
+    var brewBundleURL: URL {
+        var path = absoluteURL.standardized.path
+        if path.hasPrefix("/private/tmp/") || path.hasPrefix("/private/var/") {
+            path.removeFirst("/private".count)
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
 }
 
 struct HomebrewUpgradeState {

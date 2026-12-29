@@ -86,6 +86,11 @@ class HomebrewUpdateChecker {
             installations[package.id] = HomebrewController.shared.installation(package.id)
         }
 
+        // A missing or inconsistent tap receipt must not turn a third-party
+        // install into a core lookup or an offer we cannot safely dispatch.
+        installedCasks.removeAll { installations[$0.id] == nil }
+        installedFormulae.removeAll { installations[$0.id] == nil }
+
         // Step 2: Check outdated using FAST hybrid API approach (~650ms)
         // Much faster than `brew outdated` command (~2.3s) - uses parallel API calls + .rb fallback for taps
         await GlobalConsoleManager.shared.appendOutput("Checking outdated packages (scanning \(installedCasks.count) casks", source: CurrentPage.updater.title)
@@ -98,7 +103,7 @@ class HomebrewUpdateChecker {
         let outdatedPackages = await HomebrewController.shared.getOutdatedPackagesHybrid(
             formulae: installedFormulae,
             casks: installedCasks
-        ).filter { !HomebrewController.shared.isPinned($0.id) }
+        ).filter { installations[$0.id] != nil && !HomebrewController.shared.isPinned($0.id) }
 
         guard !outdatedPackages.isEmpty else {
             await GlobalConsoleManager.shared.appendOutput("No updates found for the unpinned Homebrew packages checked\n", source: CurrentPage.updater.title)
