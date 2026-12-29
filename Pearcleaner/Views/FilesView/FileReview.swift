@@ -1,4 +1,4 @@
-// Added by oldwinter for the unofficial maintenance fork, including review and cleanup ownership.
+// Added by oldwinter for the unofficial maintenance fork, including recheck selection and cleanup ownership.
 
 import Foundation
 
@@ -28,10 +28,22 @@ struct OrphanScan {
     let id = UUID()
     private(set) var isRunning: Bool
     let revision: UUID?
+    var waiting: Set<URL>
 
-    init(isRunning: Bool, revision: UUID? = nil) {
+    init(isRunning: Bool, revision: UUID? = nil, waiting: Set<URL> = []) {
         self.isRunning = isRunning
         self.revision = revision
+        self.waiting = waiting
+    }
+
+    // A prior choice is not a checked row until its batch arrives. Consume
+    // each choice once so later batches respect a manual uncheck.
+    mutating func reconcile(_ checked: inout Set<URL>, sizes: [URL: Int64], restoring: Bool) {
+        checked.formIntersection(sizes.keys)
+        guard restoring, !waiting.isEmpty else { return }
+        let returned = waiting.filter { sizes[$0] != nil }
+        waiting.subtract(returned)
+        checked.formUnion(returned)
     }
 
     mutating func finish(_ request: UUID) -> Bool {

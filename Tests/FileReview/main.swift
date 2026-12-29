@@ -1,4 +1,4 @@
-// Added by oldwinter for the unofficial maintenance fork, including late scan and cleanup callbacks.
+// Added by oldwinter for the unofficial maintenance fork, including interrupted rechecks and cleanup callbacks.
 import Foundation
 
 let home = "/Users/Fixture"
@@ -194,6 +194,33 @@ precondition(staleRows == [cache, log])
 let retained = Set([cache, shared]).subtracting(staleRows)
 exclusions.finish(exclusions.revision)
 precondition(!exclusions.pending && review(retained).reviewedSelection == [shared])
+
+// Unverified choices must not affect counts, copy or actions on returned rows.
+var recheck = OrphanScan(isRunning: true, waiting: [cache, log])
+var checked = Set<URL>()
+recheck.reconcile(&checked, sizes: [:], restoring: true)
+precondition(checked.isEmpty && recheck.waiting == [cache, log])
+checked.insert(shared)
+let partial = [shared: Int64(4)]
+recheck.reconcile(&checked, sizes: partial, restoring: true)
+let visible = FileReview(files: [shared], sizes: partial, selected: checked, filter: .init())
+precondition(visible.hiddenCount == 0 && visible.reviewedSelection == [shared])
+precondition(visible.selectedPaths(home: home) == shared.path && visible.selectedBytes == 4)
+let hidden = FileReview(files: [shared], sizes: partial, selected: checked, filter: .init(search: "Caches"))
+precondition(hidden.hiddenCount == 1 && hidden.reviewedSelection == nil)
+
+// A late batch while idle cannot restore anything. A fresh recheck may
+// restore unrelated choices, but each URL is consumed on its first return.
+var interrupted = OrphanScan(isRunning: false, waiting: recheck.waiting)
+interrupted.reconcile(&checked, sizes: sizes, restoring: false)
+precondition(checked == [shared] && interrupted.waiting == [cache, log])
+recheck.reconcile(&checked, sizes: [cache: 0, shared: 4], restoring: true)
+precondition(checked == [cache, shared] && recheck.waiting == [log])
+checked.remove(cache)
+recheck.reconcile(&checked, sizes: sizes, restoring: true)
+precondition(checked == [shared, log] && recheck.waiting.isEmpty)
+recheck.reconcile(&checked, sizes: partial, restoring: false)
+precondition(checked == [shared])
 
 // Only the active sync may advance a queue or clear its progress, regardless
 // of command outcome. A drop at the old path is a new request.
