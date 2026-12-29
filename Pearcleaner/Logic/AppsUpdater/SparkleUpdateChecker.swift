@@ -16,8 +16,9 @@ extension Version {
     /// build as a marketing version. Read both fields from the same plist.
     init?(sparkleBundle bundle: Bundle) {
         guard let info = CFBundleCopyInfoDictionaryForURL(bundle.bundleURL as CFURL) as? [String: Any],
-              let build = (info["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !build.isEmpty else { return nil }
+              let build = info["CFBundleVersion"] as? String,
+              !build.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        // Sparkle uses the original host build for comparison and delta lookup.
         self.init(versionNumber: info["CFBundleShortVersionString"] as? String, buildNumber: build)
     }
 }
@@ -28,6 +29,7 @@ extension SUAppcastItem {
     func upgradeVersion(from installed: Version) -> Version? {
         let display = displayVersionString.trimmingCharacters(in: .whitespacesAndNewlines)
         let build = versionString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !build.isEmpty else { return nil }
         let buildOnly = (installed.versionNumber ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if buildOnly && !display.isEmpty && display != build { return nil }
 

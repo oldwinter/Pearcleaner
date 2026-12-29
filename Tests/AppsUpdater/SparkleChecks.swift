@@ -32,9 +32,15 @@ struct SUUpdatePermissionResponse {
 struct SPUDownloadData {}
 struct SUStandardVersionComparator {
     static let `default` = Self()
-    // The tested builds differ in their numeric components, even with suffixes.
     func compareVersion(_ lhs: String, toVersion rhs: String) -> ComparisonResult {
-        lhs.compare(rhs, options: .numeric)
+        // Replay the Sparkle 2.8.0 results for these boundary cases. Numeric
+        // string ordering alone would reject blank builds before our guard.
+        switch (lhs, rhs) {
+        case ("   ", "0"), ("", "r100"), ("   ", "r100"), ("110", "r100"), ("100 ", "100"):
+            return .orderedDescending
+        default:
+            return lhs.compare(rhs, options: .numeric)
+        }
     }
 }
 struct SPUUserUpdateState {}
@@ -272,7 +278,7 @@ struct SparkleChecks {
         // Keep the inventory's empty release separate from the SDK's display
         // fallback. Exercise both callbacks even if the checker rejects the item.
         func checkVersion(_ short: String?, _ build: String?, _ item: SUAppcastItem, install: Bool,
-                          inventory: AppInfo? = nil, _ label: String) throws {
+                          inventory: AppInfo? = nil, competing: [SUAppcastItem] = [], _ label: String) throws {
             try writeInstalled(short, build)
             #if HAS_BUNDLE_VERSION
             let info = try PropertyListDecoder().decode([String: String].self, from: Data(contentsOf: plist))
@@ -289,7 +295,7 @@ struct SparkleChecks {
             #endif
             var offer: UpdateableApp?
             let operation = checker(app) { offer = $0 }
-            let choice = operation.bestValidUpdate(in: SUAppcast(items: [item]), for: updater)
+            let choice = operation.bestValidUpdate(in: SUAppcast(items: competing + [item]), for: updater)
             check(choice === (install ? item : empty), "\(label) selection")
             if choice === item {
                 operation.showUpdateFound(with: item, state: SPUUserUpdateState()) { _ in }
@@ -326,6 +332,20 @@ struct SparkleChecks {
         for build: String? in [nil, "", " \t\n"] {
             try checkVersion("1.0", build, major, install: false, "unavailable build \(String(describing: build))")
         }
+        for (installed, remote) in [("0", "   "), ("r100", ""), ("r100", "   ")] {
+            let blank = SUAppcastItem("2.0", remote)
+            blank.fileURL = major.fileURL
+            let label = "blank remote build \(remote.debugDescription) over \(installed)"
+            try checkVersion("1.0", installed, blank, install: false, label)
+            try checkVersion("1.0", installed, minor, install: true, competing: [blank], "\(label) fallback")
+        }
+        let trailing = SUAppcastItem("1.1", "100 ")
+        trailing.fileURL = minor.fileURL
+        try checkVersion("1.0", "100", trailing, install: true, "raw remote build")
+        try checkVersion("1.0", "100 ", trailing, install: false, "unchanged raw build")
+        try checkVersion("1.0", "100 ", SUAppcastItem("1.0.5", "105"), install: true,
+                         competing: [trailing], "unchanged raw build must not mask 105")
+        check(Version(sparkleBundle: bundle)?.buildNumber == "100 ", "preserve the on-disk build")
         try checkVersion("2.0", "200", minor, install: false, inventory: sample, "stale lower inventory")
         let ahead = AppInfo(path: path, appVersion: "2.0", appBuildNumber: "200")
         try checkVersion("1.0", "100", minor, install: true, inventory: ahead, "stale higher inventory")
@@ -418,6 +438,13 @@ struct SparkleChecks {
         legacyRelease.deltaUpdates = ["100": legacyDelta]
         checkDownload(legacyRelease, legacyDelta, install: true, "legacy enclosure delta")
         checkDownload(legacyRelease, deltaItem(nil, from: "99"), "same URL but different delta source")
+        try writeInstalled("1.0", "100 ")
+        let spacedDelta = deltaItem(nil, from: "100 ")
+        let spacedRelease = SUAppcastItem("2.0", "200")
+        spacedRelease.deltaUpdates = ["100": legacyDelta, "100 ": spacedDelta]
+        checkDownload(spacedRelease, spacedDelta, install: true, "delta for exact on-disk build")
+        checkDownload(spacedRelease, legacyDelta, "delta for trimmed build")
+        try writeInstalled("1.0", "100")
         let wrongDownload = deltaItem(nil)
         wrongDownload.fileURL = URL(string: "https://example.invalid/other.delta")
         checkDownload(legacyRelease, wrongDownload, "wrong delta download")
