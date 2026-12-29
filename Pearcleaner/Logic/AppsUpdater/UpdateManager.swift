@@ -492,11 +492,12 @@ class UpdateManager: ObservableObject {
 
         // Launch concurrent scans with progressive updates
         var retainedForWork = Set<UUID>()
-        await withTaskGroup(of: (UpdateSource, [UpdateableApp]).self) { group in
+        var checkedCasks = Set<String>()
+        await withTaskGroup(of: (UpdateSource, [UpdateableApp], Set<String>).self) { group in
             if sourcesToScan.contains(.homebrew) {
                 group.addTask {
-                    let results = await HomebrewUpdateChecker.checkForUpdates(apps: visibleApps, includeFormulae: false, showAutoUpdatesInHomebrew: self.showAutoUpdatesInHomebrew)
-                    return (.homebrew, results)
+                    let results = await HomebrewUpdateChecker.scan(apps: visibleApps, includeFormulae: false, showAutoUpdatesInHomebrew: self.showAutoUpdatesInHomebrew)
+                    return (.homebrew, results.updates, results.checkedCasks)
                 }
             }
 
@@ -505,7 +506,7 @@ class UpdateManager: ObservableObject {
                     // Use pre-categorized flag (instant check vs expensive receipt verification)
                     let appStoreApps = visibleApps.filter { $0.isAppStore }
                     let results = await AppStoreUpdateChecker.checkForUpdates(apps: appStoreApps)
-                    return (.appStore, results)
+                    return (.appStore, results, [])
                 }
             }
 
@@ -517,12 +518,13 @@ class UpdateManager: ObservableObject {
                     let sparkleApps = visibleApps.filter { $0.hasSparkle }
 
                     let results = await SparkleUpdateChecker.checkForUpdates(apps: sparkleApps, includePreReleases: self.includeSparklePreReleases)
-                    return (.sparkle, results)
+                    return (.sparkle, results, [])
                 }
             }
 
             // Process results as they complete
-            for await (source, apps) in group {
+            for await (source, apps, checked) in group {
+                if source == .homebrew { checkedCasks = checked }
                 // Check for cancellation between source results
                 if Task.isCancelled {
                     // Still process results with empty arrays to trigger cleanup
@@ -627,6 +629,7 @@ class UpdateManager: ObservableObject {
             !app.webApp &&
             // Must be supported (App Store, Homebrew, or Sparkle)
             (app.isAppStore || app.cask != nil || app.hasSparkle) &&
+            (app.cask.map(checkedCasks.contains) ?? true) &&
             // But doesn't have an update available in any of the update sources
             !updatesBySource.values.flatMap { $0 }.contains(where: { $0.appInfo.path == app.path })
         }.map { app in
@@ -873,7 +876,7 @@ class UpdateManager: ObservableObject {
             let id = HomebrewPackageID(name: token, isCask: true)
             let links = brew.caskBundlePaths(id)
             if links.isEmpty || links.contains(path) {
-                owner = brew.installation(id, resolveShortName: !token.contains("/"))?.id ?? id
+                owner = brew.installation(id, resolveShortName: !token.contains("/"))?.id
             }
         } else {
             owner = brew.caskOwningBundle(path)
@@ -971,7 +974,9 @@ class UpdateManager: ObservableObject {
 
     private func canDispatchApp(_ app: UpdateableApp) async -> Bool {
         guard let claim = appClaims[app.id] else { return false }
-        let pinned = claim.cask == nil ? await HomebrewController.shared.hasPinnedBundle([app.appInfo.path.brewBundleURL]) : false
+        // A reservation can outlive the token. Another cask can now own
+        // this exact bundle, even if Browse has not reloaded its links.
+        let pinned = await HomebrewController.shared.hasPinnedBundle([app.appInfo.path.brewBundleURL])
         return !Task.isCancelled && canLaunch(app, claim: claim, pinnedByPath: pinned)
     }
 
@@ -980,9 +985,11 @@ class UpdateManager: ObservableObject {
         defer { if app.source != .homebrew && !waitingForSparkle { releaseApp(app) } }
         try Task.checkCancellation()
         guard !isSelfUpdate(app.appInfo) else { return }
-        if app.source != .homebrew {
+        // Keep unknown owners out of the queue when a pinned link already
+        // exists. Every Sparkle operation rechecks on acquiring a slot.
+        if app.source == .appStore || (app.source == .sparkle && appClaims[app.id]?.cask == nil) {
             guard await canDispatchApp(app) else { return }
-        } else if isPinned(app) {
+        } else if app.source == .homebrew && isPinned(app) {
             removePinnedUpdates(finishing: app.id)
             return
         }
@@ -1147,8 +1154,6 @@ class UpdateManager: ObservableObject {
                 canStart: { [weak self] in
                     guard let self, let claim = self.appClaims[app.id], claim.lease == lease else { return false }
                     self.appClaims[app.id]?.started = true
-                    // A previously unmanaged bundle can be adopted under
-                    // an unrelated token while waiting for a driver slot.
                     return await self.canDispatchApp(app)
                 },
                 progressCallback: { [weak self] progress, status in

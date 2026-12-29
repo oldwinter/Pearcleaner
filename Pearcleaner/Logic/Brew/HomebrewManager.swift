@@ -360,7 +360,7 @@ class HomebrewManager: ObservableObject {
 
         do {
             try operations.checkUpgrade(id, allowVersionChange: launched && upgradeError == nil,
-                                        allowAddedKeg: launched && unpinStarted && upgradeError != nil)
+                                        allowAddedKeg: launched && upgradeError != nil)
         } catch {
             if unpinStarted {
                 throw PinRestoreError(id: id, upgradeError: upgradeError, pinError: error)
@@ -639,7 +639,7 @@ class HomebrewManager: ObservableObject {
     private func convertToSearchResult(_ package: InstalledPackage) -> HomebrewSearchResult {
         let id = package.id
         let availablePackages = package.isCask ? allAvailableCasks : allAvailableFormulae
-        let matchingPackage = id.tap == nil ? availablePackages.first { $0.name == id.name } : nil
+        let matchingPackage = package.installation != nil && id.tap == nil ? availablePackages.first { $0.name == id.name } : nil
 
         // For installed casks, prefer AppInfo name over Homebrew displayName for consistent sorting
         let finalDisplayName: String? = {

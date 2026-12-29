@@ -867,25 +867,66 @@ class HomebrewController: ObservableObject {
         guard installation(expected.id) == expected else { throw HomebrewInstallationChanged(id: expected.id) }
     }
 
-    // Homebrew keeps symlinks to the installed bundles. These also identify
-    // pre-adoption offers while the app library is being rebuilt.
-    func caskBundlePaths(_ id: HomebrewPackageID) -> Set<URL> {
-        guard id.isCask else { return [] }
-        var result = glob_t()
-        defer { globfree(&result) }
-        guard glob(installationRoot(id) + "/*/*.app", 0, nil, &result) == 0 else { return [] }
-        var paths = Set<URL>()
-        for index in 0..<Int(result.gl_pathc) {
-            guard let item = result.gl_pathv[index], let path = String(validatingUTF8: item),
-                  let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { continue }
-            let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
-            paths.insert(URL(fileURLWithPath: target, relativeTo: parent).brewBundleURL)
-        }
-        return paths
+    struct CaskLink: Hashable {
+        let version: String
+        let source: String
+        let number: UInt64
+        let target: URL
     }
 
-    // Only at dispatch for an unassociated app. Check the small marker
-    // directory off the main actor, never enumerate Caskroom to find a token.
+    private func caskJSON(_ id: HomebrewPackageID, _ file: String) -> [String: Any]? {
+        let path = installationRoot(id) + "/.metadata/" + file
+        guard fileNumber(path, type: .typeRegular) != nil,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private func relativeApp(_ path: String) -> Bool {
+        path.hasSuffix(".app") && !path.hasPrefix("~") && !path.contains("\0") &&
+            path.components(separatedBy: "/").allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
+    // Only inspect this token's staged links. For a nested source, follow
+    // the relative components declared in the receipt, never a directory
+    // symlink or a recursive walk through an application's contents.
+    private func caskLinks(_ id: HomebrewPackageID, receipt: [String: Any]? = nil) -> Set<CaskLink> {
+        let root = installationRoot(id)
+        guard id.isCask, !id.name.isEmpty, !id.name.hasPrefix("."), !id.name.contains("/"),
+              fileNumber(root) != nil, let versions = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
+        var links = Set<CaskLink>()
+        for version in versions where !version.hasPrefix(".") {
+            let folder = root + "/" + version
+            guard fileNumber(folder) != nil, let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { continue }
+            func add(_ source: String) {
+                let path = folder + "/" + source
+                guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path),
+                      let number = fileNumber(path, type: .typeSymbolicLink) else { return }
+                let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
+                links.insert(CaskLink(version: version, source: source, number: number,
+                                      target: URL(fileURLWithPath: target, relativeTo: parent).brewBundleURL))
+            }
+            for name in names where name.hasSuffix(".app") { add(name) }
+            guard names.contains(where: { !$0.hasSuffix(".app") }),
+                  let entries = (receipt ?? caskJSON(id, "INSTALL_RECEIPT.json"))?["uninstall_artifacts"] as? [Any] else { continue }
+            artifact: for entry in entries {
+                guard let args = (entry as? [String: Any])?["app"] as? [Any],
+                      let source = args.first as? String, source.contains("/"), relativeApp(source) else { continue }
+                var parent = folder
+                for part in source.components(separatedBy: "/").dropLast() {
+                    parent += "/" + part
+                    guard fileNumber(parent) != nil else { continue artifact }
+                }
+                add(source)
+            }
+        }
+        return links
+    }
+
+    func caskBundlePaths(_ id: HomebrewPackageID) -> Set<URL> {
+        Set(caskLinks(id).map(\.target))
+    }
+
+    // At dispatch, inspect only the small marker directory off the main actor.
     func hasPinnedBundle(_ paths: Set<URL>) async -> Bool {
         let directory = "\(brewPrefix)/var/homebrew/pinned_casks"
         for name in (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [] where !name.hasPrefix(".") {
@@ -916,11 +957,66 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    @MainActor private func checkAppClaim(_ id: HomebrewPackageID, except lease: UUID? = nil) throws {
+    @MainActor private func checkAppClaim(_ id: HomebrewPackageID) throws {
         let state = HomebrewOperations.shared.upgrades
-        if id.isCask, !state.appPaths.isEmpty, state.claims(caskBundlePaths(id), except: lease) {
+        if id.isCask, !state.appPaths.isEmpty, state.claims(caskBundlePaths(id)) {
             throw HomebrewInstallationChanged(id: id)
         }
+    }
+
+    // File-only evidence, never a package ID or permission to run Brew.
+    // Include change times to catch an in-place edit as well as a swap.
+    struct LegacyBundle: Equatable {
+        struct Stamp: Equatable {
+            let device: dev_t
+            let inode: ino_t
+            let seconds: Int
+            let nanos: Int
+        }
+        let token: String
+        let stamps: [Stamp]
+    }
+
+    private func legacyBundle(_ app: AppInfo, id: HomebrewPackageID, link: CaskLink) -> LegacyBundle? {
+        let root = installationRoot(id)
+        let bundle = app.path.brewBundleURL.path
+        let receipt = root + "/.metadata/INSTALL_RECEIPT.json"
+        let version = root + "/" + link.version
+        var stamps: [LegacyBundle.Stamp] = []
+        func record(_ path: String, _ type: mode_t) -> Bool {
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == type else { return false }
+            stamps.append(.init(device: info.st_dev, inode: info.st_ino,
+                                seconds: info.st_ctimespec.tv_sec, nanos: info.st_ctimespec.tv_nsec))
+            return true
+        }
+        var info = stat()
+        guard !app.wrapped, !app.bundleIdentifier.isEmpty, !id.isProtectedCask,
+              link.target == app.path.brewBundleURL, !link.source.contains("/"),
+              record(root, S_IFDIR), record(version, S_IFDIR), record(version + "/" + link.source, S_IFLNK),
+              record(root + "/.metadata", S_IFDIR), let definition = caskMetadataFile(id.name),
+              definition.hasPrefix(root + "/.metadata/" + link.version + "/"),
+              record(definition, S_IFREG),
+              lstat(brewPrefix + "/var/homebrew/pinned_casks/" + id.name, &info) != 0, errno == ENOENT else { return nil }
+        // A conflicting tap, malformed receipt or unreadable file is not
+        // an old installation that simply predates tap recording.
+        if lstat(receipt, &info) == 0 {
+            guard record(receipt, S_IFREG), let json = caskJSON(id, "INSTALL_RECEIPT.json"),
+                  json["tap"] == nil, json["source"] == nil || json["source"] is [String: Any],
+                  (json["source"] as? [String: Any])?["tap"] == nil else { return nil }
+        } else if errno != ENOENT { return nil }
+
+        let contents = bundle + "/Contents"
+        let plist = contents + "/Info.plist"
+        guard record(bundle, S_IFDIR), record(contents, S_IFDIR), record(plist, S_IFREG),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: plist)),
+              let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              values["CFBundleIdentifier"] as? String == app.bundleIdentifier,
+              values["CFBundleShortVersionString"] as? String == app.appVersion,
+              let executable = values["CFBundleExecutable"] as? String, !executable.isEmpty,
+              !executable.contains("/"), !executable.contains("\0"),
+              record(contents + "/MacOS", S_IFDIR), record(contents + "/MacOS/" + executable, S_IFREG) else { return nil }
+        return LegacyBundle(token: id.name, stamps: stamps)
     }
 
     // Bind the file review to the original directories, including a wrapper.
@@ -931,7 +1027,8 @@ class HomebrewController: ObservableObject {
             let inode: ino_t
         }
         let directories: [URL: Directory]
-        let bundleLinks: Set<URL>
+        let links: Set<CaskLink>
+        let legacy: LegacyBundle?
         let installation: HomebrewInstallation?
         var paths: Set<URL> { Set(directories.keys) }
     }
@@ -958,16 +1055,25 @@ class HomebrewController: ObservableObject {
             candidates.insert(HomebrewPackageID(name: token, isCask: true))
         }
         var owner: HomebrewInstallation?
-        var links = Set<URL>()
+        var links = Set<CaskLink>()
+        var legacy: LegacyBundle?
         for id in candidates {
-            let paths = caskBundlePaths(id)
-            guard !paths.isDisjoint(with: directories.keys) else { continue }
-            links = paths
-            guard let current = installation(id, resolveShortName: id.tap == nil),
-                  owner == nil || owner == current else { return nil }
-            owner = current
+            let staged = caskLinks(id)
+            if staged.isEmpty, !installationIsAbsent(id),
+               isPinned(id) || installation(id, resolveShortName: id.tap == nil) == nil { return nil }
+            guard staged.contains(where: { directories[$0.target] != nil }) else { continue }
+            guard legacy == nil else { return nil }
+            links = staged
+            if let current = installation(id, resolveShortName: id.tap == nil) {
+                guard owner == nil || owner == current else { return nil }
+                owner = current
+            } else {
+                guard owner == nil, candidates.count == 1, staged.count == 1, let link = staged.first,
+                      let identity = legacyBundle(app, id: id, link: link) else { return nil }
+                legacy = identity
+            }
         }
-        return FileTarget(directories: directories, bundleLinks: links, installation: owner)
+        return FileTarget(directories: directories, links: links, legacy: legacy, installation: owner)
     }
 
     // The same reservation spans termination, transfer to Trash and optional
@@ -986,14 +1092,13 @@ class HomebrewController: ObservableObject {
             }
         }
 
-        func allowsSync(links: Set<URL>) -> Bool {
-            // Removing an inner app alone cannot authorize its outer cask
-            // or an additional app shipped by the same package.
-            guard moved, links == target.bundleLinks, links.count == 1,
-                  let link = links.first else { return false }
-            return selectedBundles.contains(link) || selectedBundles.contains {
-                link.path.hasPrefix($0.path + "/Wrapper/")
-            }
+        // Removing an inner app alone cannot authorize its outer cask
+        // or an additional app shipped by the same package.
+        var syncLink: CaskLink? {
+            guard moved, target.links.count == 1, let link = target.links.first,
+                  selectedBundles.contains(where: { link.target == $0 || link.target.path.hasPrefix($0.path + "/Wrapper/") })
+            else { return nil }
+            return link
         }
 
         @MainActor func begin() -> Bool {
@@ -1016,6 +1121,12 @@ class HomebrewController: ObservableObject {
                   !operations.upgrades.claims(target.paths, except: lease),
                   !HomebrewController.shared.busyCask(at: target.paths, excluding: target.installation?.id),
                   HomebrewController.shared.fileTarget(for: app) == target else { return false }
+            if let legacy = target.legacy {
+                return selectedBundles == target.paths && !operations.upgrades.isBusy(cask: legacy.token) &&
+                    !operations.temporaryPins.contains { id, paths in
+                        id.matchesCask(legacy.token) || !paths.isDisjoint(with: target.paths)
+                    }
+            }
             guard let id = target.installation?.id else { return true }
             return !id.isProtectedCask && !HomebrewController.shared.isPinned(id) && !operations.upgrades.wasRemoved(id)
         }
@@ -1433,20 +1544,55 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    // Even without --zap, some casks declare ordinary uninstall scripts
-    // or additional artifacts. Only the reviewed bundle is in scope.
-    private func checkFileSync(_ id: HomebrewPackageID) throws {
-        let receipt = installationRoot(id) + "/.metadata/INSTALL_RECEIPT.json"
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: receipt)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw HomebrewInstallationChanged(id: id)
+    // Homebrew resolves a relative target against the saved appdir. A
+    // matching filename elsewhere does not authorize uninstalling a copy.
+    private func appDirectory(_ id: HomebrewPackageID) -> String? {
+        let keys = ["explicit", "env", "default"]
+        guard let config = caskJSON(id, "config.json"), config.keys.allSatisfy(keys.contains) else { return nil }
+        for key in keys {
+            guard let value = config[key] else { continue }
+            guard let layer = value as? [String: Any] else { return nil }
+            if let path = layer["appdir"] { return path as? String }
         }
-        guard let artifacts = json["uninstall_artifacts"] else { return }
-        guard let entries = artifacts as? [[String: Any]],
-              entries.allSatisfy({ $0.keys.allSatisfy { $0 == "app" || $0 == "zap" } }),
-              entries.filter({ $0["app"] != nil }).count <= 1 else {
-            throw HomebrewError.commandFailed("Skipped Homebrew sync. This cask declares additional uninstall actions.")
+        return "/Applications"
+    }
+
+    // Plain uninstall can still run flight blocks and remove additional
+    // artifacts. Require positive evidence for exactly the reviewed app.
+    private func checkFileSync(_ id: HomebrewPackageID, removal: FileRemoval) throws {
+        let skip = HomebrewError.commandFailed("Skipped Homebrew sync. Could not verify a single app without additional uninstall actions.")
+        guard let link = removal.syncLink,
+              let metadata = removal.target.installation?.versions.keys.first,
+              metadata.hasPrefix(installationRoot(id) + "/.metadata/" + link.version + "/"),
+              let json = caskJSON(id, "INSTALL_RECEIPT.json"),
+              let flight = json["uninstall_flight_blocks"] as? NSNumber,
+              CFGetTypeID(flight) == CFBooleanGetTypeID(), !flight.boolValue,
+              let entries = json["uninstall_artifacts"] as? [[String: Any]], entries.count <= 2,
+              entries.allSatisfy({ $0.count == 1 }),
+              let app = entries.first(where: { $0["app"] != nil }), let args = app["app"] as? [Any],
+              let source = args.first as? String, relativeApp(source), source == link.source else { throw skip }
+        if entries.count == 2 {
+            guard let zap = entries.first(where: { $0["zap"] != nil })?["zap"] as? [[String: Any]],
+                  zap.count == 1, !zap[0].isEmpty else { throw skip }
         }
+        let target: String
+        if args.count == 1 {
+            target = (source as NSString).lastPathComponent
+        } else {
+            guard args.count == 2, let options = args[1] as? [String: String], options.count == 1,
+                  let rename = options["target"] else { throw skip }
+            target = rename
+        }
+        let path: String
+        if target.hasPrefix("/") {
+            guard relativeApp(String(target.dropFirst())) else { throw skip }
+            path = target
+        } else {
+            guard relativeApp(target), let base = appDirectory(id), base.hasPrefix("/"), !base.contains("\0") else { throw skip }
+            path = base + "/" + target
+        }
+        guard link.target == URL(fileURLWithPath: path, isDirectory: true).brewBundleURL,
+              caskLinks(id, receipt: json) == [link] else { throw skip }
     }
 
     // Both uninstall paths must reject silent nonzero exits while still letting
@@ -1479,12 +1625,13 @@ class HomebrewController: ObservableObject {
                 guard standalone, selected == removal.target.installation,
                       arguments == ["uninstall", "--cask", id.fullName],
                       operations.upgrades.appPaths[removal.lease] == removal.target.paths,
-                      removal.allowsSync(links: caskBundlePaths(id)) else {
+                      !operations.upgrades.claims(removal.target.paths, except: removal.lease) else {
                     throw HomebrewInstallationChanged(id: id)
                 }
-                try checkFileSync(id)
+                try checkFileSync(id, removal: removal)
+            } else {
+                try checkAppClaim(id)
             }
-            try checkAppClaim(id, except: removal?.lease)
             // Preserve forced Formula removal. A temporary pin is owned by
             // the original action and is not permission for a separate zap.
             if nativeRemoval && id.isCask {
@@ -1521,6 +1668,12 @@ class HomebrewController: ObservableObject {
         if wasPinned && !pinSupport.allows(package) {
             let refresh = String(localized: "Refresh") + " — " + String(localized: "Homebrew Version")
             throw HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(name)\n\(refresh)")
+        }
+        // Confirmation covers dependencies only. Lifting a cask pin
+        // requires the separate, explicit Unpin action.
+        if package.isCask {
+            guard HomebrewOperations.shared.temporaryPins[package] == nil else { throw CancellationError() }
+            if wasPinned { throw HomebrewError.commandFailed("\(String(localized: "Unpin version")) — \(name)") }
         }
         guard let original = HomebrewOperations.uninstallRequest?.installation ?? installation(package),
               original.id == package else { throw HomebrewInstallationChanged(id: package) }

@@ -288,18 +288,17 @@ struct HomebrewPinTests {
         }
         for id in [formula, cask] {
             let pin = id.isCask ? caskPin : formulaPin
-            try files.createSymbolicLink(atPath: pin, withDestinationPath: id.isCask
-                ? "../../../Caskroom/sample/1,42" : "../../../Cellar/sample/1")
+            if !id.isCask { try files.createSymbolicLink(atPath: pin, withDestinationPath: "../../../Cellar/sample/1") }
             let item = "\(id.kindFlag) \(id.fullName)"
-            let retry = "unpin \(item)\nuninstall \(item) --ignore-dependencies\n"
+            let retry = (id.isCask ? "" : "unpin \(item)\n") + "uninstall \(item) --ignore-dependencies\n"
             for marker in ["error-uninstall", "warn-uninstall"] {
                 try Data().write(to: URL(fileURLWithPath: marker))
                 var failed = false
                 do { try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .typed) }
                 catch HomebrewError.commandFailed { failed = true }
                 let realError = marker == "error-uninstall"
-                expect(failed == realError && brew.isPinned(id) == realError &&
-                       commands() == retry + (realError ? "pin \(item)\n" : ""), "\(marker) \(commands().debugDescription)")
+                expect(failed == realError && brew.isPinned(id) == (realError && !id.isCask) &&
+                       commands() == retry + (realError && !id.isCask ? "pin \(item)\n" : ""), "\(marker) \(commands().debugDescription)")
                 for path in [marker, "commands"] { try files.removeItem(atPath: path) }
             }
             if brew.isPinned(id) { try files.removeItem(atPath: pin) }
@@ -877,10 +876,15 @@ struct HomebrewPinTests {
         for route in ["external unpin", "replacement", "new pin", "failure", "Stop", "restore replacement"] {
             let removeOnly = route == "replacement" || route == "new pin"
             let pauseShell = removeOnly || route == "external unpin"
-            if !removeOnly { try pinSample() }
+            // Only a Formula dependency retry can temporarily lift a pin.
+            let target = removeOnly ? cask : formula
+            if !removeOnly {
+                try files.createSymbolicLink(atPath: formulaPin, withDestinationPath: "../../../Cellar/sample/1")
+                try Data().write(to: URL(fileURLWithPath: "gate-formula"))
+            }
             let manager = HomebrewManager()
-            await manager.refreshSpecificPackages([cask])
-            let request = manager.prepareUninstall(cask)!
+            await manager.refreshSpecificPackages([target])
+            let request = manager.prepareUninstall(target)!
             try hold(pauseShell ? "shell" : "uninstall")
             var failure: Error?
             let retry = manager.startUninstall(request) { id in
@@ -892,21 +896,21 @@ struct HomebrewPinTests {
             }
             if pauseShell {
                 try await waitForChild("shell")
-                if route == "replacement" { manager.removeInstalledPackage(cask) }
+                if route == "replacement" { manager.removeInstalledPackage(target) }
                 else if route == "new pin" { try pinSample() }
-                else { try files.removeItem(atPath: caskPin) }
+                else { try files.removeItem(atPath: formulaPin) }
                 try files.removeItem(atPath: "gate-shell-active")
             } else {
                 try await waitForChild("uninstall")
-                expect(!brew.isPinned(cask) && HomebrewOperations.shared.temporaryPins[cask] != nil &&
-                       updater.detailDisabled(sparkle), "B5 protected through \(route)")
+                expect(!brew.isPinned(target) && HomebrewOperations.shared.temporaryPins[target] != nil &&
+                       !updater.detailDisabled(sparkle), "B5 protected through \(route)")
                 if route == "restore replacement" { try hold("shell") }
                 if route == "Stop" { brew.cancelOperation() }
                 try Data().write(to: URL(fileURLWithPath: "reject-uninstall"))
                 try files.removeItem(atPath: "gate-uninstall-active")
                 if route == "restore replacement" {
                     try await waitForChild("shell")
-                    manager.removeInstalledPackage(cask)
+                    manager.removeInstalledPackage(target)
                     try files.removeItem(atPath: "gate-shell-active")
                 }
             }
@@ -916,11 +920,11 @@ struct HomebrewPinTests {
                 expect(failure?.localizedDescription.contains("Pin version") == true, "B5 restoration warning reaches the caller")
             }
             let restored = route == "failure" || route == "Stop"
-            let expected = pauseShell ? "" : "unpin --cask vendor/apps/sample\nuninstall --cask vendor/apps/sample --ignore-dependencies\n" +
-                (restored ? "pin --cask vendor/apps/sample\n" : "")
-            expect(commands() == expected && brew.isPinned(cask) == (restored || route == "new pin") &&
-                   HomebrewOperations.shared.temporaryPins[cask] == nil, "B5 \(route) \(commands().debugDescription)")
-            for path in ["commands", "reject-uninstall", caskPin] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
+            let expected = pauseShell ? "" : "unpin --formula sample\nuninstall --formula sample --ignore-dependencies\n" +
+                (restored ? "pin --formula sample\n" : "")
+            expect(commands() == expected && brew.isPinned(target) == (restored || route == "new pin") &&
+                   HomebrewOperations.shared.temporaryPins[target] == nil, "B5 \(route) \(commands().debugDescription)")
+            for path in ["commands", "reject-uninstall", caskPin, formulaPin, "gate-formula"] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
         }
     }
 
@@ -1121,7 +1125,8 @@ struct HomebrewPinTests {
                     try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .formulaOnly)
                     preconditionFailure("Legacy cask unpin")
                 } catch HomebrewError.commandFailed {}
-                precondition(commands() == old && brew.isPinned(peer))
+                precondition(commands() == old && brew.isPinned(id) && brew.isPinned(peer))
+                continue
             }
             for mode in ["reject-uninstall", "interrupt-unpin"] {
                 try Data().write(to: URL(fileURLWithPath: mode))
@@ -1144,19 +1149,19 @@ struct HomebrewPinTests {
 
         // A second failure must be visible and published to the row, even when the unlink succeeded.
         for mode in ["reject-uninstall", "reject-pin"] { try Data().write(to: URL(fileURLWithPath: mode)) }
-        let request = manager.prepareUninstall(cask)!
+        let request = manager.prepareUninstall(formula)!
         let failure = manager.startUninstall(request) { id in
             try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .typed) {
                 manager.isCurrentUninstall(request)
             }
         } completion: { result in
             guard case .failure(let error) = result else { preconditionFailure("False success") }
-            precondition(error.localizedDescription.contains("uninstall --cask") && error.localizedDescription.contains("pin --cask"))
+            precondition(error.localizedDescription.contains("uninstall --formula") && error.localizedDescription.contains("pin --formula"))
         }
         await failure!.value
-        precondition(manager.installedPackage(for: cask)?.isPinned == false && brew.isPinned(formula))
+        precondition(manager.installedPackage(for: formula)?.isPinned == false && brew.isPinned(cask))
         for mode in ["reject-uninstall", "reject-pin"] { try files.removeItem(atPath: mode) }
-        try await manager.setPinned(true, for: cask)
+        try await manager.setPinned(true, for: formula)
     }
 
     static func main() async throws {

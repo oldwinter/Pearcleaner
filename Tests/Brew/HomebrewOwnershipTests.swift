@@ -677,6 +677,52 @@ extension HomebrewPinTests {
                 try files.removeItem(atPath: path)
             }
         }
+        for changed in [false, true] {
+            let manager = HomebrewManager()
+            await manager.refreshSpecificPackages([tapped])
+            for flag in ["gate-formula", "reject-upgrade"] { try Data().write(to: URL(fileURLWithPath: flag)) }
+            try hold("upgrade")
+            let task = Task { try await manager.upgradePackage(tapped) }
+            try await waitForChild("upgrade")
+            try files.createDirectory(atPath: new, withIntermediateDirectories: false)
+            try writeReceipt(new, tap: changed ? "other/tap" : "vendor/apps")
+            try files.removeItem(atPath: "gate-upgrade-active")
+            if case .failure(let error) = await task.result {
+                expect((error is HomebrewInstallationChanged) == changed &&
+                       error.localizedDescription.contains("Exit status 23") != changed &&
+                       commands() == "upgrade --formula vendor/apps/sample\n", "Unpinned failed keg changed tap \(changed)")
+            } else { expect(false, "Unpinned failed keg lost failure") }
+            for path in [new, "commands", "gate-formula", "reject-upgrade"] { try files.removeItem(atPath: path) }
+        }
+        try pinSample()
+        var refused = false
+        do { try await brew.uninstallPackage(cask, ignoreDependencies: true, pinSupport: .typed) }
+        catch HomebrewError.commandFailed { refused = true }
+        expect(refused && commands().isEmpty && brew.isPinned(cask), "Pinned Cask dependency override")
+        for path in [caskPin, "commands"] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
+        for late in [false, true] {
+            let manager = HomebrewManager()
+            await manager.refreshSpecificPackages([cask])
+            let first = manager.prepareUninstall(cask)!
+            let retry = manager.prepareUninstall(cask, retrying: first)!
+            if late { try hold("shell") } else { try pinSample() }
+            var rejected = false
+            let task = manager.startUninstall(retry) { id in
+                try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .typed) {
+                    manager.isCurrentUninstall(retry)
+                }
+            } completion: { if case .failure = $0 { rejected = true } }
+            if late {
+                try await waitForChild("shell")
+                try pinSample()
+                try files.removeItem(atPath: "gate-shell-active")
+            }
+            await task?.value
+            expect(rejected && commands().isEmpty && brew.isPinned(cask) &&
+                   manager.installedPackage(for: cask)?.isPinned == true && !manager.upgrades.isBusy(cask),
+                   "Cask pinned after dependency confirmation, shell \(late)")
+            for path in [caskPin, "commands"] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
+        }
         try files.removeItem(atPath: receipt)
         try files.createDirectory(atPath: new, withIntermediateDirectories: false)
         try writeReceipt(new, tap: "homebrew/core")
@@ -690,6 +736,19 @@ extension HomebrewPinTests {
                "BUG7 skip unverifiable casks and mixed taps before version lookup")
         expect(manager.allPackages.count == 2 && manager.allPackages.allSatisfy { !manager.canUpgradeInBatch($0.id) } &&
                updater.totalUpdateCount == 0, "M3 unverifiable installations excluded from Update All")
+        AppState.shared.sortedApps = [app]
+        for state in ["missing", "no tap", "restored"] {
+            if state == "no tap" { try Data("{}".utf8).write(to: URL(fileURLWithPath: receipt)) }
+            if state == "restored" { try writeReceipt(meta, tap: "vendor/apps") }
+            VersionProbe.version = "1"
+            VersionProbe.checked = []
+            await updater.scanForUpdates()
+            let valid = state == "restored"
+            expect((updater.updatesBySource[.current] ?? []).map(\.appInfo.path) == (valid ? [app.path] : []) &&
+                   VersionProbe.checked == (valid ? [cask] : []), "Current requires a verified scan: " + state)
+        }
+        VersionProbe.version = "2"
+        AppState.shared.sortedApps = []
         try files.removeItem(atPath: new)
         try writeReceipt("Cellar/sample/1", tap: "homebrew/core")
         try writeReceipt(meta, tap: "vendor/apps")
@@ -873,12 +932,128 @@ extension HomebrewController {
 }
 
 extension HomebrewPinTests {
+    static func checkLegacyFiles() async throws -> Int {
+        var failures = 0
+        let root = "Caskroom/sample"
+        let link = root + "/1,42/Editor.app"
+        let receipt = root + "/.metadata/INSTALL_RECEIPT.json"
+        let definition = root + "/.metadata/1,42/123/Casks/sample.rb"
+        let app = sampleApp(cask: "sample", name: "Editor")
+        let folder = app.path.path
+        let info = folder + "/Contents/Info.plist"
+        let binary = folder + "/Contents/MacOS/Editor"
+        let state = HomebrewOperations.shared
+        state.upgrades.linkedCasks = [:]
+        for route in ["missing", "no tap", "enabled", "invalid", "wrong id", "receipt lost", "receipt appeared",
+                      "pinned", "temporary", "busy", "duplicate", "root", "link", "definition", "plist", "executable", "on stop"] {
+            try files.createDirectory(atPath: folder + "/Contents/MacOS", withIntermediateDirectories: true)
+            let plist = ["CFBundleIdentifier": route == "wrong id" ? "unrelated" : app.bundleIdentifier,
+                         "CFBundleExecutable": "Editor", "CFBundleShortVersionString": "1"]
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: URL(fileURLWithPath: info))
+            try Data("sample".utf8).write(to: URL(fileURLWithPath: binary))
+            try files.createSymbolicLink(atPath: link, withDestinationPath: folder)
+            if route != "receipt lost" { try files.removeItem(atPath: receipt) }
+            if route == "no tap" || route == "invalid" {
+                try Data((route == "invalid" ? "{" : "{}").utf8).write(to: URL(fileURLWithPath: receipt))
+            }
+            let view = FilesDriver(app, app.path)
+            view.brew = route == "enabled"
+            view.review()
+            view.click()
+            if route == "receipt lost" { try files.removeItem(atPath: receipt) }
+            if route == "receipt appeared" { try writeReceipt(root + "/.metadata", tap: "vendor/apps") }
+            if route == "pinned" { try pinSample() }
+            if route == "temporary" { state.beginTemporaryUnpin(cask) }
+            if route == "busy" { precondition(state.upgrades.startCommand(cask, upgrading: false)) }
+            if route == "duplicate" { try files.createSymbolicLink(atPath: root + "/1,42/Two.app", withDestinationPath: folder) }
+            if let path = ["root": root, "link": link, "definition": definition, "plist": info, "executable": binary][route] {
+                try files.moveItem(atPath: path, toPath: "old")
+                try files.copyItem(atPath: "old", toPath: path)
+            }
+            if route == "on stop" { view.onStop = { try! Data("other".utf8).write(to: URL(fileURLWithPath: binary)) } }
+            view.confirm?()
+            await view.task?.value
+            if view.events.contains("move") { try await waitUntil { view.finished } }
+            let allowed = route == "missing" || route == "no tap"
+            let ok = view.events == (allowed ? ["stop", "move"] : route == "on stop" ? ["stop"] : []) &&
+                commands().isEmpty && state.upgrades.appPaths.isEmpty
+            print(ok ? "PASS" : "FAIL", "File only", route, view.events, commands().debugDescription)
+            if !ok { failures += 1 }
+            if route == "temporary" { state.endTemporaryUnpin(cask) }
+            if route == "busy" { state.upgrades.endCommand(cask) }
+            if route == "duplicate" { try files.removeItem(atPath: root + "/1,42/Two.app") }
+            try files.removeItem(atPath: link)
+            if route == "link" { try files.removeItem(atPath: "old") }
+            for path in ["old", "moved", folder, "commands", caskPin] where files.fileExists(atPath: path) {
+                try files.removeItem(atPath: path)
+            }
+            try writeReceipt(root + "/.metadata", tap: "vendor/apps")
+        }
+        return failures
+    }
+
+    static func checkArtifacts() async throws -> Int {
+        var failures = 0
+        let root = "Caskroom/sample/1,42/"
+        let receipt = URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json")
+        let app = sampleApp(cask: "sample", name: "Editor")
+        let correct = ["Editor.app"]
+        let cases: [(String, Any)] = [
+            ("flight", correct), ("number", correct), ("unknown", correct), ("absent", correct), ("empty", correct),
+            ("wrong", ["Other.app"]), ("array", ["Editor.app", "Other.app"]), ("null", NSNull()),
+            ("source", ["Other.app", ["target": "Editor.app"]]), ("target", ["Editor.app", ["target": "Other.app"]]),
+            ("copy", ["Editor.app", ["target": home + "/Other/Editor.app"]]),
+            ("path", ["Editor.app", ["target": "Other/Editor.app"]]), ("shell", correct),
+            ("renamed", ["Source.app", ["target": "Editor.app"]]), ("nested", ["Sub/Editor.app"]),
+            ("nested pin", ["Sub/Editor.app"]), ("absolute", ["Editor.app", ["target": app.path.path]])
+        ]
+        try files.createDirectory(atPath: root + "Sub", withIntermediateDirectories: false)
+        for (route, value) in cases {
+            let link = root + (route.hasPrefix("nested") ? "Sub/Editor.app" : route == "renamed" ? "Source.app" : "Editor.app")
+            try files.createDirectory(at: app.path, withIntermediateDirectories: false)
+            try files.createSymbolicLink(atPath: link, withDestinationPath: app.path.path)
+            var json: [String: Any] = ["source": ["tap": "vendor/apps"], "uninstall_flight_blocks": route == "flight",
+                                       "uninstall_artifacts": [["app": value]]]
+            if route == "number" { json["uninstall_flight_blocks"] = 0 }
+            if route == "unknown" { json["uninstall_flight_blocks"] = nil }
+            if route == "absent" { json["uninstall_artifacts"] = nil }
+            if route == "empty" { json["uninstall_artifacts"] = [[:]] }
+            try JSONSerialization.data(withJSONObject: json).write(to: receipt)
+            if route == "nested pin" { try pinSample() }
+            let view = FilesDriver(app, app.path)
+            view.review()
+            view.click()
+            if route == "shell" { try hold("shell") }
+            view.confirm?()
+            if route == "shell" {
+                try await waitForChild("shell")
+                json["uninstall_artifacts"] = [["app": ["Other.app"]]]
+                try JSONSerialization.data(withJSONObject: json).write(to: receipt)
+                try files.removeItem(atPath: "gate-shell-active")
+            }
+            await view.task?.value
+            let sync = ["renamed", "nested", "absolute"].contains(route)
+            let ok = commands() == (sync ? "uninstall --cask vendor/apps/sample\n" : "") &&
+                view.events == (route == "nested pin" ? [] : ["stop", "move"])
+            print(ok ? "PASS" : "FAIL", "Artifact", route, view.events, commands().debugDescription)
+            if !ok { failures += 1 }
+            try files.removeItem(atPath: link)
+            for path in ["moved", app.path.path, "commands", caskPin] where files.fileExists(atPath: path) {
+                try files.removeItem(atPath: path)
+            }
+        }
+        return failures
+    }
+
     static func checkFileRemoval() async throws {
         var failures = 0
         let link = "Caskroom/sample/1,42/Editor.app"
         let receipt = "Caskroom/sample/.metadata/INSTALL_RECEIPT.json"
         let root = "Caskroom/sample"
         let brew = HomebrewController.shared
+        try JSONSerialization.data(withJSONObject: ["explicit": ["appdir": home]])
+            .write(to: URL(fileURLWithPath: root + "/.metadata/config.json"))
+        try writeAppReceipt()
         for route in ["missing", "before click", "after confirm", "before move", "bundle", "changed link", "pinned",
                       "Sparkle", "busy after confirm", "independent", "copy", "ordinary", "wrapped", "verified"] {
             let wrapped = route == "wrapped"
@@ -939,12 +1114,93 @@ extension HomebrewPinTests {
             try files.removeItem(atPath: link)
             precondition(!HomebrewOperations.shared.upgrades.isBusy(cask) && brew.installation(cask) != nil)
         }
+        failures += try await checkLegacyFiles()
+        failures += try await checkArtifacts()
         failures += try await checkFileSync()
         if failures != 0 { exit(1) }
     }
 }
 
 extension HomebrewPinTests {
+    // Exercise both installer boundaries and the real three-slot queue.
+    static func checkTransfer() async throws -> Int {
+        typealias Driver = SparkleUpdateDriver
+        var failures = 0
+        let state = HomebrewOperations.shared
+        let manager = HomebrewManager()
+        let moss = sampleApp(cask: "prism", name: "Moss")
+        let old = "Caskroom/prism/1,42/Moss.app"
+        let new = "Caskroom/lumen/1,42/Moss.app"
+        let marker = "var/homebrew/pinned_casks/lumen"
+        let blockers = ["One", "Two", "Three"].map { sampleApp(cask: nil, name: $0) }
+        let prism = HomebrewPackageID(name: "prism", isCask: true)
+        let lumen = HomebrewPackageID(name: "lumen", isCask: true)
+        for route in ["single", "source", "all", "copy", "transfer", "stale", "free"] {
+            let queued = ["transfer", "stale", "free"].contains(route)
+            for variant in [false, true] {
+                let reload = queued && variant
+                let source: UpdateSource = !queued && variant ? .appStore : .sparkle
+                let updater = UpdateManager()
+                let offer = SparkleUpdateChecker.offer(moss, source: source)
+                let realOwner = queued && route != "stale"
+                if realOwner {
+                    try files.copyItem(atPath: "Caskroom/lumen", toPath: "Caskroom/prism")
+                    let folder = "Caskroom/prism/.metadata/1,42/123/Casks/"
+                    try files.moveItem(atPath: folder + "lumen.rb", toPath: folder + "prism.rb")
+                    try files.createSymbolicLink(atPath: old, withDestinationPath: moss.path.path)
+                }
+                func adopt() throws {
+                    let target = route == "copy" ? home + "/Other/Moss.app" : moss.path.path
+                    try files.createSymbolicLink(atPath: new, withDestinationPath: target)
+                    if route != "free" {
+                        try files.createSymbolicLink(atPath: marker, withDestinationPath: "../../../Caskroom/lumen/1,42")
+                    }
+                }
+                AppState.shared.sortedApps = blockers + [moss]
+                state.upgrades.linkedCasks = [:]
+                Driver.started = []
+                var stores = 0
+                if source == .appStore { updater.observeOtherSource = { _, _, _ in stores += 1 } }
+                if queued {
+                    await manager.loadInstalledPackages()
+                    updater.updatesBySource[.sparkle] = blockers.map { SparkleUpdateChecker.offer($0) } + [offer]
+                    await updater.updateSelectedApps()
+                    try await waitUntil { Driver.running.count == 3 }
+                    precondition(UpdateQueue.shared.containsOperation(for: moss.bundleIdentifier) && !Driver.started.contains("prism"))
+                    if realOwner {
+                        precondition(state.upgrades.isBusy(prism) && state.upgrades.linkedCasks[moss.path.brewBundleURL] == prism)
+                        try files.removeItem(atPath: old)
+                    }
+                    try adopt()
+                    if reload {
+                        await manager.loadInstalledPackages()
+                        precondition(state.upgrades.linkedCasks[moss.path.brewBundleURL] == lumen)
+                    }
+                    Driver.running.removeValue(forKey: Driver.started.first!)!(false, CancellationError())
+                } else {
+                    try adopt()
+                    updater.updatesBySource[source] = [offer]
+                    if route == "all" { await updater.updateSelectedApps() }
+                    else if route == "source" { await updater.updateAll(source: source) }
+                    else { await updater.updateApp(offer) }
+                }
+                try await waitUntil { Driver.started.contains("prism") || !state.upgrades.claims([moss.path.brewBundleURL]) }
+                for callback in Driver.running.values { callback(false, CancellationError()) }
+                Driver.running = [:]
+                try await waitUntil { state.upgrades.appPaths.isEmpty && !updater.isUpdatingAll }
+                let allowed = route == "copy" || route == "free"
+                let ok = (Driver.started.contains("prism") || stores == 1) == allowed &&
+                    (allowed || updater.totalUpdateCount == (queued ? 3 : 0)) && state.upgrades.busyCasks.isEmpty && commands().isEmpty
+                print(ok ? "PASS" : "FAIL", "Moss", route, source, "reload", reload, Driver.started, stores)
+                if !ok { failures += 1 }
+                if realOwner { try files.removeItem(atPath: "Caskroom/prism") }
+                if route != "free" { try files.removeItem(atPath: marker) }
+                try files.removeItem(atPath: new)
+            }
+        }
+        return failures
+    }
+
     static func checkQueuedDrivers() async throws {
         var failures = 0
         let names = ["amber", "cedar", "lumen", "moss"]
@@ -956,6 +1212,8 @@ extension HomebrewPinTests {
             let root = "Caskroom/" + app.cask!
             try files.copyItem(atPath: "Caskroom/sample", toPath: root)
             try writeReceipt(root + "/.metadata", tap: "homebrew/cask")
+            let metadata = root + "/.metadata/1,42/123/Casks/"
+            try files.moveItem(atPath: metadata + "sample.rb", toPath: metadata + app.cask! + ".rb")
             try files.createSymbolicLink(atPath: root + "/1,42/Editor.app", withDestinationPath: app.path.path)
         }
         for mode in ["new pin", "normal", "cancel"] {
@@ -1016,11 +1274,17 @@ extension HomebrewPinTests {
             if !ok { failures += 1 }
             for file in [link, caskPin] { try files.removeItem(atPath: file) }
         }
+        failures += try await checkTransfer()
         if failures != 0 { exit(1) }
     }
 }
 
 extension HomebrewPinTests {
+    static func writeAppReceipt() throws {
+        let data = #"{"tap":"vendor/apps","uninstall_flight_blocks":false,"uninstall_artifacts":[{"app":["Editor.app"]}]}"#
+        try Data(data.utf8).write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json"))
+    }
+
     static func checkFileSync() async throws -> Int {
         var failures = 0
         func check(_ ok: Bool, _ name: String) {
@@ -1038,9 +1302,9 @@ extension HomebrewPinTests {
             try files.createDirectory(atPath: bundle, withIntermediateDirectories: false)
             if route == "uninstall hook" || route == "zap stanza" {
                 let key = route == "uninstall hook" ? "uninstall" : "zap"
-                let receipt = #"{"tap":"vendor/apps","uninstall_artifacts":[{"app":["Editor.app"]},{"\#(key)":[{"delete":"unchecked.plist"}]}]}"#
+                let receipt = #"{"tap":"vendor/apps","uninstall_flight_blocks":false,"uninstall_artifacts":[{"app":["Editor.app"]},{"\#(key)":[{"delete":"unchecked.plist"}]}]}"#
                 try Data(receipt.utf8).write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json"))
-            } else { try writeReceipt("Caskroom/sample/.metadata", tap: "vendor/apps") }
+            } else { try writeAppReceipt() }
             let destination = route == "private tmp" ? "/private" + bundle : bundle
             try files.createSymbolicLink(atPath: link, withDestinationPath: destination)
             let extra = "Caskroom/sample/1,42/Another.app"

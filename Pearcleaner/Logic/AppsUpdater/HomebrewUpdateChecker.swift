@@ -13,6 +13,13 @@ import Foundation
 
 class HomebrewUpdateChecker {
     static func checkForUpdates(apps: [AppInfo], includeFormulae: Bool, showAutoUpdatesInHomebrew: Bool = true) async -> [UpdateableApp] {
+        await scan(apps: apps, includeFormulae: includeFormulae, showAutoUpdatesInHomebrew: showAutoUpdatesInHomebrew).updates
+    }
+
+    // Keep the scope of the actual lookup alongside its offers. An omitted
+    // or unreadable receipt cannot establish that an app is up to date.
+    static func scan(apps: [AppInfo], includeFormulae: Bool, showAutoUpdatesInHomebrew: Bool) async
+        -> (updates: [UpdateableApp], checkedCasks: Set<String>) {
         await GlobalConsoleManager.shared.appendOutput("Checking for Homebrew updates...\n", source: CurrentPage.updater.title)
 
         // Filter apps that have a cask identifier
@@ -56,7 +63,7 @@ class HomebrewUpdateChecker {
 
         // Check for cancellation before scanning formulae
         if Task.isCancelled {
-            return []
+            return ([], [])
         }
 
         // Scan formulae only if enabled
@@ -99,7 +106,10 @@ class HomebrewUpdateChecker {
         }
         await GlobalConsoleManager.shared.appendOutput(")...\n", source: CurrentPage.updater.title)
 
-        guard !Task.isCancelled, !installedFormulae.isEmpty || !installedCasks.isEmpty else { return [] }
+        guard !Task.isCancelled, !installedFormulae.isEmpty || !installedCasks.isEmpty else { return ([], []) }
+        let checked = Set(installedCasks.flatMap { package in
+            [package.name, (package.id.tap ?? "homebrew/cask") + "/" + package.name]
+        })
         let outdatedPackages = await HomebrewController.shared.getOutdatedPackagesHybrid(
             formulae: installedFormulae,
             casks: installedCasks
@@ -107,7 +117,7 @@ class HomebrewUpdateChecker {
 
         guard !outdatedPackages.isEmpty else {
             await GlobalConsoleManager.shared.appendOutput("No updates found for the unpinned Homebrew packages checked\n", source: CurrentPage.updater.title)
-            return []
+            return ([], checked)
         }
 
         await GlobalConsoleManager.shared.appendOutput("Found \(outdatedPackages.count) outdated package(s)\n", source: CurrentPage.updater.title)
@@ -252,6 +262,6 @@ class HomebrewUpdateChecker {
 
         await GlobalConsoleManager.shared.appendOutput("Processed \(updateableApps.count) updateable app(s) from Homebrew\n", source: CurrentPage.updater.title)
 
-        return updateableApps
+        return (updateableApps, checked)
     }
 }

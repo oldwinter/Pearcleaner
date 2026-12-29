@@ -901,6 +901,13 @@ struct PackageDetailsDrawer: View {
         brewManager.installedPackage(for: package.id) != nil
     }
 
+    // A missing receipt cannot establish that an installed package with
+    // this short name belongs to the public Homebrew catalog.
+    private var unverifiedInstallation: Bool {
+        guard let installed = brewManager.installedPackage(for: package.id) else { return false }
+        return installed.installation == nil
+    }
+
     // Check if package data is incomplete (from installed package conversion)
     private var needsFullData: Bool {
         return package.license == nil && package.dependencies == nil && package.caveats == nil
@@ -909,7 +916,9 @@ struct PackageDetailsDrawer: View {
     var body: some View {
         VStack(spacing: 0) {
             // Content - Show loading OR details
-            if isLoadingAnalytics || isLoadingFullPackageInfo {
+            if unverifiedInstallation {
+                Text("The installation changed or could not be verified. Refresh before retrying.")
+            } else if isLoadingAnalytics || isLoadingFullPackageInfo {
                 VStack(spacing: 12) {
                     ProgressView()
                         .scaleEffect(1.2)
@@ -946,6 +955,7 @@ struct PackageDetailsDrawer: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
+            guard !unverifiedInstallation else { return }
             loadFullPackageInfoIfNeeded()
             loadAnalytics()
             loadInstalledPackagesIfNeeded()

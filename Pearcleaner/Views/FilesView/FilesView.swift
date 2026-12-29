@@ -241,11 +241,13 @@ struct FilesView: View {
         let reviewedItems = appState.selectedItems
         let selectedBundles = HomebrewController.removalPaths(for: app).intersection(reviewedItems.map(\.brewBundleURL))
         let removesBundle = !selectedBundles.isEmpty
+        let filesOnly = removesBundle && reviewedTarget?.legacy != nil
         let transfer = moveFilesToTrash
         func sameSelection() -> Bool {
             let current = appState.appInfo
             return current.id == app.id && current.path == app.path && current.cask == app.cask &&
-                current.wrapped == app.wrapped && appState.selectedItems == reviewedItems
+                current.wrapped == app.wrapped && appState.selectedItems == reviewedItems &&
+                (!filesOnly || (!brew && current.bundleIdentifier == app.bundleIdentifier && current.appVersion == app.appVersion))
         }
         func changed() {
             GlobalConsoleManager.shared.appendOutput("✗ \(app.appName) — " + String(localized: "The installation changed or could not be verified. Refresh before retrying.") + "\n",
@@ -254,6 +256,11 @@ struct FilesView: View {
         let fileClaim = removesBundle ? reviewedTarget.map {
             HomebrewController.FileRemoval(target: $0, selectedBundles: selectedBundles)
         } : nil
+        if (brew && filesOnly) || (removesBundle && fileClaim == nil && app.cask != nil) {
+            GlobalConsoleManager.shared.appendOutput("✗ \(app.appName) — Could not verify the Homebrew receipt or app link for this action. No files were moved.\n",
+                                                     source: CurrentPage.applications.title)
+            return
+        }
         if removesBundle, fileClaim == nil || fileClaim?.target != HomebrewController.shared.fileTarget(for: app) {
             return changed()
         }
