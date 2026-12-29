@@ -8,7 +8,9 @@ import Combine
     init(_ owner: UpdateManager) { self.owner = owner }
     func updateApp(adamID: UInt64, appPath: URL, isIOSApp: Bool, progress: (Double, String) -> Void) async throws {
         owner.observeOtherSource?(owner.totalAppsToUpdate, owner.completedAppsCount, owner.updateAllProgress)
+        progress(0.45, "Downloading")
         if owner.pauseStore { await withCheckedContinuation { owner.storeGate = $0 } }
+        if owner.failStore { throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Store interrupted"]) }
         progress(1, "Completed")
     }
 }
@@ -1201,8 +1203,150 @@ extension HomebrewPinTests {
         return failures
     }
 
+    static func checkSourceState(_ check: (Bool, String) -> Void) async throws {
+        let state = HomebrewOperations.shared
+        let link = "Caskroom/sample/1,42/Chosen.app"
+        let plain = sampleApp(cask: nil, name: "Chosen")
+        let adopted = sampleApp(cask: "sample", name: "Chosen")
+        let peer = sampleApp(cask: nil, name: "Other/Chosen")
+        let blockers = ["One", "Two", "Three"].map { SparkleUpdateChecker.offer(sampleApp(cask: nil, name: $0)) }
+        typealias Driver = SparkleUpdateDriver
+        for route in ["queued", "removed", "store", "store removal", "success"] {
+            let updater = UpdateManager()
+            updater.observePins()
+            let sparkle = route == "queued" || route == "removed"
+            let source: UpdateSource = sparkle ? .sparkle : .appStore
+            let target = SparkleUpdateChecker.offer(plain, source: source)
+            AppState.shared.sortedApps = [plain]
+            Driver.started = []
+            precondition(state.upgrades.linkedCasks.isEmpty)
+            updater.pauseStore = true
+            updater.failStore = route != "success"
+            updater.updatesBySource[source] = (sparkle ? blockers : []) + [target]
+            let work = Task { await updater.updateAll(source: source) }
+            try await waitUntil { sparkle ? Driver.running.count == 3 :
+                updater.storeGate != nil && updater.updatesBySource[source]?.first?.progress == 0.45 }
+            precondition(state.upgrades.claims([plain.path.brewBundleURL]) && !state.upgrades.isBusy(cask))
+            try files.createSymbolicLink(atPath: link, withDestinationPath: plain.path.path)
+            AppState.shared.sortedApps = [adopted]
+            await updater.scanIfNeeded(sources: [.homebrew])
+            let brew = updater.updatesBySource[.homebrew]!.first!
+            check(updater.detailDisabled(brew) && updater.totalUpdateCount == 0 && updater.toolbarDisabled(),
+                  "T06 occupied path before Browse \(route)")
+            await updater.updateApp(brew)
+            await updater.updateAll(source: .homebrew)
+            await updater.updateSelectedApps()
+            let removed = route == "removed" || route == "store removal"
+            if removed { state.installationChanged.send(cask) }
+            let live = updater.updatesBySource[source]?.first { $0.id == target.id }
+            check(commands().isEmpty && live?.status == .downloading && (sparkle || live?.progress == 0.45),
+                  "T06 progress retained \(route)")
+            if sparkle {
+                Driver.running.removeValue(forKey: Driver.started.first!)!(false, CancellationError())
+                try await waitUntil { Driver.started.count == 4 || !state.upgrades.claims([plain.path.brewBundleURL]) }
+                check(Driver.started.contains("Chosen") == !removed, "T06 dispatch \(route)")
+                Driver.running.removeValue(forKey: "Chosen")?(true, nil)
+                for callback in Driver.running.values { callback(false, CancellationError()) }
+                Driver.running = [:]
+            } else {
+                updater.storeGate?.resume()
+            }
+            await work.value
+            try await waitUntil { state.upgrades.appPaths.isEmpty }
+            if !sparkle && updater.failStore {
+                check(updater.updatesBySource[source]?.first?.status == .failed("Store interrupted") &&
+                      (removed || updater.canStartUpdate(brew)), "T06b failure and eligibility \(route)")
+            } else {
+                check(updater.updatesBySource[.homebrew]?.isEmpty == true &&
+                      updater.updatesBySource[source]?.contains(target) == false, "T06 retire stale offers \(route)")
+            }
+            try files.removeItem(atPath: link)
+        }
+
+        // The link appears after the shell was reserved. A busy path cannot
+        // stand in for a changed installation, or consume an existing retry.
+        let updater = UpdateManager()
+        updater.observePins()
+        let lease = UUID()
+        await updater.scanForUpdates()
+        var retry = updater.updatesBySource[.homebrew]!.first!
+        retry.status = .failed("original diagnostic")
+        updater.updatesBySource[.homebrew] = [retry]
+        try hold("shell")
+        let task = Task { await updater.updateApp(retry) }
+        try await waitForChild("shell")
+        try files.createSymbolicLink(atPath: link, withDestinationPath: plain.path.path)
+        state.upgrades.appPaths[lease] = [plain.path.brewBundleURL]
+        try files.removeItem(atPath: "gate-shell-active")
+        await task.value
+        check(commands().isEmpty && updater.updatesBySource[.homebrew]?.first?.status == retry.status &&
+              !updater.canStartUpdate(retry) && updater.lastScanDate != nil, "T06 busy at dispatch preserves retry")
+        state.upgrades.appPaths[lease] = [peer.path.brewBundleURL]
+        check(updater.totalUpdateCount == 1, "T06 same filename elsewhere")
+        state.upgrades.appPaths[lease] = nil
+        try files.removeItem(atPath: link)
+    }
+
+    static func checkCurrentSources(_ check: (Bool, String) -> Void) async throws {
+        let verified = sampleApp(cask: "sample")
+        let store = sampleApp(cask: "unknown-store", name: "Store", store: true)
+        let stale = sampleApp(cask: "unknown", name: "Unknown")
+        let skipped = sampleApp(cask: nil, name: "UnknownFeed")
+        AppState.shared.sortedApps = [verified, store, stale, skipped]
+        let updater = UpdateManager()
+        func current() -> Set<URL> { Set(updater.updatesBySource[.current, default: []].map(\.appInfo.path)) }
+        VersionProbe.version = "current"
+        SparkleUpdateChecker.offers = []
+        AppStoreUpdateChecker.offers = []
+        await updater.scanIfNeeded()
+        check(current() == [verified.path], "T07 only checked Brew app")
+        let before = updater.updatesBySource[.current]?.first { $0.appInfo.path == verified.path }?.id
+        VersionProbe.checked = []
+        // A reload creates a fresh AppInfo UUID even for an unchanged bundle.
+        AppState.shared.sortedApps[0] = sampleApp(cask: "sample")
+        updater.checkSparkle = true
+        updater.includeSparklePreReleases = true
+        await updater.scanIfNeeded(sources: [.sparkle])
+        check(current() == [verified.path] && VersionProbe.checked.isEmpty &&
+              updater.updatesBySource[.current]?.first?.id == before, "T07 selective prerelease retains Brew")
+        updater.checkAppStore = true
+        AppStoreUpdateChecker.current = [store.path]
+        let calls = SparkleUpdateChecker.checks
+        await updater.scanIfNeeded(sources: [.appStore])
+        check(current() == [verified.path, store.path] && VersionProbe.checked.isEmpty && SparkleUpdateChecker.checks == calls,
+              "T07 selective Store retains Brew and adds verified Store")
+        updater.checkHomebrew = false
+        SparkleUpdateChecker.current = [verified.path]
+        await updater.scanForUpdates()
+        check(current() == [verified.path, store.path] && VersionProbe.checked.isEmpty, "T07 Homebrew off")
+        let storeChecks = AppStoreUpdateChecker.checks
+        SparkleUpdateChecker.current = []
+        SparkleUpdateChecker.offers = [SparkleUpdateChecker.offer(verified)]
+        await updater.scanIfNeeded(sources: [.sparkle])
+        check(current() == [store.path] && updater.totalUpdateCount == 1, "T07 new offer replaces Current")
+        SparkleUpdateChecker.offers = []
+        await updater.scanIfNeeded(sources: [.sparkle])
+        check(current() == [store.path] && storeChecks == AppStoreUpdateChecker.checks, "T07 no result does not mean current")
+        updater.checkHomebrew = true
+        updater.checkSparkle = false
+        updater.checkAppStore = false
+        VersionProbe.version = ""
+        await updater.scanForUpdates()
+        check(current().isEmpty && VersionProbe.checked.contains(cask), "T07 unverifiable version")
+        VersionProbe.version = "2"
+        SparkleUpdateChecker.offers = nil
+        AppStoreUpdateChecker.current = []
+        AppState.shared.sortedApps = []
+    }
+
     static func checkQueuedDrivers() async throws {
         var failures = 0
+        func check(_ ok: Bool, _ label: String) {
+            print(ok ? "PASS" : "FAIL", label)
+            if !ok { failures += 1 }
+        }
+        try await checkSourceState(check)
+        try await checkCurrentSources(check)
         let names = ["amber", "cedar", "lumen", "moss"]
         let apps = names.map { sampleApp(cask: $0, name: $0) }
         AppState.shared.sortedApps = apps

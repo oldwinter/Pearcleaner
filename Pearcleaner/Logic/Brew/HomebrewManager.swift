@@ -144,6 +144,7 @@ class HomebrewManager: ObservableObject {
             self?.clearOutdatedStatus(for: id)
             // An offer is not an installation receipt. Re-read the installed
             // version on the next Browse visit, including after Apps Updater.
+            self?.installationRevision += 1
             self?.hasLoadedInstalledPackages = false
         }.store(in: &observations)
     }
@@ -173,6 +174,7 @@ class HomebrewManager: ObservableObject {
     @Published var allAvailableCasks: [HomebrewSearchResult] = []
 
     // Track if initial data has been loaded for session
+    private var installationRevision = 0
     var hasLoadedInstalledPackages: Bool = false
     var hasLoadedAvailablePackages: Bool = false
     @Published var isLoadingAvailablePackages: Bool = false
@@ -505,6 +507,7 @@ class HomebrewManager: ObservableObject {
 
     /// Keep the previous list visible until the requested scans have succeeded.
     private func refreshPackages(targets: Set<HomebrewPackageID>?) async {
+        let revision = installationRevision
         let scan = refreshes.beginScan()
         let needsFormulae = targets?.contains { !$0.isCask } ?? true
         let needsCasks = targets?.contains { $0.isCask } ?? true
@@ -519,6 +522,9 @@ class HomebrewManager: ObservableObject {
             return
         }
 
+        // A change during disk reads invalidates this snapshot. Removals
+        // published by replacingPackages below are already reflected in it.
+        let stillCurrent = revision == installationRevision
         refreshes.beginCheck(scan, targets: targets)
         let currentFormulae = formulae.filter { refreshes.owns($0.id, scan: scan) }
             .map { refreshes.applyingPin(to: $0, scan: scan) }
@@ -544,7 +550,7 @@ class HomebrewManager: ObservableObject {
         // Publish the accepted disk snapshot before the network check can suspend.
         updateInstalledCategories()
         if targets == nil {
-            hasLoadedInstalledPackages = true
+            if stillCurrent { hasLoadedInstalledPackages = true }
             // Keep the initial list responsive while the version check runs.
             Task {
                 await checkVersions(formulae: currentFormulae, casks: currentCasks, scan: scan)

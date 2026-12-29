@@ -957,10 +957,17 @@ class HomebrewController: ObservableObject {
         }
     }
 
+    // A competing lease is temporary. Preserve the existing diagnostic
+    // for other callers without broadcasting a change of installation.
+    struct AppInUse: LocalizedError {
+        let id: HomebrewPackageID
+        var errorDescription: String? { HomebrewInstallationChanged(id: id).errorDescription }
+    }
+
     @MainActor private func checkAppClaim(_ id: HomebrewPackageID) throws {
         let state = HomebrewOperations.shared.upgrades
         if id.isCask, !state.appPaths.isEmpty, state.claims(caskBundlePaths(id)) {
-            throw HomebrewInstallationChanged(id: id)
+            throw AppInUse(id: id)
         }
     }
 
@@ -1790,7 +1797,7 @@ class HomebrewController: ObservableObject {
     /// Get outdated packages using hybrid approach: API for core packages, .rb file reading for tap packages
     /// Much faster than `brew outdated` (~3.5x speedup) for core packages, accurate for tap packages
     /// Returns only packages that have updates available
-    func getOutdatedPackagesHybrid(formulae: [InstalledPackage], casks: [InstalledPackage]) async -> [HomebrewOutdatedPackage] {
+    func getOutdatedPackagesHybrid(formulae: [InstalledPackage], casks: [InstalledPackage], onCurrent: ((HomebrewPackageID) -> Void)? = nil) async -> [HomebrewOutdatedPackage] {
         var seen = Set<HomebrewPackageID>()
         let allPackages = (formulae + casks).filter { seen.insert($0.id).inserted }
         logger.log(.homebrew, "Starting Homebrew update check for \(allPackages.count) packages (\(formulae.count) formulae, \(casks.count) casks)")
@@ -1804,7 +1811,7 @@ class HomebrewController: ObservableObject {
         await MainActor.run {
             GlobalConsoleManager.shared.appendOutput("Checking packages via API...\n", source: CurrentPage.homebrew.title)
         }
-        let (coreOutdated, apiFailedPackages) = await checkCorePackagesViaAPI(allPackages.filter { $0.id.tap == nil })
+        let (coreOutdated, apiFailedPackages) = await checkCorePackagesViaAPI(allPackages.filter { $0.id.tap == nil }, onCurrent: onCurrent)
         let manualPackages = allPackages.filter { $0.id.tap != nil } + apiFailedPackages
 
         logger.log(.homebrew, "  API check complete: \(coreOutdated.count) outdated, \(apiFailedPackages.count) API failures")
@@ -1815,7 +1822,7 @@ class HomebrewController: ObservableObject {
             await MainActor.run {
                 GlobalConsoleManager.shared.appendOutput("Checking \(manualPackages.count) tap packages...\n", source: CurrentPage.homebrew.title)
             }
-            let tapOutdated = await checkTapPackagesManually(manualPackages)
+            let tapOutdated = await checkTapPackagesManually(manualPackages, onCurrent: onCurrent)
             logger.log(.homebrew, "  Manual tap check complete: \(tapOutdated.count) outdated")
 
             let totalOutdated = coreOutdated.count + tapOutdated.count
@@ -1842,7 +1849,7 @@ class HomebrewController: ObservableObject {
 
     /// Check core Homebrew packages using public API (fast)
     /// Returns tuple: (outdatedPackages, apiFailedPackages)
-    private func checkCorePackagesViaAPI(_ packages: [InstalledPackage]) async -> (outdated: [HomebrewOutdatedPackage], apiFailed: [InstalledPackage]) {
+    private func checkCorePackagesViaAPI(_ packages: [InstalledPackage], onCurrent: ((HomebrewPackageID) -> Void)?) async -> (outdated: [HomebrewOutdatedPackage], apiFailed: [InstalledPackage]) {
         // Fetch latest versions from API using parallel requests
         let latestVersions = await withTaskGroup(of: (HomebrewPackageID, String?, String?).self) { group in
             for package in packages {
@@ -1994,6 +2001,7 @@ class HomebrewController: ObservableObject {
                                 }
                             }
                         }
+                        if !isOutdated { onCurrent?(package.id) }
                     }
                 } else {
                     // Formulae: Use PkgVersion for revision-aware comparison (no stripping)
@@ -2030,7 +2038,7 @@ class HomebrewController: ObservableObject {
 
     /// Check tap packages by reading their .rb files directly (accurate, like Homebrew does)
     /// Lazy-loads tap info from INSTALL_RECEIPT.json on-demand
-    private func checkTapPackagesManually(_ packages: [InstalledPackage]) async -> [HomebrewOutdatedPackage] {
+    private func checkTapPackagesManually(_ packages: [InstalledPackage], onCurrent: ((HomebrewPackageID) -> Void)?) async -> [HomebrewOutdatedPackage] {
         var outdatedPackages: [HomebrewOutdatedPackage] = []
 
         for package in packages {
@@ -2124,6 +2132,11 @@ class HomebrewController: ObservableObject {
 
             // Only add if truly outdated
             guard available > installed else {
+                if package.isCask, let onCurrent,
+                   !Version(versionNumber: installedVersion.stripBrewRevisionSuffix(), buildNumber: nil).isEmpty,
+                   !Version(versionNumber: baseVersion, buildNumber: nil).isEmpty {
+                    onCurrent(package.id)
+                }
                 logger.log(.homebrew, "    ✓ Up to date")
                 continue
             }

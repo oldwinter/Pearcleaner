@@ -27,6 +27,7 @@ struct UserDefaults {
     var scanningSources: Set<UpdateSource> = []
     var ignoredApps: [String: [String: String?]] = [:]
     var observeOtherSource: ((Int, Int, Double) -> Void)?
+    var failStore = false
     var pauseStore = false
     var storeGate: CheckedContinuation<Void, Never>?
     var pauseRefresh = false
@@ -35,8 +36,8 @@ struct UserDefaults {
     var currentScanTask: Task<Void, Never>?
     var hiddenApps: [String: UpdateSource] = [:]
     let showAutoUpdatesInHomebrew = true
-    let includeSparklePreReleases = false
-    let checkAppStore = false, checkSparkle = false, checkHomebrew = true, debugLogging = false
+    var includeSparklePreReleases = false
+    var checkAppStore = false, checkSparkle = false, checkHomebrew = true, debugLogging = false
     var lastScanDate: Date?
     var refreshed = 0
     func refreshApps(updatedApp: AppInfo) async {
@@ -75,19 +76,28 @@ final class AppState {
 }
 @MainActor enum AppStoreUpdateChecker {
     static var offers: [UpdateableApp]?
-    static func checkForUpdates(apps: [AppInfo]) async -> [UpdateableApp] { offers! }
+    static var current = Set<URL>()
+    static var checks = 0
+    static func checkForUpdates(apps: [AppInfo], onCurrent: (@Sendable (URL) -> Void)? = nil) async -> [UpdateableApp] {
+        checks += 1
+        for app in apps where current.contains(app.path) { onCurrent?(app.path) }
+        return offers!
+    }
 }
 @MainActor enum SparkleUpdateChecker {
     static var checks = 0
     static var duringCheck: (() -> Void)?
     static var pause = false
     static var gate: CheckedContinuation<[UpdateableApp], Never>?
-    static func checkForUpdates(apps: [AppInfo], includePreReleases: Bool) async -> [UpdateableApp] {
+    static var current = Set<URL>()
+    static var offers: [UpdateableApp]?
+    static func checkForUpdates(apps: [AppInfo], includePreReleases: Bool, onCurrent: (@Sendable (URL) -> Void)? = nil) async -> [UpdateableApp] {
+        for app in apps where current.contains(app.path) { onCurrent?(app.path) }
         checks += 1
         if pause { return await withCheckedContinuation { gate = $0 } }
         await Task.yield()
         duringCheck?()
-        return [offer(apps[0])]
+        return offers ?? [offer(apps[0])]
     }
     static func offer(_ app: AppInfo, source: UpdateSource = .sparkle) -> UpdateableApp {
         UpdateableApp(appInfo: app, availableVersion: "2", availableBuildNumber: nil, source: source,
@@ -111,9 +121,14 @@ extension HomebrewController {
         return []
     }
 
-    func getOutdatedPackagesHybrid(formulae: [InstalledPackage], casks: [InstalledPackage]) async -> [HomebrewOutdatedPackage] {
+    func getOutdatedPackagesHybrid(formulae: [InstalledPackage], casks: [InstalledPackage], onCurrent: ((HomebrewPackageID) -> Void)? = nil) async -> [HomebrewOutdatedPackage] {
         await MainActor.run { VersionProbe.checked += (formulae + casks).map(\.id) }
         let version = await VersionProbe.result()
+        if version.isEmpty { return [] } // Unavailable lookup
+        if version == "current" {
+            casks.forEach { onCurrent?($0.id) }
+            return []
+        }
         return (formulae + casks).map { HomebrewOutdatedPackage(id: $0.id, installedVersion: "1", availableVersion: version) }
     }
 }
@@ -185,11 +200,11 @@ struct HomebrewPinTests {
         if files.fileExists(atPath: "interrupt-\(args[0])") { exit(25) }
     }
 
-    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false, id: UUID = UUID()) -> AppInfo {
+    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false, id: UUID = UUID(), store: Bool = false) -> AppInfo {
         AppInfo(
             id: id, path: URL(fileURLWithPath: home + "/\(name).app"), bundleIdentifier: "invalid.example.\(name)",
             appName: "Sample", appVersion: "1", appBuildNumber: nil, appIcon: nil, webApp: false, wrapped: wrapped,
-            system: false, arch: .universal, cask: cask, steam: false, hasSparkle: true, isAppStore: false,
+            system: false, arch: .universal, cask: cask, steam: false, hasSparkle: !store, isAppStore: store,
             adamID: nil, autoUpdates: auto, bundleSize: 0, lipoSavings: nil, fileSize: [:], fileIcon: [:],
             creationDate: nil, contentChangeDate: nil, lastUsedDate: nil, dateAdded: nil, entitlements: nil, teamIdentifier: nil
         )
@@ -487,6 +502,7 @@ struct HomebrewPinTests {
                 precondition(updater.refreshGate != nil)
                 expect(manager.upgrades.isBusy(cask) && manager.prepareUninstall(cask) == nil,
                        "Brew remains reserved until the app refresh finishes")
+                updater.pauseRefresh = false // Only hold the Brew refresh, not the following Store completion.
                 updater.refreshGate?.resume()
             }
             for _ in 0..<400 {

@@ -41,7 +41,7 @@ class SparkleUpdateChecker {
 
     /// Check for Sparkle updates using SPUUpdater directly
     /// Only start Sparkle after resolving a valid HTTP(S) feed for a third-party app.
-    static func checkForUpdates(apps: [AppInfo], includePreReleases: Bool) async -> [UpdateableApp] {
+    static func checkForUpdates(apps: [AppInfo], includePreReleases: Bool, onCurrent: (@Sendable (URL) -> Void)? = nil) async -> [UpdateableApp] {
         logger.log(.sparkle, "Starting Sparkle update check for \(apps.count) apps (includePreReleases: \(includePreReleases))")
         await GlobalConsoleManager.shared.appendOutput("Checking for Sparkle updates (\(apps.count) apps)...\n", source: CurrentPage.updater.title)
 
@@ -78,7 +78,7 @@ class SparkleUpdateChecker {
             let batchResults = await withTaskGroup(of: UpdateableApp?.self) { group in
                 for (appInfo, bundle, feedURL) in batch {
                     group.addTask {
-                        await Self.checkSingleApp(appInfo: appInfo, bundle: bundle, feedURL: feedURL, includePreReleases: includePreReleases)
+                        await Self.checkSingleApp(appInfo: appInfo, bundle: bundle, feedURL: feedURL, includePreReleases: includePreReleases, onCurrent: onCurrent)
                     }
                 }
 
@@ -101,7 +101,7 @@ class SparkleUpdateChecker {
     }
 
     /// Check a single app for updates using SPUUpdater
-    private static func checkSingleApp(appInfo: AppInfo, bundle: Bundle, feedURL: URL, includePreReleases: Bool) async -> UpdateableApp? {
+    private static func checkSingleApp(appInfo: AppInfo, bundle: Bundle, feedURL: URL, includePreReleases: Bool, onCurrent: (@Sendable (URL) -> Void)?) async -> UpdateableApp? {
         // Directly proceed with Sparkle check (no pre-flight URL check)
         // Users can hide slow/problematic apps using the eye button to prevent future checks
         let result = await withCheckedContinuation { continuation in
@@ -114,6 +114,11 @@ class SparkleUpdateChecker {
                     currentMacOSVersion: Self.currentMacOSVersion
                 ) { result in
                     continuation.resume(returning: result)
+                }
+                operation.onNoUpdate = { reason in
+                    if reason == .onLatestVersion || reason == .onNewerThanLatestVersion {
+                        onCurrent?(appInfo.path)
+                    }
                 }
                 operation.start()
             }
@@ -131,6 +136,7 @@ class SparkleUpdateChecker {
 
 /// Manages a single SPUUpdater instance to check for updates
 private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelegate {
+    var onNoUpdate: ((SPUNoUpdateFoundReason) -> Void)?
     private let appInfo: AppInfo
     private let bundle: Bundle
     private let feedURL: URL
@@ -404,6 +410,7 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
             SparkleUpdateChecker.logger.log(.sparkle, "  → No update needed: \(reasonDesc)")
 
             if let item = latestItem {
+                onNoUpdate?(reason)
                 let latestVersion = item.displayVersionString
                 let latestBuild = item.versionString
                 SparkleUpdateChecker.logger.log(.sparkle, "     Latest in feed: \(latestVersion) (build: \(latestBuild))")

@@ -88,6 +88,8 @@ struct UpdateableApp: Identifiable, Hashable {
     // Cached Sparkle appcast item (for consistent version selection between check and install)
     let appcastItem: SUAppcastItem?
 
+    // Only a Current row carries successful comparisons across partial scans.
+    var currentSources = Set<UpdateSource>()
     var homebrewPackageID: HomebrewPackageID?
     var homebrewSelection: (root: UInt64, versions: [String: UInt64])?
 

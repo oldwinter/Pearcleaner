@@ -19,7 +19,7 @@ class HomebrewUpdateChecker {
     // Keep the scope of the actual lookup alongside its offers. An omitted
     // or unreadable receipt cannot establish that an app is up to date.
     static func scan(apps: [AppInfo], includeFormulae: Bool, showAutoUpdatesInHomebrew: Bool) async
-        -> (updates: [UpdateableApp], checkedCasks: Set<String>) {
+        -> (updates: [UpdateableApp], currentPaths: Set<URL>) {
         await GlobalConsoleManager.shared.appendOutput("Checking for Homebrew updates...\n", source: CurrentPage.updater.title)
 
         // Filter apps that have a cask identifier
@@ -107,13 +107,24 @@ class HomebrewUpdateChecker {
         await GlobalConsoleManager.shared.appendOutput(")...\n", source: CurrentPage.updater.title)
 
         guard !Task.isCancelled, !installedFormulae.isEmpty || !installedCasks.isEmpty else { return ([], []) }
-        let checked = Set(installedCasks.flatMap { package in
-            [package.name, (package.id.tap ?? "homebrew/cask") + "/" + package.name]
-        })
+        // An empty list of offers can also mean lookup failure. Only use
+        // comparisons the API or tap checker actually completed.
+        var current = Set<HomebrewPackageID>()
         let outdatedPackages = await HomebrewController.shared.getOutdatedPackagesHybrid(
             formulae: installedFormulae,
-            casks: installedCasks
+            casks: installedCasks,
+            onCurrent: { current.insert($0) }
         ).filter { installations[$0.id] != nil && !HomebrewController.shared.isPinned($0.id) }
+        // A token alone cannot distinguish two copies of an app.
+        let tokens = Set(current.flatMap { [$0.name, ($0.tap ?? "homebrew/cask") + "/" + $0.name] })
+        let candidates = brewApps.filter { $0.cask.map(tokens.contains) == true }
+        var checked = Set<URL>()
+        let byName = Dictionary(grouping: candidates) { $0.cask?.split(separator: "/").last }
+        for matches in byName.values {
+            guard matches.count == 1, let app = matches.first,
+                  !Version(versionNumber: app.appVersion.stripBrewRevisionSuffix(), buildNumber: nil).isEmpty else { continue }
+            checked.insert(app.path)
+        }
 
         guard !outdatedPackages.isEmpty else {
             await GlobalConsoleManager.shared.appendOutput("No updates found for the unpinned Homebrew packages checked\n", source: CurrentPage.updater.title)
@@ -140,8 +151,10 @@ class HomebrewUpdateChecker {
 
             // Only add if truly outdated (available > installed)
             // Homebrew's .metadata/ record is ignored for comparison (can be stale if app auto-updated)
-            guard !installed.isEmpty && !available.isEmpty && available > installed else {
-                continue  // Skip if versions are equal, invalid, or installed is newer
+            guard !installed.isEmpty && !available.isEmpty else { continue }
+            guard available > installed else {
+                checked.insert(appInfo.path)
+                continue
             }
 
             // Keep actual version from Info.plist for accurate UI display

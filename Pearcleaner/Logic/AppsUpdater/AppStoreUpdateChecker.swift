@@ -23,7 +23,7 @@ class AppStoreUpdateChecker {
         return app.wrapped
     }
 
-    static func checkForUpdates(apps: [AppInfo]) async -> [UpdateableApp] {
+    static func checkForUpdates(apps: [AppInfo], onCurrent: (@Sendable (URL) -> Void)? = nil) async -> [UpdateableApp] {
         guard !apps.isEmpty else { return [] }
 
         logger.log(.appStore, "Starting App Store update check for \(apps.count) apps")
@@ -36,7 +36,7 @@ class AppStoreUpdateChecker {
         return await withTaskGroup(of: [UpdateableApp].self) { group in
             for chunk in chunks {
                 group.addTask {
-                    await checkChunk(chunk: chunk)
+                    await checkChunk(chunk: chunk, onCurrent: onCurrent)
                 }
             }
 
@@ -57,11 +57,11 @@ class AppStoreUpdateChecker {
     }
 
     /// Check a chunk of apps for updates concurrently
-    private static func checkChunk(chunk: [AppInfo]) async -> [UpdateableApp] {
+    private static func checkChunk(chunk: [AppInfo], onCurrent: (@Sendable (URL) -> Void)?) async -> [UpdateableApp] {
         await withTaskGroup(of: UpdateableApp?.self) { group in
             for app in chunk {
                 group.addTask {
-                    await checkSingleApp(app: app)
+                    await checkSingleApp(app: app, onCurrent: onCurrent)
                 }
             }
 
@@ -78,7 +78,7 @@ class AppStoreUpdateChecker {
     }
 
     /// Check a single app for updates
-    private static func checkSingleApp(app: AppInfo) async -> UpdateableApp? {
+    private static func checkSingleApp(app: AppInfo, onCurrent: (@Sendable (URL) -> Void)?) async -> UpdateableApp? {
         logger.log(.appStore, "Checking: \(app.appName) (\(app.bundleIdentifier))")
 
         // OPTIMIZATION: Try direct adamID lookup first if available (much faster than bundleID search)
@@ -153,6 +153,7 @@ class AppStoreUpdateChecker {
             )
         }
 
+        onCurrent?(app.path)
         logger.log(.appStore, "  ✓ Up to date")
         return nil
     }

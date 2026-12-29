@@ -93,7 +93,36 @@ struct HomebrewManagerTests {
             await manager.refreshSpecificPackages([formula])
             precondition(manager.installedPackage(for: formula)?.isPinned == brew.isPinned(formula))
         }
+        await checkBrowseInvalidation(cask)
         print("Homebrew uninstall, upgrade, retry, pin and overlapping refresh checks passed")
+    }
+
+    static func checkBrowseInvalidation(_ id: HomebrewPackageID) async {
+        let brew = HomebrewController.shared
+        var failed = false
+        for replacement in ["2", nil] {
+            let manager = makeManager()
+            brew.installed = [id: "1"]
+            await manager.loadInstalledPackages()
+            await wait { !manager.isLoadingPackages }
+            precondition(manager.hasLoadedInstalledPackages)
+            brew.pauseScanOnCasks = true
+            let old = Task { await manager.loadInstalledPackages() }
+            await wait { brew.scanGate != nil }
+            brew.installed[id] = replacement
+            HomebrewOperations.shared.installationChanged.send(id)
+            precondition(!manager.hasLoadedInstalledPackages)
+            brew.resumeScan()
+            await old.value
+            await wait { !manager.isLoadingPackages }
+            let stale = !manager.hasLoadedInstalledPackages
+            if stale { await manager.loadInstalledPackages() } // Browse on entry
+            await wait { !manager.isLoadingPackages }
+            let ok = stale && manager.hasLoadedInstalledPackages && manager.installedPackage(for: id)?.version == replacement
+            print(ok ? "PASS" : "FAIL", "T08 Browse reload", replacement ?? "removed")
+            failed = failed || !ok
+        }
+        if failed { exit(1) }
     }
 
     static func checkBatch(_ formula: HomebrewPackageID, _ cask: HomebrewPackageID) async throws {
