@@ -19564,6 +19564,7 @@
       }
     },
     "Could not verify the Homebrew version. Pin controls are unavailable." : {
+      "comment" : "Added by oldwinter for Homebrew cask pins in this fork. Pinning keeps a package at its installed version.",
       "localizations" : {
         "en" : {
           "stringUnit" : {

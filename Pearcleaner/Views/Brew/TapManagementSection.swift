@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 10/01/25.
+//  Modified by oldwinter to keep tap uninstalls tied to the selected installation.
 //
 
 import SwiftUI
@@ -507,7 +508,7 @@ struct TapPackageRowView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("Uninstall package")
-                    .disabled(brewManager.upgrades.isBusy(packageID))
+                    .disabled(brewManager.upgrades.isBusy(packageID) || brewManager.installedPackage(for: packageID)?.installation == nil)
                 }
             } else {
                 Button("Install") {

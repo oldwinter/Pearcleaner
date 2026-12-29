@@ -58,9 +58,10 @@ final class HomebrewOperations: ObservableObject {
             let previous = oldValue.busyCasks
             for id in previous.subtracting(busy) { occupiedPaths[id] = nil }
             for id in busy.subtracting(previous) {
-                occupiedPaths[id] = HomebrewController.shared.caskBundlePaths(id).union(
-                    AppState.shared.sortedApps.compactMap { id.matchesCask($0.cask) ? $0.path : nil }
-                )
+                let links = HomebrewController.shared.caskBundlePaths(id)
+                occupiedPaths[id] = links.isEmpty ? Set(AppState.shared.sortedApps.compactMap {
+                    id.matchesCask($0.cask) ? $0.path.brewBundleURL : nil
+                }) : links
             }
         }
     }
@@ -102,7 +103,7 @@ final class HomebrewOperations: ObservableObject {
 
     func beginTemporaryUnpin(_ id: HomebrewPackageID) {
         temporaryPins[id] = occupiedPaths[id] ?? HomebrewController.shared.caskBundlePaths(id).union(
-            AppState.shared.sortedApps.compactMap { id.matchesCask($0.cask) ? $0.path : nil }
+            AppState.shared.sortedApps.compactMap { id.matchesCask($0.cask) ? $0.path.brewBundleURL : nil }
         )
         NotificationCenter.default.post(name: .homebrewPinsChanged, object: Set([id]))
     }
@@ -212,11 +213,16 @@ class HomebrewManager: ObservableObject {
         beforeLaunch: @MainActor () throws -> Void
     ) async throws {
         try upgrades.checkInstallation(id)
+        var launched = false
         do {
-            try await HomebrewController.shared.setPinned(pinned, for: id, using: support, beforeLaunch: beforeLaunch)
+            try await HomebrewController.shared.setPinned(pinned, for: id, using: support) {
+                try beforeLaunch()
+                launched = true
+            }
         } catch {
-            // A failed or interrupted command can still have changed the link.
-            try publishPin(HomebrewController.shared.isPinned(id), for: id)
+            // Only our own attempted write may need reconciliation. Never
+            // publish a replacement's marker or mask the original failure.
+            if launched { try? publishPin(HomebrewController.shared.isPinned(id), for: id) }
             throw error
         }
         try publishPin(pinned, for: id)
@@ -236,7 +242,8 @@ class HomebrewManager: ObservableObject {
     }
 
     func canUpgradeInBatch(_ id: HomebrewPackageID) -> Bool {
-        !upgrades.isBusy(id) && installedPackage(for: id)?.isPinned == false
+        guard !upgrades.isBusy(id), let package = installedPackage(for: id) else { return false }
+        return package.installation != nil && !package.isPinned
     }
 
     func beginBatchUpgrade(_ ids: [HomebrewPackageID]) -> [HomebrewPackageID] {
@@ -358,7 +365,9 @@ class HomebrewManager: ObservableObject {
         // A later full scan can supersede the targeted check while it is pending.
         if upgradeError == nil { operations.installationChanged.send(id) }
         // Even an interrupted unpin may already have removed the link.
-        if unpinStarted && !HomebrewController.shared.isPinned(id) {
+        if unpinStarted && HomebrewController.shared.isPinned(id) {
+            try publishPin(true, for: id)
+        } else if unpinStarted {
             do {
                 // Cancellation of the upgrade must not cancel the restore as well.
                 try await Task {
@@ -368,10 +377,13 @@ class HomebrewManager: ObservableObject {
                     }
                 }.value
             } catch {
-                // An external pin during shell setup already restored the marker.
-                if !(error is CancellationError && HomebrewController.shared.isPinned(id)) {
+                // A marker is shared by short name across taps. It counts as
+                // recovery only if the very same installation is still present.
+                guard error is CancellationError, HomebrewController.shared.isPinned(id),
+                      (try? operations.checkUpgrade(id)) != nil else {
                     throw PinRestoreError(id: id, upgradeError: upgradeError, pinError: error)
                 }
+                try publishPin(true, for: id)
             }
         }
         if let upgradeError { throw upgradeError }
@@ -508,6 +520,11 @@ class HomebrewManager: ObservableObject {
         }
         if needsCasks {
             installedCasks = replacingPackages(in: installedCasks, with: currentCasks, scan: scan)
+            var links: [URL: HomebrewPackageID] = [:]
+            for package in installedCasks {
+                for path in package.bundlePaths { links[path] = package.id }
+            }
+            upgrades.linkedCasks = links
         }
         let changedPins = previousPins.symmetricDifference(allPackages.filter(\.isPinned).map(\.id))
         if !changedPins.isEmpty {
@@ -531,18 +548,23 @@ class HomebrewManager: ObservableObject {
     }
 
     private func replacingPackages(in installed: [InstalledPackage], with refreshed: [InstalledPackage], scan: Int) -> [InstalledPackage] {
-        var combined = installed.filter { !refreshes.owns($0.id, scan: scan) } + refreshed
+        // A new keg can precede its receipt. Such a scan reports a bogus
+        // core ID even for a tapped package. Keep the active selection only
+        // while its own root survives and there is no verified successor.
+        let retained = installed.filter { package in
+            refreshes.owns(package.id, scan: scan) && operations.sameRoot(package.id) &&
+                !refreshed.contains { $0.name == package.name && $0.installation != nil }
+        }
+        let held = Set(retained.map(\.name))
+        for package in retained { refreshes.invalidate(package.id) }
+        let combined = installed.filter { !refreshes.owns($0.id, scan: scan) } +
+            refreshed.filter { !held.contains($0.name) }
         let current = Set(combined.map(\.id))
         for package in installed where !current.contains(package.id) {
-            if operations.sameRoot(package.id),
-               !current.contains(where: { $0.isCask == package.isCask && $0.name == package.name }) {
-                combined.append(package)
-                refreshes.invalidate(package.id)
-                continue
-            }
-            let busy = upgrades.isBusy(package.id)
+            // Retire all sources while the reservation still knows the
+            // bundle paths, even if Stop will skip this queued command.
             upgrades.removed(package.id)
-            if !busy { operations.installationChanged.send(package.id) }
+            operations.installationChanged.send(package.id)
             outdatedPackagesMap[package.id] = nil
         }
         return combined.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
@@ -550,7 +572,9 @@ class HomebrewManager: ObservableObject {
 
     private func checkVersions(formulae: [InstalledPackage], casks: [InstalledPackage], scan: Int) async {
         defer { refreshes.finish(scan) }
-        let outdated = await HomebrewController.shared.getOutdatedPackagesHybrid(formulae: formulae, casks: casks)
+        let outdated = await HomebrewController.shared.getOutdatedPackagesHybrid(
+            formulae: formulae.filter { $0.installation != nil }, casks: casks.filter { $0.installation != nil }
+        )
         outdatedPackagesMap = refreshes.merging(outdated, from: scan, into: outdatedPackagesMap)
         updateInstalledCategories()
     }
@@ -564,6 +588,9 @@ class HomebrewManager: ObservableObject {
                 installedOnRequest: installedOnRequest
             )
             package.installation = HomebrewController.shared.installation(package.id)
+            if cask, package.installation != nil {
+                package.bundlePaths = HomebrewController.shared.caskBundlePaths(package.id)
+            }
             packages[package.id] = package
         }
         return Array(packages.values)

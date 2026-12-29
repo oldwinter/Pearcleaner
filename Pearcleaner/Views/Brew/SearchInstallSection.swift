@@ -583,7 +583,7 @@ struct SearchResultRowView: View {
                     .foregroundStyle(isPinned ? .orange : ThemeColors.shared(for: colorScheme).secondaryText)
             }
             .buttonStyle(.plain)
-            .disabled(!canPin || brewManager.upgrades.isBusy(result.id))
+            .disabled(!canPin || installedPackage?.installation == nil || brewManager.upgrades.isBusy(result.id))
             .accessibilityLabel(isPinned ? Text("Unpin version") : Text("Pin version"))
             .help(isPinned ? "Unpin version" : "Pin version")
         }
@@ -689,7 +689,7 @@ struct SearchResultRowView: View {
 
             // Install/Uninstall/Update action buttons
             actionButtons
-                .disabled(brewManager.upgrades.isBusy(result.id))
+                .disabled(brewManager.upgrades.isBusy(result.id) || (isAlreadyInstalled && installedPackage?.installation == nil))
 
             // Tap indicator, Pin and Info buttons
             secondaryActionButtons

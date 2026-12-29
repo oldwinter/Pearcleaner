@@ -16,6 +16,7 @@ struct AppsUpdaterView: View {
     @EnvironmentObject var updateManager: UpdateManager
     @EnvironmentObject var appState: AppState
     @Environment(\.colorScheme) var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var consoleManager = GlobalConsoleManager.shared
     @State private var searchText = ""
     @State private var hiddenSidebar: Bool = false
@@ -232,6 +233,9 @@ struct AppsUpdaterView: View {
 
 
             }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { updateManager.removePinnedUpdates() }
         }
         .task {
             // Skip scan if background scan already completed

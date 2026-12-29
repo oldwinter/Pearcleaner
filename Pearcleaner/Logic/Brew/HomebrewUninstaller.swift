@@ -68,11 +68,6 @@ class HomebrewUninstaller {
 
             UpdaterDebugLogger.shared.log(.homebrew, "✓ Uninstalled \(name) successfully")
 
-            // Files cleanup has no Browse manager completion callback.
-            if let selected {
-                await MainActor.run { HomebrewOperations.shared.installationChanged.send(selected.id) }
-            }
-
             // Run brew cleanup synchronously (FilesView manages the progress indicator)
             UpdaterDebugLogger.shared.log(.homebrew, "  Running cleanup...")
             _ = try? await HomebrewController.shared.runCleanup()

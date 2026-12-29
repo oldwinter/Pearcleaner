@@ -472,14 +472,36 @@ struct HomebrewUninstallRequest {
     fileprivate let token = UUID()
 }
 
+extension URL {
+    // A bundle moved to Trash leaves a dangling Caskroom link. Never
+    // infer a trailing slash by testing whether its target still exists.
+    var brewBundleURL: URL { URL(fileURLWithPath: standardizedFileURL.path, isDirectory: true) }
+}
+
 struct HomebrewUpgradeState {
+    // A driver can start before an external adoption supplies a cask token.
+    // Use a separate lease per launch, including retries of the same row.
+    var appPaths: [UUID: Set<URL>] = [:]
+    private(set) var linkedTokens: Set<String> = []
+    var linkedCasks: [URL: HomebrewPackageID] = [:] {
+        didSet { linkedTokens = Set(linkedCasks.values.flatMap { [$0.name, $0.fullName] }) }
+    }
+
+    private func hasAppClaim(_ id: HomebrewPackageID) -> Bool {
+        id.isCask && appPaths.values.contains { paths in paths.contains { linkedCasks[$0] == id } }
+    }
+
+    func claims(_ paths: Set<URL>, except lease: UUID? = nil) -> Bool {
+        appPaths.contains { $0.key != lease && !$0.value.isDisjoint(with: paths) }
+    }
+
     private(set) var inProgress = Set<HomebrewPackageID>()
     private enum Command { case running, uninstalling, removed }
     private var commands: [HomebrewPackageID: Command] = [:]
     private var confirmations: [HomebrewPackageID: UUID] = [:]
 
     func isBusy(_ id: HomebrewPackageID) -> Bool {
-        inProgress.contains(id) || commands[id] != nil
+        inProgress.contains(id) || commands[id] != nil || hasAppClaim(id)
     }
 
     var busyCasks: Set<HomebrewPackageID> { inProgress.union(commands.keys).filter(\.isCask) }
@@ -539,7 +561,7 @@ struct HomebrewUpgradeState {
     // The list reserves upgrades (including queued batch members) synchronously.
     // Only the upgrade itself may start a command under that reservation.
     mutating func startCommand(_ id: HomebrewPackageID, upgrading: Bool) -> Bool {
-        guard commands[id] == nil, upgrading || !inProgress.contains(id) else { return false }
+        guard commands[id] == nil, !hasAppClaim(id), upgrading || !inProgress.contains(id) else { return false }
         confirmations[id] = nil
         commands[id] = .running
         return true
@@ -551,7 +573,7 @@ struct HomebrewUpgradeState {
 
     mutating func removed(_ id: HomebrewPackageID) {
         confirmations[id] = nil
-        if isBusy(id) { commands[id] = .removed }
+        if commands[id] != nil || inProgress.contains(id) { commands[id] = .removed }
     }
 
     func checkInstallation(_ id: HomebrewPackageID) throws {
@@ -565,7 +587,7 @@ struct HomebrewUpgradeState {
         outdated: [HomebrewPackageID: OutdatedVersionInfo]
     ) -> [HomebrewPackageID] {
         selection.filter { id in
-            guard outdated[id] != nil, commands[id] == nil, inProgress.insert(id).inserted else { return false }
+            guard outdated[id] != nil, !isBusy(id), inProgress.insert(id).inserted else { return false }
             confirmations[id] = nil
             return true
         }
@@ -591,6 +613,7 @@ struct InstalledPackage: Identifiable, Equatable, Hashable {
     var size: String?       // Human-readable size (e.g., "15 MB") - calculated lazily
     var sizeBytes: Int64?   // Size in bytes for sorting - calculated lazily
     var installation: HomebrewInstallation?
+    var bundlePaths: Set<URL> = []
 
     static func == (lhs: InstalledPackage, rhs: InstalledPackage) -> Bool {
         return lhs.id == rhs.id

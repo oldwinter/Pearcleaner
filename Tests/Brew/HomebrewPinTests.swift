@@ -13,10 +13,10 @@ let home = ProcessInfo.processInfo.environment["HOME"]!
 func isOSArm() -> Bool { true }
 func printOS(_ message: String) {}
 extension String { var sortKey: String { self } }
-enum CurrentPage { case homebrew, updater, sparkle, appStore; var title: String { "Brew" } }
+enum CurrentPage { case homebrew, updater, sparkle, appStore, applications; var title: String { "Brew" } }
 enum Arch { case universal }
 typealias NSImage = Int
-struct SUAppcastItem {}
+struct SUAppcastItem { let displayVersionString = "2", versionString = "2" }
 struct UserDefaults {
     static let standard = Self()
     func object(forKey key: String) -> Any? { false }
@@ -183,10 +183,10 @@ struct HomebrewPinTests {
         if files.fileExists(atPath: "interrupt-\(args[0])") { exit(25) }
     }
 
-    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil) -> AppInfo {
+    static func sampleApp(cask: String?, name: String = "sample", auto: Bool? = nil, wrapped: Bool = false) -> AppInfo {
         AppInfo(
             id: UUID(), path: URL(fileURLWithPath: home + "/\(name).app"), bundleIdentifier: "invalid.example.\(name)",
-            appName: "Sample", appVersion: "1", appBuildNumber: nil, appIcon: nil, webApp: false, wrapped: false,
+            appName: "Sample", appVersion: "1", appBuildNumber: nil, appIcon: nil, webApp: false, wrapped: wrapped,
             system: false, arch: .universal, cask: cask, steam: false, hasSparkle: true, isAppStore: false,
             adamID: nil, autoUpdates: auto, bundleSize: 0, lipoSavings: nil, fileSize: [:], fileIcon: [:],
             creationDate: nil, contentChangeDate: nil, lastUsedDate: nil, dateAdded: nil, entitlements: nil, teamIdentifier: nil
@@ -1169,6 +1169,10 @@ struct HomebrewPinTests {
         try Data().write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/1,42/123/Casks/sample.rb"))
         try Data(#"{"tap":"vendor/apps"}"#.utf8).write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json"))
         try writeReceipt("Cellar/sample/1", tap: "homebrew/core")
+        if home.hasSuffix("/queue") { return try await checkQueuedDrivers() }
+        if home.hasSuffix("/files") { return try await checkFileRemoval() }
+        if home.hasSuffix("/receipts") { return try await checkReceipts() }
+        if home.hasSuffix("/adoption") { return try await checkAdoption() }
         if home.hasSuffix("/ownership") { return try await checkOwnership() }
         try await checkUpdater()
         for message in ["brew upgrade --cask 1password: Exit status 1", "Error: Invalid cask token: vendor/apps/sample"] {

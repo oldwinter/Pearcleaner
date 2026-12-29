@@ -34,11 +34,30 @@ def updater_sources():
     primary = section(detail, "// Apps with updates: Update (primary)", "                action: {")
     app = (logic / "AppState.swift").read_text()
     removal = (brew / "HomebrewUninstaller.swift").read_text()
+    files = (logic.parent / "Views/FilesView/FilesView.swift").read_text()
+    # Drive the actual confirmation and cleanup callbacks. The fixture replaces
+    # process termination, unlocking, Trash and navigation with local probes.
+    action = section(files, "    private func handleUninstallAction()", "    // Helper function to process remaining apps")
+    action = action.replace("Task {", "self.task = Task {", 1)
+    review = ""
+    if "reviewedTarget" in files:
+        review = "    var reviewedTarget: HomebrewController.FileTarget?\n" + section(files, "    private func reviewTarget()", "    // Function to handle the uninstall action")
+    if "private var fileReview: FileReview" in files:
+        review += "    let filter = FileReviewFilter()\n    var sortedFiles: [URL] { Array(selectedItems) }\n"
+        review += section(files, "    private var fileReview: FileReview", "    var body: some View")
+        action = action.replace("FileManager.default.fileExists(atPath: $0.path)", "self.remaining.contains($0)")
     return (
         section(app, "struct AppInfo:", "    var totalSize:") + "}\n"
         + section(model, "enum UpdateSource:", "// Conform to FuzzySearchable")
-        + "struct NativeRemoval {\n"
+        + "@MainActor final class FilesDriver: FileCallbacks {\n" + review
+        + "    func review() { " + ("reviewTarget()" if review else "") + " }\n"
+        + "    func click() { handleUninstallAction() }\n"
+        + action.replace("onOk: {", "onOk: { [self] in").replace("HomebrewUninstaller.shared", "NativeRemoval.shared") + "}\n"
+        + "struct NativeRemoval {\n    static let shared = NativeRemoval()\n"
+        + "    func uninstallPackage(name: String, cask: Bool, zap: Bool, selected: HomebrewInstallation?) async throws {\n"
+        + "        try await uninstallViaBrewCommand(name: name, cask: cask, selected: selected)\n    }\n"
         + '    func zap(_ id: HomebrewPackageID) async throws { try await uninstallViaBrewCommand(name: id.fullName, cask: true) }\n'
+        + '    func filesZap(_ selected: HomebrewInstallation) async throws { try await uninstallViaBrewCommand(name: selected.id.fullName, cask: true, selected: selected) }\n'
         + section(removal, "    private func uninstallViaBrewCommand", "    // MARK: - INSTALL_RECEIPT")
         + "}\n"
         + "@MainActor final class UpdateManager: UpdaterFixture {\n"
@@ -103,9 +122,12 @@ with tempfile.TemporaryDirectory(prefix="brew-pins-", dir="/tmp") as directory:
     binary = work / "check"
     (work / "Sources.swift").write_text(sources())
     env = dict(HOME=directory, TMPDIR=directory, CFFIXED_USER_HOME=directory, PATH="/usr/bin:/bin")
+    review = logic.parent / "Views/FilesView/FileReview.swift"
     args = ["/usr/bin/swiftc", "-j", "1", "-swift-version", "5", "-enable-bare-slash-regex",
             "-target", f"{os.uname().machine}-apple-macosx13.0", "-whole-module-optimization",
-            "Sources.swift", logic / "ProcessEnv.swift", logic / "AppsUpdater/VersionComparison.swift",
+            "Sources.swift", *([review] if review.exists() else []),
+            logic / "AppsUpdater/UpdateQueue.swift", logic / "AppsUpdater/SparkleUpdateOperation.swift",
+            logic / "ProcessEnv.swift", logic / "AppsUpdater/VersionComparison.swift",
             logic / "AppsUpdater/HomebrewUpdateChecker.swift",
             brew / "HomebrewPackage.swift",
             brew / "HomebrewTap.swift", tests / "HomebrewPinTests.swift", tests / "HomebrewOwnershipTests.swift", "-o", binary]
@@ -119,8 +141,14 @@ with tempfile.TemporaryDirectory(prefix="brew-pins-", dir="/tmp") as directory:
     (home / "fake").symlink_to(binary)
     env = dict(HOME=str(home), TMPDIR=str(home), CFFIXED_USER_HOME=str(home), PATH=str(home), SHELL=str(binary))
     subprocess.run([binary], cwd=home, env=env, check=True, timeout=20)
-    ownership = work / "ownership"
-    ownership.mkdir()
-    (ownership / "fake").symlink_to(binary)
-    env = dict(HOME=str(ownership), TMPDIR=str(ownership), CFFIXED_USER_HOME=str(ownership), PATH=str(ownership), SHELL=str(binary))
-    subprocess.run([binary], cwd=ownership, env=env, check=True, timeout=20)
+    failures = []
+    for suite in ("ownership", "adoption", "receipts", "files", "queue"):
+        prefix = work / suite
+        prefix.mkdir()
+        (prefix / "fake").symlink_to(binary)
+        env = dict(HOME=str(prefix), TMPDIR=str(prefix), CFFIXED_USER_HOME=str(prefix), PATH=str(prefix), SHELL=str(binary))
+        result = subprocess.run([binary], cwd=prefix, env=env, timeout=20)
+        if result.returncode:
+            failures.append((suite, result.returncode))
+    if failures:
+        raise SystemExit(f"Failed suites: {failures}")

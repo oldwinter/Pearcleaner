@@ -6,11 +6,14 @@
 //  Prevents concurrent Sparkle updates from conflicting with each other.
 //
 
+// Modified by oldwinter to recheck the installation when a queue slot opens.
+
 import Foundation
 
 class SparkleUpdateOperation: Operation, @unchecked Sendable {
     let app: UpdateableApp
     let includePreReleases: Bool
+    let canStart: @MainActor () -> Bool
     let progressCallback: (Double, UpdateStatus) -> Void
     let completionCallback: (Bool, Error?) -> Void
 
@@ -23,10 +26,12 @@ class SparkleUpdateOperation: Operation, @unchecked Sendable {
     init(
         app: UpdateableApp,
         includePreReleases: Bool,
+        canStart: @escaping @MainActor () -> Bool,
         progressCallback: @escaping (Double, UpdateStatus) -> Void,
         completionCallback: @escaping (Bool, Error?) -> Void
     ) {
         self.app = app
+        self.canStart = canStart
         self.includePreReleases = includePreReleases
         self.progressCallback = progressCallback
         self.completionCallback = completionCallback
@@ -45,6 +50,11 @@ class SparkleUpdateOperation: Operation, @unchecked Sendable {
 
         // Sparkle must be initialized and started on the main thread
         DispatchQueue.main.sync {
+            guard !isCancelled, canStart() else {
+                completionCallback(false, CancellationError())
+                semaphore.signal()
+                return
+            }
             let driver = SparkleUpdateDriver(
                 appInfo: app.appInfo,
                 includePreReleases: includePreReleases,
