@@ -7,6 +7,7 @@
 //
 
 // Modified in this fork: require a successful native uninstall before reporting removal or running cleanup.
+// Modified by oldwinter to require confirmed removal before explicit Brew cleanup.
 
 import Foundation
 import Combine
@@ -26,13 +27,18 @@ class HomebrewUninstaller {
 
     /// Files sync requests a plain uninstall. Only explicit Brew actions request zap and cleanup.
     func uninstallPackage(name: String, cask: Bool, zap: Bool = true, selected: HomebrewInstallation? = nil) async throws {
-        try HomebrewController.shared.checkPackageTarget(HomebrewPackageID(name: name, isCask: cask))
+        let id = HomebrewPackageID(name: name, isCask: cask)
+        try HomebrewController.shared.checkPackageTarget(id)
         UpdaterDebugLogger.shared.log(.homebrew, "🗑️ Starting uninstall for \(name) (type: \(cask ? "cask" : "formula"), zap: \(zap))")
 
         do {
             if useBrewUninstallZap {
                 // Use native brew uninstall command
                 try await uninstallViaBrewCommand(name: name, cask: cask, zap: zap, selected: selected)
+                // Files sync already verifies the captured installation and skips cleanup.
+                if zap && !HomebrewController.shared.installationIsAbsent(id) {
+                    throw HomebrewInstallationChanged(id: id)
+                }
             } else {
                 // Use manual uninstall method
                 if cask {

@@ -8,6 +8,8 @@
 
 # Modified by oldwinter to cover the in-memory inventory mutation after Browse updates.
 # Modified by oldwinter to exercise Browse row values and button conditions without creating a view.
+# Modified by oldwinter to replay receipt prompts and package detail callbacks without a window.
+# Modified by oldwinter to isolate the uninstall and recovery interleavings.
 import os
 from pathlib import Path
 import signal
@@ -24,6 +26,44 @@ def section(source, begin, end):
     return source[start:source.index(end, start)]
 
 
+def receipt_hint(row):
+    # Earlier rows have no receipt explanation.
+    if 'Text("Installation unverified. Refresh in Browse.")' not in row:
+        return "    var receiptHint: Bool { false }\n"
+    return section(row, "    private var receiptHint:", "\n    }\n").replace("private var", "var") + "\n    }\n"
+
+
+def package_details(view):
+    tap = (logic.parent / "Views/Brew/TapManagementSection.swift").read_text().split("struct TapPackageRowView:", 1)[1]
+    drawer = section(view, "struct PackageDetailsDrawer:", "// MARK: - Formula Details View")
+    # Use the actual callbacks and requests. Replace SwiftUI storage and the two
+    # network responses with ordinary properties and suspended integer results.
+    state = section(drawer, "    @State private var analytics:", "    var body: some View")
+    state = state.replace("@State ", "").replace("HomebrewAnalytics?", "Int?").replace("PackageDetailsType?", "Int?")
+    appear = section(drawer, "        .onAppear {\n", "\n        }").split("\n", 1)[1]
+    change = ""
+    if ".onChange(of: target)" in drawer:
+        change = section(drawer, "        .onChange(of: target) { current in\n", "\n        }").split("\n", 1)[1]
+        change = "        let current = target\n" + change
+    loads = drawer[drawer.index("    private func loadFullPackageInfoIfNeeded()"):]
+    return (
+        "@MainActor struct TapRow {\n    let brewManager: HomebrewManager, tapName: String, packageName: String, isCask: Bool\n"
+        + "    var isInstalling = false, isUninstalling = false\n"
+        + section(tap, "    private var fullPackageName:", "    @State private var pendingUninstall:")
+        + section(tap, "    private var packageID:", "    private var isAlreadyInstalled:")
+        + "    private var isAlreadyInstalled: Bool { brewManager.installedPackage(for: packageID) != nil }\n"
+        + receipt_hint(tap) + "    var disabled: Bool { "
+        + section(tap, ".disabled(brewManager.upgrades.isBusy(packageID)", ")\n")[len(".disabled("):] + " }\n}\n"
+        + "@MainActor final class DrawerProbe {\n    let brewManager: HomebrewManager, package: HomebrewSearchResult\n"
+        + "    init(_ manager: HomebrewManager, _ package: HomebrewSearchResult) { brewManager = manager; self.package = package }\n"
+        + "    var isCask: Bool { package.isCask }\n    var closes = 0\n    func onClose() { closes += 1 }\n"
+        + state + "    var warning: Bool { unverifiedInstallation }\n"
+        + "    var responses: [Int?] { [packageDetails, analytics] }\n"
+        + "    func appear() {\n" + appear + "\n    }\n    func changed() {\n" + change + "\n    }\n"
+        + loads.replace("Task {", "Task { [self] in")
+    )
+
+
 def browse_row(view):
     row = view[view.index("struct SearchResultRowView:"):]
     version = section(row, "// Show version if available", "if isAlreadyInstalled {")
@@ -32,6 +72,8 @@ def browse_row(view):
         return section(row[row.index(after):], ".disabled(", ")\n")[len(".disabled("):]
     return (
         "@MainActor struct BrowseRow {\n    let brewManager: HomebrewManager, result: HomebrewSearchResult\n"
+        + "    var isInstalling = false\n"
+        + receipt_hint(row)
         + section(row, "    private var installedPackage:", "    private var appIcon:")
         + section(row, "    private var displayedName:", "    private func getPackageSize()")
         + "    var version: String? { " + version + " }\n"
@@ -84,7 +126,7 @@ def updater_sources():
     return (
         section(app, "struct AppInfo:", "    var totalSize:") + "}\n"
         + section(model, "enum UpdateSource:", "// Conform to FuzzySearchable")
-        + browse_row(browse)
+        + browse_row(browse) + package_details(browse)
         + "@MainActor final class FilesDriver: FileCallbacks {\n    typealias AppState = FileCallbacks\n" + review
         + "    func review() { " + ("reviewTarget()" if review else "") + " }\n"
         + "    func click() { handleUninstallAction() }\n"
@@ -182,7 +224,7 @@ with tempfile.TemporaryDirectory(prefix="brew-pins-", dir="/tmp") as directory:
     env = dict(HOME=str(home), TMPDIR=str(home), CFFIXED_USER_HOME=str(home), PATH=str(home), SHELL=str(binary))
     subprocess.run([binary], cwd=home, env=env, check=True, timeout=20)
     failures = []
-    for suite in ("ownership", "adoption", "receipts", "files", "queue", "edges", "browse"):
+    for suite in ("ownership", "adoption", "receipts", "files", "queue", "edges", "browse", "recovery"):
         prefix = work / suite
         prefix.mkdir()
         (prefix / "fake").symlink_to(binary)

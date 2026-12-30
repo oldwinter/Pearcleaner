@@ -8,6 +8,7 @@
 // Modified by oldwinter to interleave installation changes, dependency retry and progressive scans.
 // Modified by oldwinter to put queued app fixtures on disk and model successful rack removal.
 // Modified by oldwinter to supply the offline Browse catalog and a separate receipt fixture.
+// Modified by oldwinter to retire the fake Formula rack on genuine retry success.
 import Combine
 import Foundation
 
@@ -214,8 +215,9 @@ struct HomebrewPinTests {
         if args.first == "uninstall" {
             let replace = files.fileExists(atPath: "replace-rack")
             if replace || files.fileExists(atPath: "remove-rack") {
-                try files.moveItem(atPath: "Caskroom/sample", toPath: "retired")
-                if replace { try files.copyItem(atPath: "retired", toPath: "Caskroom/sample") }
+                let rack = isCask ? "Caskroom/sample" : "Cellar/sample"
+                try files.moveItem(atPath: rack, toPath: "retired")
+                if replace { try files.copyItem(atPath: "retired", toPath: rack) }
             }
         }
     }
@@ -339,12 +341,18 @@ struct HomebrewPinTests {
             let retry = (id.isCask ? "" : "unpin \(item)\n") + "uninstall \(item) --ignore-dependencies\n"
             for marker in ["error-uninstall", "warn-uninstall"] {
                 try Data().write(to: URL(fileURLWithPath: marker))
+                if marker == "warn-uninstall" { try Data().write(to: URL(fileURLWithPath: "remove-rack")) }
                 var failed = false
                 do { try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .typed) }
                 catch HomebrewError.commandFailed { failed = true }
                 let realError = marker == "error-uninstall"
                 expect(failed == realError && brew.isPinned(id) == (realError && !id.isCask) &&
                        commands() == retry + (realError && !id.isCask ? "pin \(item)\n" : ""), "\(marker) \(commands().debugDescription)")
+                if !realError {
+                    precondition(brew.installationIsAbsent(id))
+                    try files.moveItem(atPath: "retired", toPath: id.isCask ? "Caskroom/sample" : "Cellar/sample")
+                    try files.removeItem(atPath: "remove-rack")
+                }
                 for path in [marker, "commands"] { try files.removeItem(atPath: path) }
             }
             if brew.isPinned(id) { try files.removeItem(atPath: pin) }
@@ -1193,9 +1201,13 @@ struct HomebrewPinTests {
                 try files.removeItem(atPath: mode)
             }
             let previous = commands()
+            try Data().write(to: URL(fileURLWithPath: "remove-rack"))
             try await brew.uninstallPackage(id, ignoreDependencies: true, pinSupport: .typed)
             precondition(commands() == previous + retry)
             precondition(!brew.isPinned(id) && brew.isPinned(peer))
+            precondition(brew.installationIsAbsent(id))
+            try files.moveItem(atPath: "retired", toPath: "Cellar/sample")
+            try files.removeItem(atPath: "remove-rack")
             try await manager.setPinned(true, for: id)
         }
 
@@ -1228,6 +1240,7 @@ struct HomebrewPinTests {
         try Data().write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/1,42/123/Casks/sample.rb"))
         try Data(#"{"tap":"vendor/apps"}"#.utf8).write(to: URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json"))
         try writeReceipt("Cellar/sample/1", tap: "homebrew/core")
+        if home.hasSuffix("/recovery") { return try await checkRecovery() }
         if home.hasSuffix("/browse") { return try await checkBrowse() }
         if home.hasSuffix("/edges") { return try await checkBoundaries() }
         if home.hasSuffix("/queue") { return try await checkQueuedDrivers() }

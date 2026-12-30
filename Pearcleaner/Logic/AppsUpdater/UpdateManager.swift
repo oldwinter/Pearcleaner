@@ -14,6 +14,7 @@
 // Modified by oldwinter to protect temporarily unpinned apps and release completed Brew commands individually.
 // Modified by oldwinter to reconcile shared installations and late scan results across update sources.
 // Modified by oldwinter to scope updates to the installed copy and reject removed hosts.
+// Modified by oldwinter to recheck adopted bundle paths on unhide.
 
 import Foundation
 import os
@@ -351,8 +352,13 @@ class UpdateManager: ObservableObject {
         let path = freshAppInfo.path.brewBundleURL
         let links = token.map { HomebrewController.shared.caskBundlePaths(HomebrewPackageID(name: $0, isCask: true)) } ?? []
         let observation = brewOperations.installationChanged.sink { [brewOperations] id in
-            let paths = brewOperations.removedPaths.isEmpty ? links : brewOperations.removedPaths
-            if id.matchesCask(token) && (paths.isEmpty || paths.contains(path)) { invalidated = true }
+            // A cask may have adopted this exact bundle since the check began.
+            let paths = brewOperations.changedBundlePaths(for: id)
+            if paths.isEmpty {
+                if id.matchesCask(token) && (links.isEmpty || links.contains(path)) { invalidated = true }
+            } else if paths.contains(path) {
+                invalidated = true
+            }
         }
         let removals = brewOperations.removedBundlePaths.sink { paths in
             if paths.contains(freshAppInfo.path.brewBundleURL) { invalidated = true }
@@ -388,7 +394,9 @@ class UpdateManager: ObservableObject {
             return nil // Already current, no update available
         }
         // Adoption, removal or an external pin can happen while a checker is suspended.
-        guard !Task.isCancelled, !invalidated, let result = results.first, hasAppTarget(result),
+        guard let result = results.first else { return nil }
+        if token == nil, app.source != .homebrew, await HomebrewController.shared.hasPinnedBundle([path]) { return nil }
+        guard !Task.isCancelled, !invalidated, hasAppTarget(result),
               AppState.shared.sortedApps.contains(where: {
                   $0.path == freshAppInfo.path && $0.bundleIdentifier == app.uniqueIdentifier && !isSelfUpdate($0)
               }), !isPinned(result) else { return nil }

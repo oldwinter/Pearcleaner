@@ -37908,6 +37908,35 @@
         }
       }
     },
+    "Installation unverified. Refresh in Browse." : {
+      "comment" : "Added by oldwinter for Homebrew. Browse is the literal name of the section that reloads installed packages.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installation unverified. Refresh in Browse."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法核实安装，请在 Browse 中刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法確認安裝狀態，請在 Browse 中重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法確認安裝狀態，請在 Browse 中重新整理。"
+          }
+        }
+      }
+    },
     "Installed" : {
       "localizations" : {
         "de" : {
@@ -77521,6 +77550,35 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "水龍頭"
+          }
+        }
+      }
+    },
+    "The installation changed or could not be verified. Refresh before retrying." : {
+      "comment" : "Added by oldwinter for Homebrew. Shown for a changed installation or an unavailable receipt.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The installation changed or could not be verified. Refresh before retrying."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装已更改或无法核实。请刷新后重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安裝已變更或無法確認。請重新整理後再試。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安裝已變更或無法確認。請重新整理後再試。"
           }
         }
       }

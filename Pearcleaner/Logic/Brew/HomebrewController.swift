@@ -15,6 +15,8 @@
 // Modified by oldwinter to recheck the target pin after login shell setup, immediately before launch.
 // Modified by oldwinter to verify installation identity and temporary pins through dependency retries.
 // Modified by oldwinter to distinguish unreadable roots and verify successful removals.
+// Modified by oldwinter to distinguish uninstall error lines from paths in warnings.
+// Modified by oldwinter to verify removal before finishing a dependency retry.
 
 import Foundation
 import AlinFoundation
@@ -1612,6 +1614,14 @@ class HomebrewController: ObservableObject {
               caskLinks(id, receipt: json) == [link] else { throw skip }
     }
 
+    private func hasUninstallError(_ stderr: String) -> Bool {
+        stderr.split(whereSeparator: \.isNewline).contains { line in
+            // A warning can list paths on separate lines. Accept indentation for
+            // the explicit marker, but keep bare "Error " at the start of a line.
+            line.drop(while: \.isWhitespace).hasPrefix("Error:") || line.hasPrefix("Error ")
+        }
+    }
+
     // Both uninstall paths must reject silent nonzero exits while still letting
     // the user decide whether to retry a dependency conflict.
     @MainActor func runUninstallCommand(
@@ -1666,7 +1676,7 @@ class HomebrewController: ObservableObject {
             // Its path (e.g. ErrorTracker.app) is not an error diagnostic.
             if nativeRemoval {
                 if let conflict = parseDependencyConflict(from: result.error, package: package) { throw conflict }
-                if result.error.contains("Error:") {
+                if hasUninstallError(result.error) {
                     if native { printOS("📤 Homebrew Uninstall Error:\n\(result.error)") }
                     throw HomebrewError.commandFailed(result.error)
                 }
@@ -1735,7 +1745,7 @@ class HomebrewController: ObservableObject {
                 try self.requireUnpinned(package)
             }
 
-            if result.error.contains("Error:") || result.error.contains("because it is required by") {
+            if hasUninstallError(result.error) || result.error.contains("because it is required by") {
                 // Parse specific errors
                 if let depError = parseDependencyConflict(from: result.error, package: name) {
                     throw depError
@@ -1745,6 +1755,8 @@ class HomebrewController: ObservableObject {
                 throw HomebrewError.commandFailed(result.error)
             }
 
+            // Keep a silent non-removal inside the original pin restoration scope.
+            guard installationIsAbsent(package) else { throw HomebrewInstallationChanged(id: package) }
             logger.log(.homebrew, "✓ Uninstalled \(name) successfully")
         } catch let removalError {
             // Even a stopped unpin can have removed the link. Never pin a replacement installation.

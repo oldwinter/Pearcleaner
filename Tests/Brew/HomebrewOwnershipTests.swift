@@ -2,6 +2,8 @@
 // Compiled alongside HomebrewPinTests.swift. No system installer is linked.
 // Modified by oldwinter to replay disappearing installs, duplicate copies and incomplete scans.
 // Modified by oldwinter to replay both Browse row sources and receipt loss across visits.
+// Modified by oldwinter to cover receipt warnings and stale package details.
+// Modified by oldwinter to exercise verified removal, replacement and unhide after adoption.
 import Foundation
 import Combine
 
@@ -1740,8 +1742,10 @@ extension HomebrewPinTests {
         let link = "Caskroom/sample/1,42/Editor.app"
         let receipt = URL(fileURLWithPath: "Caskroom/sample/.metadata/INSTALL_RECEIPT.json")
         let operations = HomebrewOperations.shared
-        for route in ["app", "directory", "multiline", "intact", "replacement", "nonzero", "diagnostic", "dependency", "bare dependency"] {
-            let name = route == "directory" ? "Error Logs/Editor" : "ErrorTracker"
+        for route in ["app", "directory", "multiline", "intact", "replacement", "nonzero", "diagnostic", "dependency",
+                      "bare dependency", "colon path", "inline path", "plain error", "mixed", "noise"] {
+            let name = route == "directory" ? "Error Logs/Editor" :
+                (route.hasSuffix("path") ? "Slot/Error: Logs/ErrorTracker" : "ErrorTracker")
             let app = sampleApp(cask: "sample", name: name)
             try files.createDirectory(at: app.path, withIntermediateDirectories: true)
             try files.createSymbolicLink(atPath: link, withDestinationPath: app.path.path)
@@ -1750,10 +1754,14 @@ extension HomebrewPinTests {
                                        "uninstall_artifacts": [["app": artifact]]]
             try JSONSerialization.data(withJSONObject: json).write(to: receipt)
             var message = "Warning: It seems there is no App at '\(app.path.path)'; not moving.\n"
-            let success = ["app", "directory", "multiline"].contains(route)
-            if success { try Data().write(to: URL(fileURLWithPath: "remove-rack")) }
+            let success = ["app", "directory", "multiline", "colon path", "inline path", "noise"].contains(route)
+            let deleted = success || route == "plain error" || route == "mixed"
+            if deleted { try Data().write(to: URL(fileURLWithPath: "remove-rack")) }
             if route == "replacement" { try Data().write(to: URL(fileURLWithPath: "replace-rack")) }
-            if route == "multiline" { message = "Warning: Skipped files:\n  \(app.path.path)\n" }
+            if route == "multiline" || route == "colon path" { message = "Warning: Skipped files:\n  \(app.path.path)\n" }
+            if route == "plain error" { message += "Error removing item\n" }
+            if route == "mixed" { message += "\t/Slot/Error: Logs/Editor.app\r\n\tError: removal failed\r\n" }
+            if route == "noise" { message += "  Error Logs/Editor.app\nWarning: Error reporting is disabled\n" }
             let manager = HomebrewManager()
             await manager.refreshSpecificPackages([cask])
             if route == "diagnostic" { message += "  Error: removal failed\n" }
@@ -1788,7 +1796,8 @@ extension HomebrewPinTests {
                 commands() == "uninstall --cask vendor/apps/sample\n" && notices == (success ? [cask] : []) &&
                 paths == (success ? [[app.path.brewBundleURL]] : []) &&
                 updater.updatesBySource[.sparkle]?.isEmpty == success && detail.contains("✗ Homebrew") != success &&
-                (route != "diagnostic" || detail.contains("removal failed")) &&
+                (!["diagnostic", "mixed"].contains(route) || detail.contains("removal failed")) &&
+                (route != "plain error" || detail.contains("Error removing item")) &&
                 (!route.hasSuffix("dependency") || detail.contains("required by: helper")) && !operations.upgrades.isBusy(cask)
             print(ok ? "PASS" : "FAIL", "File sync warning", route, notices.count, commands().debugDescription)
             if !ok { failures += 1 }
@@ -1805,6 +1814,8 @@ extension HomebrewPinTests {
                 let cleared = operations.upgrades.linkedCasks[app.path.brewBundleURL] == nil
                 print(cleared ? "PASS" : "FAIL", "F6 clear obsolete link", route)
                 if !cleared { failures += 1 }
+            }
+            if deleted {
                 try files.moveItem(atPath: "retired", toPath: "Caskroom/sample")
                 try files.removeItem(atPath: "remove-rack")
             }
@@ -2276,14 +2287,17 @@ extension HomebrewPinTests {
               paths.isEmpty && manager.installedPackage(for: cask) != nil && !state.upgrades.isBusy(cask),
               "F3 real diagnostic survives incomplete scan")
         try files.moveItem(atPath: "missing-meta", toPath: meta)
-        for route in ["warning", "multiline", "diagnostic", "dependency", "intact", "replacement"] {
+        for route in ["warning", "multiline", "diagnostic", "dependency", "intact", "replacement", "path", "plain error"] {
             await manager.refreshSpecificPackages([cask])
             changes = []; paths = []
-            let deleted = route == "warning" || route == "multiline"
+            let success = ["warning", "multiline", "path"].contains(route)
+            let deleted = success || route == "plain error"
             if deleted { try Data().write(to: URL(fileURLWithPath: "remove-rack")) }
             var detail = "Warning: missing /Applications/ErrorTracker.app\n"
             if route == "intact" || route == "replacement" { detail = "" }
             if route == "multiline" { detail = "Warning: Skipping:\n  /Applications/ErrorTracker.app\n" }
+            if route == "path" { detail += "  /Library/Error: Archive/Editor.app\n" }
+            if route == "plain error" { detail += "Error deleting artifact\n" }
             if route == "diagnostic" { detail += "  Error: cannot remove artifact\n" }
             if route == "dependency" { detail += "Refusing to uninstall sample because it is required by helper, which is installed\n" }
             try Data(detail.utf8).write(to: URL(fileURLWithPath: "uninstall-stderr"))
@@ -2296,8 +2310,8 @@ extension HomebrewPinTests {
                     try files.copyItem(atPath: "old", toPath: root)
                 }
             } completion: { if case .failure(let error) = $0 { failure = error } }?.value
-            check((failure == nil) == deleted && (manager.installedPackage(for: cask) == nil) == deleted &&
-                  changes == (deleted ? [cask] : []) && paths.count == (deleted ? 1 : 0) &&
+            check((failure == nil) == success && (manager.installedPackage(for: cask) == nil) == success &&
+                  changes == (success ? [cask] : []) && paths.count == (success ? 1 : 0) &&
                   (route != "dependency" || failure?.localizedDescription.contains("required by: helper") == true) &&
                   (route != "diagnostic" || failure?.localizedDescription.contains("cannot remove artifact") == true),
                   "F4/F6 explicit uninstall " + route)
@@ -2470,6 +2484,327 @@ extension HomebrewPinTests {
         try await waitUntil { !legacy.isLoadingPackages }
         expect(legacy.hasLoadedInstalledPackages && !row(legacy).actionsDisabled && legacy.canUpgradeInBatch(core),
                "explicit refresh restores legacy controls")
+        try await checkDrawer(legacy, catalog, expect)
         if failed { exit(1) }
+    }
+}
+
+@MainActor private enum DetailRequests {
+    static var details = [HomebrewPackageID]()
+    static var analytics = [HomebrewPackageID]()
+    static var pending = [CheckedContinuation<Int, Never>]()
+
+    static func finish(_ value: Int) {
+        let continuations = pending
+        pending.removeAll()
+        continuations.forEach { $0.resume(returning: value) }
+    }
+}
+
+extension HomebrewController {
+    @MainActor func getPackageDetailsTyped(name: String, cask: Bool) async throws -> Int {
+        DetailRequests.details.append(HomebrewPackageID(name: name, isCask: cask))
+        return await withCheckedContinuation { DetailRequests.pending.append($0) }
+    }
+
+    @MainActor func getAnalytics(name: String, cask: Bool) async throws -> Int {
+        DetailRequests.analytics.append(HomebrewPackageID(name: name, isCask: cask))
+        return await withCheckedContinuation { DetailRequests.pending.append($0) }
+    }
+}
+
+extension HomebrewPinTests {
+    static func checkDrawer(_ manager: HomebrewManager, _ catalog: HomebrewSearchResult,
+                            _ expect: (Bool, String) -> Void) async throws {
+        let root = "Caskroom/sample", meta = root + "/.metadata", receipt = meta + "/INSTALL_RECEIPT.json"
+        let id = catalog.id
+        var row = BrowseRow(brewManager: manager, result: catalog)
+        var tap = TapRow(brewManager: manager, tapName: "vendor/apps", packageName: id.name, isCask: true)
+        var publications = 0
+        let observation = manager.$installedCasks.dropFirst().sink { _ in publications += 1 }
+        defer { observation.cancel() }
+        func refresh(_ drawer: DrawerProbe? = nil) async throws {
+            await manager.loadInstalledPackages()
+            try await waitUntil { !manager.isLoadingPackages }
+            drawer?.changed()
+        }
+        func loaded(_ value: Int, _ drawer: DrawerProbe) async throws {
+            try await waitUntil { DetailRequests.pending.count >= 2 }
+            DetailRequests.finish(value)
+            try await waitUntil { drawer.responses == [value, value] }
+        }
+
+        try files.removeItem(atPath: receipt)
+        try await refresh()
+        let blocked = DrawerProbe(manager, catalog)
+        blocked.appear()
+        expect(blocked.warning && row.actionsDisabled && row.receiptHint && !tap.receiptHint, "missing receipt explains idle Browse row only")
+        row.isInstalling = true
+        expect(!row.receiptHint, "no hint over local install")
+        row.isInstalling = false
+        _ = manager.upgrades.beginAppUpdates([id])
+        expect(!row.receiptHint, "no hint over queued update")
+        manager.upgrades.endAppUpdates([id])
+        try await refresh(blocked)
+        expect(blocked.warning && blocked.closes == 0, "repeated missing receipt keeps explanation")
+        try writeReceipt(meta, tap: "homebrew/cask")
+        await visitBrowse(manager)
+        try await waitUntil { !manager.isLoadingPackages }
+        blocked.changed()
+        try await refresh(blocked)
+        expect(publications == 4 && blocked.closes == 1 && !row.receiptHint && !row.actionsDisabled,
+               "receipt recovery closes once instead of leaving an empty drawer")
+        expect(DetailRequests.pending.isEmpty && commands().isEmpty, "no automatic requests or commands on recovery")
+
+        let opened = DrawerProbe(manager, catalog)
+        opened.appear()
+        try await waitUntil { DetailRequests.pending.count == 2 }
+        try await refresh(opened)
+        try await refresh(opened)
+        expect(publications == 6 && opened.closes == 0 && DetailRequests.details == [id] && DetailRequests.analytics == [id],
+               "explicit reopen loads once across identical publications")
+        try files.moveItem(atPath: root, toPath: "previous-root")
+        try files.copyItem(atPath: "previous-root", toPath: root)
+        try await refresh(opened)
+        expect(opened.closes == 1, "same name and version but new root invalidates details")
+        let replacement = DrawerProbe(manager, catalog)
+        replacement.appear()
+        try await waitUntil { DetailRequests.pending.count == 4 }
+        let previous = Array(DetailRequests.pending.prefix(2))
+        DetailRequests.pending.removeFirst(2)
+        try await loaded(2, replacement)
+        previous.forEach { $0.resume(returning: 1) }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        expect(opened.responses == [nil, nil] && replacement.responses == [2, 2], "late responses discarded after replacement")
+        let sameName = DrawerProbe(manager, manager.installedByCategory[.formulae]!.first!)
+        sameName.appear()
+        try await loaded(3, sameName)
+        try writeReceipt(meta, tap: "vendor/apps")
+        try await refresh(replacement)
+        sameName.changed()
+        expect(replacement.closes == 1 && sameName.closes == 0 && sameName.responses == [3, 3] &&
+               DetailRequests.details == [id, id, formula] && DetailRequests.analytics == DetailRequests.details,
+               "tap takeover closes only the affected cask")
+        try files.removeItem(atPath: receipt)
+        try await refresh()
+        expect(tap.disabled && tap.receiptHint && !row.receiptHint && !row.actionsDisabled, "missing receipt explained only on exact tap")
+        tap.isUninstalling = true
+        expect(!tap.receiptHint, "no hint over tap uninstall")
+        tap.isUninstalling = false
+        _ = manager.upgrades.beginAppUpdates([cask])
+        expect(!tap.receiptHint, "no hint over busy tap")
+        manager.upgrades.endAppUpdates([cask])
+        try writeReceipt(meta, tap: "vendor/apps")
+        try await refresh()
+        expect(!tap.receiptHint && !tap.disabled, "tap recovered")
+        try files.moveItem(atPath: "Cellar/sample", toPath: "removed-formula")
+        try await refresh(sameName)
+        expect(sameName.closes == 1, "removal ends details")
+        let available = DrawerProbe(manager, catalog)
+        available.appear()
+        try await loaded(4, available)
+        try await refresh(available)
+        expect(!available.warning && available.closes == 0 && !row.receiptHint && !row.actionsDisabled &&
+               DetailRequests.details == [id, id, formula, id] && DetailRequests.analytics == DetailRequests.details &&
+               commands().isEmpty, "uninstalled catalog entry still loads once")
+    }
+}
+
+extension HomebrewPinTests {
+    static func checkRecovery() async throws {
+        var failed = false
+        func check(_ condition: Bool, _ name: String) {
+            print(condition ? "PASS" : "FAIL", "Recovery", name)
+            if !condition { failed = true }
+        }
+        try await checkAdoptedRecheck(check)
+        try await checkUnverifiedReplacement(check)
+        try await checkRemovalCompletion(check)
+        if failed { exit(1) }
+    }
+
+    static func checkAdoptedRecheck(_ check: (Bool, String) -> Void) async throws {
+        typealias Feed = SparkleUpdateChecker
+        typealias Store = AppStoreUpdateChecker
+        let target = sampleApp(cask: nil, name: "Adopted")
+        let copy = sampleApp(cask: nil, name: "Other/Adopted", identifier: target.bundleIdentifier)
+        AppState.shared.sortedApps = [target, copy]
+        defer { AppState.shared.sortedApps = [] }
+        let link = "Caskroom/sample/1,42/Original.app"
+        let ops = HomebrewOperations.shared
+        for source in [UpdateSource.sparkle, .appStore] {
+            for route in ["upgrade", "pin", "copy upgrade", "copy pin", "unrelated", "unchanged"] {
+                let item = route.hasPrefix("copy") ? copy : target
+                let row = Feed.offer(item, source: source)
+                let manager = HomebrewManager()
+                let updater = UpdateManager()
+                updater.observePins()
+                updater.hiddenUpdates = [row]
+                precondition(ops.upgrades.linkedCasks.isEmpty && commands().isEmpty)
+                Feed.pause = source == .sparkle
+                Store.pause = source == .appStore
+                Store.offers = [row]
+                let task = Task { await updater.unhideApp(row) }
+                try await waitUntil { Feed.gate != nil || Store.gate != nil }
+                try files.createSymbolicLink(atPath: link, withDestinationPath: target.path.path)
+                var paths = [Set<URL>]()
+                let observer = ops.installationChanged.sink { paths.append(ops.changedBundlePaths(for: $0)) }
+                if route.hasSuffix("upgrade") {
+                    // Starting Browse after the recheck is suspended exercises
+                    // the real reservation and synchronous installation notification.
+                    await manager.refreshSpecificPackages([cask])
+                    try await manager.upgradePackage(cask)
+                    check(paths == [[target.path.brewBundleURL]] && commands() == "upgrade --cask vendor/apps/sample\n",
+                          "published exact upgrade path \(source) \(route)")
+                } else if route.hasSuffix("pin") {
+                    try pinSample()
+                } else if route == "unrelated" {
+                    await manager.refreshSpecificPackages([formula])
+                    try await manager.upgradePackage(formula)
+                }
+                observer.cancel()
+                Feed.gate?.resume(returning: [row])
+                Store.gate?.resume()
+                Feed.gate = nil
+                Store.gate = nil
+                Feed.pause = false
+                Store.pause = false
+                await task.value
+                let hidden = route == "upgrade" || route == "pin"
+                check(updater.hiddenUpdates.isEmpty && (updater.updatesBySource[source] ?? []).map(\.id) == (hidden ? [] : [row.id]) &&
+                      !ops.upgrades.isBusy(cask) && (!route.hasSuffix("pin") || commands().isEmpty),
+                      "unhide \(source) \(route)")
+                manager.removeInstalledPackage(cask)
+                for path in [link, caskPin, "commands"] where files.fileExists(atPath: path) { try files.removeItem(atPath: path) }
+            }
+        }
+    }
+
+    static func checkUnverifiedReplacement(_ check: (Bool, String) -> Void) async throws {
+        let root = "Caskroom/sample", receipt = root + "/.metadata/INSTALL_RECEIPT.json"
+        let manager = HomebrewManager()
+        func enter() async throws {
+            await visitBrowse(manager)
+            try await waitUntil { !manager.isLoadingOutdated }
+        }
+        try await enter()
+        let original = manager.installedPackage(for: cask)!.installation!
+        try files.removeItem(atPath: receipt)
+        await manager.loadInstalledPackages()
+        try await waitUntil { !manager.isLoadingOutdated }
+        try await enter()
+        check(manager.hasLoadedInstalledPackages && !manager.hasReceiptChanges() &&
+              manager.installedPackage(for: cask)?.installation == nil, "stable unreadable receipt")
+        try files.moveItem(atPath: root, toPath: "previous")
+        try files.copyItem(atPath: "previous", toPath: root)
+        var scans = 0
+        let observation = manager.$installedCasks.dropFirst().sink { _ in scans += 1 }
+        check(manager.hasReceiptChanges(), "known root replaced without a new receipt")
+        try await enter()
+        check(scans == 1 && !manager.installedCasks.contains { $0.installation == original } &&
+              manager.installedCasks.allSatisfy { $0.installation == nil && manager.prepareUninstall($0.id) == nil },
+              "new root stays unverified on entry")
+        try await enter()
+        let stable = scans
+        try await enter()
+        check(scans == stable && manager.hasLoadedInstalledPackages && commands().isEmpty, "no repeat scan for unknown root")
+        try writeReceipt(root + "/.metadata", tap: "vendor/apps")
+        try await enter()
+        check(manager.installedPackage(for: cask)?.installation?.root == HomebrewController.shared.installationRootNumber(cask) &&
+              manager.prepareUninstall(cask) != nil, "new root receipt recovered")
+        observation.cancel()
+    }
+
+    static func checkRemovalCompletion(_ check: (Bool, String) -> Void) async throws {
+        let brew = HomebrewController.shared, ops = HomebrewOperations.shared
+        try hold("formula")
+        for mode in ["retry", "formula", "cask"] {
+            let retry = mode == "retry"
+            let id = mode == "cask" ? cask : formula
+            let root = id.isCask ? "Caskroom/sample" : "Cellar/sample"
+            for route in ["intact", "empty", "replacement", "unreadable", "diagnostic", "removed"] {
+                let manager = HomebrewManager()
+                manager.brewVersion = "5.1.12"
+                if retry {
+                    try files.createSymbolicLink(atPath: formulaPin, withDestinationPath: "../../../Cellar/sample/1")
+                }
+                await manager.refreshSpecificPackages([id])
+                let first = manager.prepareUninstall(id)!
+                var notices = [HomebrewPackageID]()
+                let observer = ops.installationChanged.sink { notices.append($0) }
+                var failure: Error?
+                let native = "uninstall \(id.kindFlag) " + (id.isCask ? "--zap " : "") + "--force \(id.fullName)\n"
+                let request: HomebrewUninstallRequest
+                if retry {
+                    let conflict = "Error: Refusing to uninstall sample because it is required by helper, which is installed\n"
+                    try Data(conflict.utf8).write(to: URL(fileURLWithPath: "uninstall-stderr"))
+                    await manager.startUninstall(first) { package in
+                        try await NativeRemoval().uninstallPackage(name: package.fullName, cask: false)
+                    } completion: { if case .failure(let error) = $0 { failure = error } }?.value
+                    precondition(failure?.localizedDescription.contains("required by: helper") == true && commands() == native)
+                    try files.removeItem(atPath: "commands")
+                    request = manager.prepareUninstall(id, retrying: first)!
+                } else {
+                    request = first
+                }
+                let message = route == "diagnostic" ? "Error: removal rejected\n" : "Warning: no matching artifact\n"
+                try Data(message.utf8).write(to: URL(fileURLWithPath: "uninstall-stderr"))
+                try hold("uninstall")
+                failure = nil
+                let task = manager.startUninstall(request) { package in
+                    if retry {
+                        try await brew.uninstallPackage(package, ignoreDependencies: true, pinSupport: manager.pinSupport) {
+                            manager.isCurrentUninstall(request)
+                        }
+                    } else {
+                        // The public entry point includes the in-memory cleanup spy.
+                        try await NativeRemoval().uninstallPackage(name: package.fullName, cask: package.isCask)
+                    }
+                } completion: { if case .failure(let error) = $0 { failure = error } }
+                try await waitForChild("uninstall")
+                precondition(manager.isCurrentUninstall(request) && (ops.temporaryPins[id] != nil) == retry)
+                let prefix = id.isCask ? "Caskroom" : "Cellar"
+                if route == "empty" {
+                    // Leave the original inode behind, but no keg or staged cask.
+                    try files.createDirectory(atPath: "contents", withIntermediateDirectories: false)
+                    for entry in try files.contentsOfDirectory(atPath: root) {
+                        try files.moveItem(atPath: root + "/" + entry, toPath: "contents/" + entry)
+                    }
+                    precondition(brew.installationRootNumber(id) == request.installation?.root && brew.installation(id) == nil)
+                } else if route == "replacement" || route == "removed" {
+                    try files.moveItem(atPath: root, toPath: "old-root")
+                    if route == "replacement" { try files.copyItem(atPath: "old-root", toPath: root) }
+                } else if route == "unreadable" {
+                    try files.setAttributes([.posixPermissions: 0], ofItemAtPath: prefix)
+                    precondition(brew.installationRootNumber(id) == nil && !brew.installationIsAbsent(id))
+                }
+                try files.removeItem(atPath: "gate-uninstall-active")
+                await task!.value
+                observer.cancel()
+                if route == "unreadable" { try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: prefix) }
+                let gone = route == "removed"
+                let restore = retry && (route == "intact" || route == "diagnostic")
+                let expected = retry ? "unpin --formula sample\nuninstall --formula sample --ignore-dependencies\n" +
+                    (restore ? "pin --formula sample\n" : "") : native + (gone ? "cleanup\n" : "")
+                check(commands() == expected && (failure == nil) == gone && notices == (gone ? [id] : []) &&
+                      (manager.installedPackage(for: id) == nil) == gone && brew.isPinned(id) == restore &&
+                      (!restore || manager.installedPackage(for: id)?.isPinned == true) &&
+                      !manager.upgrades.isBusy(id) && ops.temporaryPins[id] == nil &&
+                      (route != "diagnostic" || failure?.localizedDescription.contains("removal rejected") == true),
+                      "\(mode) \(route)")
+                if route == "empty" {
+                    for entry in try files.contentsOfDirectory(atPath: "contents") {
+                        try files.moveItem(atPath: "contents/" + entry, toPath: root + "/" + entry)
+                    }
+                    try files.removeItem(atPath: "contents")
+                } else if files.fileExists(atPath: "old-root") {
+                    if !gone { try files.removeItem(atPath: root) }
+                    try files.moveItem(atPath: "old-root", toPath: root)
+                }
+                for path in [formulaPin, "commands", "uninstall-stderr"] where files.fileExists(atPath: path) {
+                    try files.removeItem(atPath: path)
+                }
+            }
+        }
     }
 }

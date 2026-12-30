@@ -16,6 +16,7 @@
 // Modified by oldwinter to distinguish an active cask metadata swap from a replacement installation.
 // Modified by oldwinter to retain incomplete scans and match Browse rows by staged app path.
 // Modified by oldwinter to compare linked versions and withhold actions while receipts are unavailable.
+// Modified by oldwinter to notice a replacement while a previously verified receipt is unavailable.
 
 import Foundation
 import Combine
@@ -226,7 +227,10 @@ class HomebrewManager: ObservableObject {
     // After one retry, recheck only unresolved receipts on entry. Legacy
     // packages can lack a receipt permanently without forcing a full scan.
     func hasReceiptChanges() -> Bool {
-        missingReceipts.contains { !HomebrewController.shared.receiptUnavailable($0, root: nil) }
+        missingReceipts.contains { id in
+            let root = cachedPackage(for: id)?.installation?.root
+            return !HomebrewController.shared.receiptUnavailable(id, root: root)
+        }
     }
 
     func setPinned(_ pinned: Bool, for id: HomebrewPackageID) async throws {

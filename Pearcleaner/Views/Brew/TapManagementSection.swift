@@ -4,6 +4,7 @@
 //
 //  Created by Alin Lupascu on 10/01/25.
 //  Modified by oldwinter to keep tap uninstalls tied to the selected installation.
+//  Modified by oldwinter to explain unavailable tap actions on unverified installations.
 //
 
 import SwiftUI
@@ -441,6 +442,11 @@ struct TapPackageRowView: View {
     private var packageID: HomebrewPackageID { HomebrewPackageID(name: fullPackageName, isCask: isCask) }
     private var isAlreadyInstalled: Bool { brewManager.installedPackage(for: packageID) != nil }
 
+    private var receiptHint: Bool {
+        guard !isInstalling, !isUninstalling, let installed = brewManager.installedPackage(for: packageID) else { return false }
+        return installed.installation == nil && !brewManager.upgrades.isBusy(packageID)
+    }
+
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
             // Package icon (smaller)
@@ -460,6 +466,12 @@ struct TapPackageRowView: View {
                     .font(.caption)
                     .fontWeight(.medium)
                     .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                if receiptHint {
+                    Text("Installation unverified. Refresh in Browse.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Spacer()

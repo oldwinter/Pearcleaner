@@ -12,6 +12,7 @@
 // Modified by oldwinter to report lost pin support when confirming a pinned upgrade.
 // Modified by oldwinter to display only the copy linked to the installed cask.
 // Modified by oldwinter to share installed versions across lists and retry incomplete receipts on entry.
+// Modified by oldwinter to explain missing receipts and close details when the selected installation changes.
 
 import SwiftUI
 import AlinFoundation
@@ -455,6 +456,11 @@ struct SearchResultRowView: View {
         return nil
     }
 
+    private var receiptHint: Bool {
+        guard !isInstalling, let installedPackage else { return false }
+        return installedPackage.installation == nil && !brewManager.upgrades.isBusy(result.id)
+    }
+
     private var displayedName: String {
         brewManager.linkedApps[result.id]?.appName ?? result.displayName ?? result.name
     }
@@ -662,6 +668,12 @@ struct SearchResultRowView: View {
                         .font(.caption)
                         .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                         .lineLimit(2)
+                }
+                if receiptHint {
+                    Text("Installation unverified. Refresh in Browse.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -899,15 +911,24 @@ struct PackageDetailsDrawer: View {
     @State private var showInstallAlert: Bool = false
     @State private var packageDetails: PackageDetailsType?  // Type-safe package details
 
-    private var isAlreadyInstalled: Bool {
-        brewManager.installedPackage(for: package.id) != nil
+    private enum Target: Equatable {
+        case catalog, unverified
+        case installed(HomebrewInstallation)
     }
 
-    // A missing receipt cannot establish that an installed package with
-    // this short name belongs to the public Homebrew catalog.
+    @State private var openedTarget: Target?
+
+    private var target: Target {
+        guard let installed = brewManager.installedPackage(for: package.id) else { return .catalog }
+        guard let installation = installed.installation else { return .unverified }
+        return .installed(installation)
+    }
+
+    private var isAlreadyInstalled: Bool { target != .catalog }
+
     private var unverifiedInstallation: Bool {
-        guard let installed = brewManager.installedPackage(for: package.id) else { return false }
-        return installed.installation == nil
+        let current = target
+        return current == .unverified || (openedTarget != nil && openedTarget != current)
     }
 
     // Check if package data is incomplete (from installed package conversion)
@@ -957,15 +978,25 @@ struct PackageDetailsDrawer: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
+            guard openedTarget == nil else { return }
+            openedTarget = target
             guard !unverifiedInstallation else { return }
             loadFullPackageInfoIfNeeded()
             loadAnalytics()
             loadInstalledPackagesIfNeeded()
         }
+        .onChange(of: target) { current in
+            // An explicit reopen, not a package refresh, starts the next lookup.
+            guard let openedTarget, openedTarget != current else { return }
+            self.openedTarget = nil
+            onClose()
+        }
+        .onDisappear { openedTarget = nil }
     }
 
     private func loadFullPackageInfoIfNeeded() {
         Task {
+            guard openedTarget == target else { return }
             isLoadingFullPackageInfo = true
 
             do {
@@ -973,10 +1004,12 @@ struct PackageDetailsDrawer: View {
                 let shortName = package.name.components(separatedBy: "/").last ?? package.name
 
                 // Fetch type-safe package details from Homebrew API
-                packageDetails = try await HomebrewController.shared.getPackageDetailsTyped(
+                let value = try await HomebrewController.shared.getPackageDetailsTyped(
                     name: shortName,
                     cask: isCask
                 )
+                guard openedTarget == target else { return }
+                packageDetails = value
             } catch {
                 printOS("Failed to fetch package info for \(package.name): \(error)")
             }
@@ -994,12 +1027,15 @@ struct PackageDetailsDrawer: View {
         }
 
         Task {
+            guard openedTarget == target else { return }
             isLoadingAnalytics = true
             do {
-                analytics = try await HomebrewController.shared.getAnalytics(
+                let value = try await HomebrewController.shared.getAnalytics(
                     name: package.name,
                     cask: isCask
                 )
+                guard openedTarget == target else { return }
+                analytics = value
             } catch {
                 printOS("Failed to fetch analytics: \(error)")
             }
