@@ -6,8 +6,48 @@
 //
 
 // Modified in this fork: coordinate scans, pin changes, upgrades and uninstall confirmations by installation.
+// Modified by oldwinter to distinguish typed cask pins from legacy formula pins.
+// Modified by oldwinter to limit private details in Homebrew error messages.
+// Modified by oldwinter to signal pin changes and preserve package names in diagnostics.
+// Modified by oldwinter to claim app updates alongside the Brew page's operations.
+// Modified by oldwinter to identify occupied casks and report unsafe restoration.
 
 import Foundation
+
+extension Notification.Name {
+    static let homebrewPinsChanged = Notification.Name("HomebrewPinsChanged")
+}
+
+struct HomebrewInstallationChanged: LocalizedError {
+    let id: HomebrewPackageID
+    var errorDescription: String? {
+        "\(id.fullName) — " + String(localized: "The installation changed or could not be verified. Refresh before retrying.")
+    }
+}
+
+// A stale uninstall request must never prompt a retry, but the original
+// installation's lost pin still needs to reach the caller.
+struct HomebrewUninstallPinError: LocalizedError {
+    let id: HomebrewPackageID
+    let removalError: Error
+    let pinError: Error
+
+    var errorDescription: String? {
+        let pin = String(localized: "Pin version")
+        return "\(pin) — \(id.fullName)\n\(homebrewErrorDetail(pinError))\n\(homebrewErrorDetail(removalError))"
+    }
+}
+
+/// Keep the native diagnostic, without copying home paths, download URLs or credentials into alerts.
+func homebrewErrorDetail(_ error: Error) -> String {
+    let message = error.localizedDescription
+        // A package argument and Homebrew's "Invalid cask token:" are not credential fields.
+        .replacingOccurrences(of: #"(?im)\b(?<! --cask )(?<! --formula )(?<!Invalid cask )(?:authorization|bearer|[\w-]*(?:token|password|secret|api[_-]?key))\s*[:= ]\s*.*$"#,
+                              with: "…", options: .regularExpression)
+        .replacingOccurrences(of: #"(?i)\b[a-z][a-z0-9+.-]*://\S+|[\w.+-]+@[\w.-]+\.\w+|(?<![\w.-])/[^\r\n]*"#,
+                              with: "…", options: .regularExpression)
+    return message.count <= 512 ? message : String(message.prefix(512)) + "…"
+}
 
 /// Core packages can be written with or without the default tap. Other taps
 /// must stay qualified, even when they share a token with a core package.
@@ -36,6 +76,34 @@ struct HomebrewPackageID: Hashable {
     var fullName: String { tap.map { "\($0)/\(name)" } ?? name }
     var kindFlag: String { isCask ? "--cask" : "--formula" }
     var upgradeArguments: [String] { ["upgrade", kindFlag, fullName] }
+    var isProtectedCask: Bool { isCask && name.lowercased() == "pearcleaner" }
+}
+
+/// Homebrew 5.1.12 introduced both pin switches (Homebrew/brew#22276).
+/// Use the version already loaded by HomebrewView, never probe per package.
+enum HomebrewPinSupport {
+    case unknown, formulaOnly, typed
+
+    init(_ version: String) {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = parts.compactMap { Int($0) }
+        guard numbers.count == 3, numbers.map(String.init).joined(separator: ".") == version,
+              numbers.allSatisfy({ $0 >= 0 }) else {
+            self = .unknown
+            return
+        }
+        self = numbers.lexicographicallyPrecedes([5, 1, 12]) ? .formulaOnly : .typed
+    }
+
+    func allows(_ id: HomebrewPackageID) -> Bool {
+        !id.isProtectedCask && (self == .typed || (self == .formulaOnly && !id.isCask))
+    }
+
+    func arguments(_ pinned: Bool, for id: HomebrewPackageID) -> [String]? {
+        guard allows(id) else { return nil }
+        let action = pinned ? "pin" : "unpin"
+        return self == .typed ? [action, id.kindFlag, id.fullName] : [action, id.fullName]
+    }
 }
 
 /// Receipt fields shared by Cellar formulae and Caskroom casks.
@@ -388,32 +456,99 @@ struct HomebrewRefreshState {
     }
 }
 
+/// Keep the rack and every version in the selection. An upgrade can replace
+/// versions, but an unrelated reinstall must never inherit the command.
+struct HomebrewInstallation: Equatable {
+    let id: HomebrewPackageID
+    let root: UInt64
+    let versions: [String: UInt64]
+}
+
 /// A confirmation applies to one attempt on the installation the user saw.
 struct HomebrewUninstallRequest {
     let id: HomebrewPackageID
     let version: String?
+    let installation: HomebrewInstallation?
     fileprivate let token = UUID()
 }
 
+extension URL {
+    // Standardize dot segments lexically. Foundation's standardizedFileURL
+    // can switch back to /private after the last component disappears.
+    var brewBundleURL: URL {
+        var path = absoluteURL.standardized.path
+        if path.hasPrefix("/private/tmp/") || path.hasPrefix("/private/var/") {
+            path.removeFirst("/private".count)
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+}
+
 struct HomebrewUpgradeState {
+    // A driver can start before an external adoption supplies a cask token.
+    // Use a separate lease per launch, including retries of the same row.
+    var appPaths: [UUID: Set<URL>] = [:]
+    private(set) var linkedTokens: Set<String> = []
+    var linkedCasks: [URL: HomebrewPackageID] = [:] {
+        didSet { linkedTokens = Set(linkedCasks.values.flatMap { [$0.name, $0.fullName] }) }
+    }
+
+    private func hasAppClaim(_ id: HomebrewPackageID) -> Bool {
+        id.isCask && appPaths.values.contains { paths in paths.contains { linkedCasks[$0] == id } }
+    }
+
+    func claims(_ paths: Set<URL>, except lease: UUID? = nil) -> Bool {
+        appPaths.contains { $0.key != lease && !$0.value.isDisjoint(with: paths) }
+    }
+
     private(set) var inProgress = Set<HomebrewPackageID>()
     private enum Command { case running, uninstalling, removed }
     private var commands: [HomebrewPackageID: Command] = [:]
     private var confirmations: [HomebrewPackageID: UUID] = [:]
 
     func isBusy(_ id: HomebrewPackageID) -> Bool {
-        inProgress.contains(id) || commands[id] != nil
+        inProgress.contains(id) || commands[id] != nil || hasAppClaim(id)
+    }
+
+    var busyCasks: Set<HomebrewPackageID> { inProgress.union(commands.keys).filter(\.isCask) }
+
+    func isBusy(cask token: String?) -> Bool {
+        guard let token else { return false }
+        return inProgress.contains { $0.matchesCask(token) } || commands.keys.contains { $0.matchesCask(token) }
     }
 
     func isUninstalling(_ id: HomebrewPackageID) -> Bool {
         commands[id] == .uninstalling
     }
 
+    func wasRemoved(_ id: HomebrewPackageID) -> Bool {
+        commands[id] == .removed
+    }
+
+    // The app updater has its own list of outdated items. Claim all its targets
+    // before suspending, including those still waiting in the source queue.
+    mutating func beginAppUpdates(_ ids: Set<HomebrewPackageID>) -> Bool {
+        guard ids.allSatisfy({ !isBusy($0) }) else { return false }
+        for id in ids {
+            confirmations[id] = nil
+            commands[id] = .running
+            inProgress.insert(id)
+        }
+        return true
+    }
+
+    mutating func endAppUpdates(_ ids: Set<HomebrewPackageID>) {
+        for id in ids {
+            endCommand(id)
+            finish(id)
+        }
+    }
+
     // Waiting for either dialog never holds a lock. A later action, removal or
     // replacement invalidates the old confirmation, even for a reused ID.
     mutating func prepareUninstall(_ package: InstalledPackage) -> HomebrewUninstallRequest? {
         guard !isBusy(package.id) else { return nil }
-        let request = HomebrewUninstallRequest(id: package.id, version: package.version)
+        let request = HomebrewUninstallRequest(id: package.id, version: package.version, installation: package.installation)
         confirmations[package.id] = request.token
         return request
     }
@@ -432,7 +567,7 @@ struct HomebrewUpgradeState {
     // The list reserves upgrades (including queued batch members) synchronously.
     // Only the upgrade itself may start a command under that reservation.
     mutating func startCommand(_ id: HomebrewPackageID, upgrading: Bool) -> Bool {
-        guard commands[id] == nil, upgrading || !inProgress.contains(id) else { return false }
+        guard commands[id] == nil, !hasAppClaim(id), upgrading || !inProgress.contains(id) else { return false }
         confirmations[id] = nil
         commands[id] = .running
         return true
@@ -444,7 +579,7 @@ struct HomebrewUpgradeState {
 
     mutating func removed(_ id: HomebrewPackageID) {
         confirmations[id] = nil
-        if isBusy(id) { commands[id] = .removed }
+        if commands[id] != nil || inProgress.contains(id) { commands[id] = .removed }
     }
 
     func checkInstallation(_ id: HomebrewPackageID) throws {
@@ -458,7 +593,7 @@ struct HomebrewUpgradeState {
         outdated: [HomebrewPackageID: OutdatedVersionInfo]
     ) -> [HomebrewPackageID] {
         selection.filter { id in
-            guard outdated[id] != nil, commands[id] == nil, inProgress.insert(id).inserted else { return false }
+            guard outdated[id] != nil, !isBusy(id), inProgress.insert(id).inserted else { return false }
             confirmations[id] = nil
             return true
         }
@@ -483,6 +618,10 @@ struct InstalledPackage: Identifiable, Equatable, Hashable {
     let installedOnRequest: Bool  // True if user explicitly installed (not as dependency) - formulae only, always true for casks
     var size: String?       // Human-readable size (e.g., "15 MB") - calculated lazily
     var sizeBytes: Int64?   // Size in bytes for sorting - calculated lazily
+    var installation: HomebrewInstallation?
+    var bundlePaths: Set<URL> = []
+    // Keep Core's version and build comparison on the same copy selected by the updater.
+    var matchedBundle: (appVersion: String, appBuildNumber: String?)?
 
     static func == (lhs: InstalledPackage, rhs: InstalledPackage) -> Bool {
         return lhs.id == rhs.id

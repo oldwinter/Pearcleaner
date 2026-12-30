@@ -7,6 +7,8 @@
 //  Allows Pearcleaner to download and install updates for third-party Sparkle apps directly.
 //
 
+// Modified by oldwinter to finish unavailable offers and reject vanished hosts without terminating.
+
 import Foundation
 import Sparkle
 
@@ -29,14 +31,16 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
 
     // MARK: - Initialization
 
-    init(appInfo: AppInfo,
+    init!(appInfo: AppInfo,
          includePreReleases: Bool,
          cachedAppcastItem: SUAppcastItem?,
          progressCallback: @escaping (Double, UpdateStatus) -> Void,
          completionCallback: @escaping (Bool, Error?) -> Void) {
-        guard let bundle = Bundle(url: appInfo.path) else {
-            fatalError("Could not create bundle for app at \(appInfo.path)")
-        }
+        // Bundle(url:) can return a cached object after removal. Re-read
+        // the on-disk metadata before handing a host to Sparkle.
+        guard let bundle = Bundle(url: appInfo.path),
+              let info = CFBundleCopyInfoDictionaryForURL(appInfo.path as CFURL) as? [String: Any],
+              info["CFBundleIdentifier"] as? String == appInfo.bundleIdentifier else { return nil }
         self.appBundle = bundle
         self.feedURL = SparkleUpdateChecker.feedURL(from: bundle)
         self.includePreReleases = includePreReleases
@@ -230,6 +234,12 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
 
     func showUpdateNotFoundWithError(_ error: Error,
                                     acknowledgement: @escaping () -> Void) {
+        // No installer callbacks follow this terminal result. If the cycle
+        // has already consumed its completion there is nothing left to signal.
+        defer {
+            let pending: ((Bool, Error?) -> Void)? = completionCallback
+            pending?(false, error)
+        }
         logger.log(.sparkle, "  ℹ️ No update found: \(error.localizedDescription)")
 
         Task { @MainActor in

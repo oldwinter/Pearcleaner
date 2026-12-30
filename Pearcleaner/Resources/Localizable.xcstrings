@@ -2008,19 +2008,19 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld 个包%@"
+            "value" : "%1$lld 个包"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld 個套件%@"
+            "value" : "%1$lld 個套件"
           }
         },
         "zh-HK" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld 個套件%@"
+            "value" : "%1$lld 個套件"
           }
         }
       }
@@ -19531,6 +19531,63 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "複製路徑"
+          }
+        }
+      }
+    },
+    "Could not refresh the Homebrew package list." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not refresh the Homebrew package list."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能刷新 Homebrew 软件包列表。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法重新整理 Homebrew 套件列表。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法重新整理 Homebrew 套件列表。"
+          }
+        }
+      }
+    },
+    "Could not verify the Homebrew version. Pin controls are unavailable." : {
+      "comment" : "Added by oldwinter for Homebrew cask pins in this fork. Pinning keeps a package at its installed version.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not verify the Homebrew version. Pin controls are unavailable."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法确认 Homebrew 版本，暂时不能固定或取消固定。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法確認 Homebrew 版本，暫時無法釘選或取消釘選。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法確認 Homebrew 版本，暫時無法釘選或取消釘選。"
           }
         }
       }
@@ -37847,6 +37904,35 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "安裝失敗：%@"
+          }
+        }
+      }
+    },
+    "Installation unverified. Refresh in Browse." : {
+      "comment" : "Added by oldwinter for Homebrew. Browse is the literal name of the section that reloads installed packages.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installation unverified. Refresh in Browse."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法核实安装，请在 Browse 中刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法確認安裝狀態，請在 Browse 中重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法確認安裝狀態，請在 Browse 中重新整理。"
           }
         }
       }
@@ -77464,6 +77550,35 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "水龍頭"
+          }
+        }
+      }
+    },
+    "The installation changed or could not be verified. Refresh before retrying." : {
+      "comment" : "Added by oldwinter for Homebrew. Shown for a changed installation or an unavailable receipt.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The installation changed or could not be verified. Refresh before retrying."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装已更改或无法核实。请刷新后重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安裝已變更或無法確認。請重新整理後再試。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安裝已變更或無法確認。請重新整理後再試。"
           }
         }
       }

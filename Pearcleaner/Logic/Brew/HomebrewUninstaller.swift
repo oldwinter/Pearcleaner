@@ -7,8 +7,10 @@
 //
 
 // Modified in this fork: require a successful native uninstall before reporting removal or running cleanup.
+// Modified by oldwinter to require confirmed removal before explicit Brew cleanup.
 
 import Foundation
+import Combine
 import AlinFoundation
 import ServiceManagement
 
@@ -23,16 +25,20 @@ class HomebrewUninstaller {
 
     // MARK: - Main Entry Point
 
-    /// Uninstalls a Homebrew package directly without calling brew uninstall
-    /// This replicates Homebrew's uninstall behavior using privileged helper for root operations
-    func uninstallPackage(name: String, cask: Bool, zap: Bool = true) async throws {
-        try HomebrewController.shared.checkPackageTarget(HomebrewPackageID(name: name, isCask: cask))
+    /// Files sync requests a plain uninstall. Only explicit Brew actions request zap and cleanup.
+    func uninstallPackage(name: String, cask: Bool, zap: Bool = true, selected: HomebrewInstallation? = nil) async throws {
+        let id = HomebrewPackageID(name: name, isCask: cask)
+        try HomebrewController.shared.checkPackageTarget(id)
         UpdaterDebugLogger.shared.log(.homebrew, "🗑️ Starting uninstall for \(name) (type: \(cask ? "cask" : "formula"), zap: \(zap))")
 
         do {
             if useBrewUninstallZap {
                 // Use native brew uninstall command
-                try await uninstallViaBrewCommand(name: name, cask: cask)
+                try await uninstallViaBrewCommand(name: name, cask: cask, zap: zap, selected: selected)
+                // Files sync already verifies the captured installation and skips cleanup.
+                if zap && !HomebrewController.shared.installationIsAbsent(id) {
+                    throw HomebrewInstallationChanged(id: id)
+                }
             } else {
                 // Use manual uninstall method
                 if cask {
@@ -67,7 +73,8 @@ class HomebrewUninstaller {
 
             UpdaterDebugLogger.shared.log(.homebrew, "✓ Uninstalled \(name) successfully")
 
-            // Run brew cleanup synchronously (FilesView manages the progress indicator)
+            // A list of reviewed paths cannot authorize a prefix-wide cleanup.
+            guard zap else { return }
             UpdaterDebugLogger.shared.log(.homebrew, "  Running cleanup...")
             _ = try? await HomebrewController.shared.runCleanup()
         } catch {
@@ -79,46 +86,17 @@ class HomebrewUninstaller {
     // MARK: - Brew Command Method
 
     /// Uninstalls a package using native brew uninstall command
-    private func uninstallViaBrewCommand(name: String, cask: Bool) async throws {
-        var arguments = ["uninstall"]
-
-        // Add package type flag
-        if cask {
-            arguments.append("--cask")
-            arguments.append("--zap")
-        } else {
-            arguments.append("--formula")
-        }
-
-        // Force uninstall
-        arguments.append("--force")
-
-        // Add package name
+    private func uninstallViaBrewCommand(name: String, cask: Bool, zap: Bool = true, selected: HomebrewInstallation? = nil) async throws {
+        var arguments = ["uninstall", cask ? "--cask" : "--formula"]
+        if cask && zap { arguments.append("--zap") }
+        // Preserve explicit Brew removal, including the legacy Formula policy.
+        if !cask || zap { arguments.append("--force") }
         arguments.append(name)
 
         UpdaterDebugLogger.shared.log(.homebrew, "  Running: brew \(arguments.joined(separator: " "))")
 
-        // Run command
-        let result = try await HomebrewController.shared.runUninstallCommand(arguments, package: name)
-
-        // Print full stdout and stderr
-//        if !result.output.isEmpty {
-//            printOS("📤 STDOUT:\n\(result.output)")
-//        }
-        if !result.error.isEmpty {
-            printOS("📤 Homebrew Uninstall Error:\n\(result.error)")
-        }
-
-        // Check for errors
-        if !result.error.isEmpty && result.error.contains("Error") {
-            // Parse specific errors
-            if let depError = parseDependencyConflict(from: result.error, package: name) {
-                throw depError
-            }
-
-            // Fallback to generic error
-            throw HomebrewError.commandFailed(result.error)
-        }
+        // The controller validates exit status and diagnostics before notifying observers.
+        _ = try await HomebrewController.shared.runUninstallCommand(arguments, package: name, selected: selected, native: true)
     }
 
     // MARK: - INSTALL_RECEIPT Helper

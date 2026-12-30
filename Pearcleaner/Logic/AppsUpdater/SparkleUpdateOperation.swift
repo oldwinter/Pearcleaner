@@ -6,11 +6,14 @@
 //  Prevents concurrent Sparkle updates from conflicting with each other.
 //
 
+// Modified by oldwinter to recheck the installation when a queue slot opens.
+
 import Foundation
 
 class SparkleUpdateOperation: Operation, @unchecked Sendable {
     let app: UpdateableApp
     let includePreReleases: Bool
+    let canStart: @MainActor () async -> Bool
     let progressCallback: (Double, UpdateStatus) -> Void
     let completionCallback: (Bool, Error?) -> Void
 
@@ -23,10 +26,12 @@ class SparkleUpdateOperation: Operation, @unchecked Sendable {
     init(
         app: UpdateableApp,
         includePreReleases: Bool,
+        canStart: @escaping @MainActor () async -> Bool,
         progressCallback: @escaping (Double, UpdateStatus) -> Void,
         completionCallback: @escaping (Bool, Error?) -> Void
     ) {
         self.app = app
+        self.canStart = canStart
         self.includePreReleases = includePreReleases
         self.progressCallback = progressCallback
         self.completionCallback = completionCallback
@@ -44,8 +49,13 @@ class SparkleUpdateOperation: Operation, @unchecked Sendable {
         }
 
         // Sparkle must be initialized and started on the main thread
-        DispatchQueue.main.sync {
-            let driver = SparkleUpdateDriver(
+        Task { @MainActor [self] in
+            guard !isCancelled, await canStart(), !isCancelled else {
+                completionCallback(false, CancellationError())
+                semaphore.signal()
+                return
+            }
+            let driver: SparkleUpdateDriver? = SparkleUpdateDriver(
                 appInfo: app.appInfo,
                 includePreReleases: includePreReleases,
                 cachedAppcastItem: app.appcastItem,  // Pass cached item from check phase
@@ -61,6 +71,11 @@ class SparkleUpdateOperation: Operation, @unchecked Sendable {
                 }
             )
 
+            guard let driver else {
+                completionCallback(false, CocoaError(.fileReadNoSuchFile))
+                semaphore.signal()
+                return
+            }
             driver.startUpdate()
         }
 

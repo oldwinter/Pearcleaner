@@ -6,11 +6,20 @@
 //
 
 // Modified in this fork: retain same-name casks and formulae as independent updates.
+// Modified by oldwinter to exclude pinned installations from app update offers.
+// Modified by oldwinter to avoid claiming skipped packages are current.
 
 import Foundation
 
 class HomebrewUpdateChecker {
     static func checkForUpdates(apps: [AppInfo], includeFormulae: Bool, showAutoUpdatesInHomebrew: Bool = true) async -> [UpdateableApp] {
+        await scan(apps: apps, includeFormulae: includeFormulae, showAutoUpdatesInHomebrew: showAutoUpdatesInHomebrew).updates
+    }
+
+    // Keep the scope of the actual lookup alongside its offers. An omitted
+    // or unreadable receipt cannot establish that an app is up to date.
+    static func scan(apps: [AppInfo], includeFormulae: Bool, showAutoUpdatesInHomebrew: Bool) async
+        -> (updates: [UpdateableApp], currentPaths: Set<URL>) {
         await GlobalConsoleManager.shared.appendOutput("Checking for Homebrew updates...\n", source: CurrentPage.updater.title)
 
         // Filter apps that have a cask identifier
@@ -36,7 +45,7 @@ class HomebrewUpdateChecker {
         // Scan casks (always needed)
         try? await HomebrewController.shared.streamInstalledPackages(cask: true) { name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest in
             // Check for cancellation during streaming
-            if Task.isCancelled {
+            if Task.isCancelled || isPinned {
                 return
             }
             installedCasks.append(InstalledPackage(
@@ -54,14 +63,14 @@ class HomebrewUpdateChecker {
 
         // Check for cancellation before scanning formulae
         if Task.isCancelled {
-            return []
+            return ([], [])
         }
 
         // Scan formulae only if enabled
         if includeFormulae {
             try? await HomebrewController.shared.streamInstalledPackages(cask: false) { name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest in
                 // Check for cancellation during streaming
-                if Task.isCancelled {
+                if Task.isCancelled || isPinned {
                     return
                 }
                 installedFormulae.append(InstalledPackage(
@@ -78,6 +87,39 @@ class HomebrewUpdateChecker {
             }
         }
 
+        // Carry the installation from the scan across the asynchronous version check.
+        var installations: [HomebrewPackageID: HomebrewInstallation] = [:]
+        for package in installedCasks + installedFormulae {
+            installations[package.id] = HomebrewController.shared.installation(package.id)
+        }
+
+        // A missing or inconsistent tap receipt must not turn a third-party
+        // install into a core lookup or an offer we cannot safely dispatch.
+        installedCasks.removeAll { installations[$0.id] == nil }
+        installedFormulae.removeAll { installations[$0.id] == nil }
+
+        // A recheck or an auto-update filter can hide a second copy. Only
+        // return an app from this request, but consider all known paths when
+        // deciding whether a legacy token without a staged link is unique.
+        let inventory = await MainActor.run { AppState.shared.sortedApps }
+        let byToken = Dictionary(grouping: apps + inventory) { $0.cask?.split(separator: "/").last }
+        let eligible = Dictionary(grouping: brewApps) { $0.cask?.split(separator: "/").last }
+        var owners: [HomebrewPackageID: AppInfo] = [:]
+        for index in installedCasks.indices {
+            let id = installedCasks[index].id
+            let token = Substring(id.name)
+            guard let candidates = eligible[token] else { continue }
+            let links = HomebrewController.shared.caskBundlePaths(id)
+            let paths = Set(byToken[token, default: []].compactMap { app in
+                id.matchesCask(app.cask) ? app.path.brewBundleURL : nil
+            })
+            let matches = links.isEmpty ? paths : paths.intersection(links)
+            guard matches.count == 1, let path = matches.first,
+                  let app = candidates.first(where: { id.matchesCask($0.cask) && $0.path.brewBundleURL == path }) else { continue }
+            owners[id] = app
+            installedCasks[index].matchedBundle = (app.appVersion, app.appBuildNumber)
+        }
+
         // Step 2: Check outdated using FAST hybrid API approach (~650ms)
         // Much faster than `brew outdated` command (~2.3s) - uses parallel API calls + .rb fallback for taps
         await GlobalConsoleManager.shared.appendOutput("Checking outdated packages (scanning \(installedCasks.count) casks", source: CurrentPage.updater.title)
@@ -86,14 +128,25 @@ class HomebrewUpdateChecker {
         }
         await GlobalConsoleManager.shared.appendOutput(")...\n", source: CurrentPage.updater.title)
 
+        guard !Task.isCancelled, !installedFormulae.isEmpty || !installedCasks.isEmpty else { return ([], []) }
+        // An empty list of offers can also mean lookup failure. Only use
+        // comparisons the API or tap checker actually completed.
+        var current = Set<HomebrewPackageID>()
         let outdatedPackages = await HomebrewController.shared.getOutdatedPackagesHybrid(
             formulae: installedFormulae,
-            casks: installedCasks
-        )
+            casks: installedCasks,
+            onCurrent: { current.insert($0) }
+        ).filter { installations[$0.id] != nil && !HomebrewController.shared.isPinned($0.id) }
+        var checked = Set<URL>()
+        for id in current {
+            guard let app = owners[id], !HomebrewController.shared.isPinned(id),
+                  !Version(versionNumber: app.appVersion.stripBrewRevisionSuffix(), buildNumber: nil).isEmpty else { continue }
+            checked.insert(app.path)
+        }
 
         guard !outdatedPackages.isEmpty else {
-            await GlobalConsoleManager.shared.appendOutput("All Homebrew packages are up to date\n", source: CurrentPage.updater.title)
-            return []
+            await GlobalConsoleManager.shared.appendOutput("No updates found for the unpinned Homebrew packages checked\n", source: CurrentPage.updater.title)
+            return ([], checked)
         }
 
         await GlobalConsoleManager.shared.appendOutput("Found \(outdatedPackages.count) outdated package(s)\n", source: CurrentPage.updater.title)
@@ -102,8 +155,7 @@ class HomebrewUpdateChecker {
 
         // Process outdated casks (GUI apps) - no API calls needed, versions already included
         for outdatedPkg in outdatedPackages where outdatedPkg.id.isCask {
-            // Find matching app by cask name
-            guard let appInfo = brewApps.first(where: { outdatedPkg.id.matchesCask($0.cask) }) else { continue }
+            guard let appInfo = owners[outdatedPkg.id] else { continue }
 
             // Use app's ACTUAL version from Info.plist (ground truth) instead of Homebrew's stale record
             // This eliminates false positives for auto-updating apps (Sparkle, direct downloads)
@@ -116,8 +168,13 @@ class HomebrewUpdateChecker {
 
             // Only add if truly outdated (available > installed)
             // Homebrew's .metadata/ record is ignored for comparison (can be stale if app auto-updated)
-            guard !installed.isEmpty && !available.isEmpty && available > installed else {
-                continue  // Skip if versions are equal, invalid, or installed is newer
+            guard !installed.isEmpty && !available.isEmpty else { continue }
+            guard available > installed else {
+                // Core can report an equal release as outdated on bundle_version.
+                // Comparing only the display version cannot overturn that result.
+                if outdatedPkg.id.tap == nil && available == installed { continue }
+                checked.insert(appInfo.path)
+                continue
             }
 
             // Keep actual version from Info.plist for accurate UI display
@@ -171,7 +228,7 @@ class HomebrewUpdateChecker {
                 foundInRegion: nil,
                 fetchedReleaseNotes: nil,  // Homebrew doesn't provide release notes
                 appcastItem: nil,
-                homebrewPackageID: outdatedPkg.id
+                homebrewPackageID: outdatedPkg.id, homebrewSelection: installations[outdatedPkg.id].map { ($0.root, $0.versions) }
             )
             updateableApps.append(updateableApp)
         }
@@ -230,7 +287,7 @@ class HomebrewUpdateChecker {
                     isIOSApp: false,
                     foundInRegion: nil,
                     appcastItem: nil,
-                    homebrewPackageID: outdatedPkg.id
+                    homebrewPackageID: outdatedPkg.id, homebrewSelection: installations[outdatedPkg.id].map { ($0.root, $0.versions) }
                 )
                 updateableApps.append(updateableApp)
             }
@@ -238,6 +295,6 @@ class HomebrewUpdateChecker {
 
         await GlobalConsoleManager.shared.appendOutput("Processed \(updateableApps.count) updateable app(s) from Homebrew\n", source: CurrentPage.updater.title)
 
-        return updateableApps
+        return (updateableApps, checked)
     }
 }

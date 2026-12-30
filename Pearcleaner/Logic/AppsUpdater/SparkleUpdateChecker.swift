@@ -41,7 +41,7 @@ class SparkleUpdateChecker {
 
     /// Check for Sparkle updates using SPUUpdater directly
     /// Only start Sparkle after resolving a valid HTTP(S) feed for a third-party app.
-    static func checkForUpdates(apps: [AppInfo], includePreReleases: Bool) async -> [UpdateableApp] {
+    static func checkForUpdates(apps: [AppInfo], includePreReleases: Bool, onCurrent: (@Sendable (URL) -> Void)? = nil) async -> [UpdateableApp] {
         logger.log(.sparkle, "Starting Sparkle update check for \(apps.count) apps (includePreReleases: \(includePreReleases))")
         await GlobalConsoleManager.shared.appendOutput("Checking for Sparkle updates (\(apps.count) apps)...\n", source: CurrentPage.updater.title)
 
@@ -78,7 +78,7 @@ class SparkleUpdateChecker {
             let batchResults = await withTaskGroup(of: UpdateableApp?.self) { group in
                 for (appInfo, bundle, feedURL) in batch {
                     group.addTask {
-                        await Self.checkSingleApp(appInfo: appInfo, bundle: bundle, feedURL: feedURL, includePreReleases: includePreReleases)
+                        await Self.checkSingleApp(appInfo: appInfo, bundle: bundle, feedURL: feedURL, includePreReleases: includePreReleases, onCurrent: onCurrent)
                     }
                 }
 
@@ -101,7 +101,7 @@ class SparkleUpdateChecker {
     }
 
     /// Check a single app for updates using SPUUpdater
-    private static func checkSingleApp(appInfo: AppInfo, bundle: Bundle, feedURL: URL, includePreReleases: Bool) async -> UpdateableApp? {
+    private static func checkSingleApp(appInfo: AppInfo, bundle: Bundle, feedURL: URL, includePreReleases: Bool, onCurrent: (@Sendable (URL) -> Void)?) async -> UpdateableApp? {
         // Directly proceed with Sparkle check (no pre-flight URL check)
         // Users can hide slow/problematic apps using the eye button to prevent future checks
         let result = await withCheckedContinuation { continuation in
@@ -114,6 +114,11 @@ class SparkleUpdateChecker {
                     currentMacOSVersion: Self.currentMacOSVersion
                 ) { result in
                     continuation.resume(returning: result)
+                }
+                operation.onNoUpdate = { reason in
+                    if reason == .onLatestVersion || reason == .onNewerThanLatestVersion {
+                        onCurrent?(appInfo.path)
+                    }
                 }
                 operation.start()
             }
@@ -131,6 +136,9 @@ class SparkleUpdateChecker {
 
 /// Manages a single SPUUpdater instance to check for updates
 private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelegate {
+    var onNoUpdate: ((SPUNoUpdateFoundReason) -> Void)?
+    private var loadedItems: [SUAppcastItem]?
+    private var finished = false
     private let appInfo: AppInfo
     private let bundle: Bundle
     private let feedURL: URL
@@ -177,6 +185,10 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
     }
 
     private func finish(with update: UpdateableApp?) {
+        guard !finished else { return }
+        finished = true
+        onNoUpdate = nil
+        loadedItems = nil
         completion(update)
         updater = nil
     }
@@ -399,10 +411,10 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
             finish(with: update)
 
         case .noUpdate(let reason, let latestItem):
-            // Sparkle says no update - trust it completely!
             let reasonDesc = formatNoUpdateReason(reason)
             SparkleUpdateChecker.logger.log(.sparkle, "  → No update needed: \(reasonDesc)")
 
+            if let onNoUpdate, confirmsCurrent(latestItem) { onNoUpdate(reason) }
             if let item = latestItem {
                 let latestVersion = item.displayVersionString
                 let latestBuild = item.versionString
@@ -448,6 +460,10 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
     }
 
     func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        permittedChannels
+    }
+
+    private var permittedChannels: Set<String> {
         // If pre-releases are enabled, allow common pre-release channels
         // If disabled, return empty set (only default/stable channel)
         guard includePreReleases else {
@@ -456,6 +472,63 @@ private class SparkleCheckerOperation: NSObject, SPUUserDriver, SPUUpdaterDelega
 
         // Common pre-release channel names used by Sparkle apps
         return ["beta", "alpha", "nightly", "rc", "dev"]
+    }
+
+    // Sparkle can omit latestItem both for an empty feed and when our
+    // upgrade-only selector returns empty. Keep this check's feed until
+    // the terminal callback, independently of the filtered selection passes.
+    func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) {
+        if onNoUpdate != nil { loadedItems = appcast.items }
+    }
+
+    private func confirmsCurrent(_ latest: SUAppcastItem?) -> Bool {
+        let items = loadedItems ?? latest.map { [$0] } ?? []
+        guard !items.isEmpty, bundle.bundleURL.path == appInfo.path.path,
+              let info = CFBundleCopyInfoDictionaryForURL(bundle.bundleURL as CFURL) as? [String: Any],
+              let id = info["CFBundleIdentifier"] as? String, !id.isEmpty, id == appInfo.bundleIdentifier,
+              let build = info["CFBundleVersion"] as? String, build == appInfo.appBuildNumber,
+              build.wholeMatch(of: #/[0-9]+(?:\.[0-9]+)*/#) != nil else { return false }
+        let display = info["CFBundleShortVersionString"] as? String ?? ""
+        guard display == appInfo.appVersion else { return false }
+        let installed = Version(versionNumber: display, buildNumber: nil)
+        let installedBuild = Version(versionNumber: nil, buildNumber: build)
+        let channels = permittedChannels
+        var confirmed = false
+        var matchedLatest = latest == nil
+        for item in items {
+            // Loading precedes Sparkle's channel and platform filters.
+            guard item.isMacOsUpdate, !item.isDeltaUpdate,
+                  item.channel.map(channels.contains) ?? true,
+                  includePreReleases || !isPreReleaseVersion(item.displayVersionString) else { continue }
+
+            // Neither a failed comparison nor a conflicting build can prove
+            // that the installed version is current, even beside an older item.
+            let remote = Version(versionNumber: nil, buildNumber: item.versionString)
+            guard item.versionString.wholeMatch(of: #/[0-9]+(?:\.[0-9]+)*/#) != nil,
+                  installedBuild == remote || installedBuild > remote,
+                  SUStandardVersionComparator.default.compareVersion(build, toVersion: item.versionString) != .orderedAscending
+            else { return false }
+            if display.isEmpty {
+                guard item.displayVersionString.isEmpty || item.displayVersionString == item.versionString else { return false }
+            } else {
+                let release = Version(versionNumber: item.displayVersionString, buildNumber: nil)
+                guard !installed.isEmpty, !release.isEmpty,
+                      installed == release || (installed > release && installedBuild > remote) else { return false }
+            }
+
+            // A newer announcement or malformed OS requirement can disprove
+            // Current above. Only a compatible download can establish it.
+            guard !item.isInformationOnlyUpdate, item.fileURL != nil,
+                  item.minimumOperatingSystemVersionIsOK, item.maximumOperatingSystemVersionIsOK,
+                  [item.minimumSystemVersion, item.maximumSystemVersion].compactMap({ $0 }).allSatisfy({
+                      $0.wholeMatch(of: #/[0-9]+(?:\.[0-9]+)*/#) != nil
+                  }) else { continue }
+            if let min = item.minimumSystemVersion, currentMacOSVersion < Version(versionNumber: min, buildNumber: nil) { continue }
+            if let max = item.maximumSystemVersion, currentMacOSVersion > Version(versionNumber: max, buildNumber: nil) { continue }
+            if item === latest { matchedLatest = true }
+            confirmed = true
+        }
+        return confirmed && matchedLatest
     }
 
     func bestValidUpdate(in appcast: SUAppcast, for updater: SPUUpdater) -> SUAppcastItem? {
