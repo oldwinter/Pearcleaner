@@ -20,7 +20,8 @@ struct SystemOrphans {
         }
         let scripts = "Library/Application Scripts", groups = "Library/Group Containers"
         let prefs = "Library/Preferences", caches = "Library/Caches", containers = "Library/Containers"
-        let host = UUID().uuidString
+        // Keep the expected orphan outside ByHost clear of generic name exclusions like "cef".
+        let host = "11111111-2222-4333-8444-555555555555"
         let shortcuts = ["group.is.workflow.my", "group.is.workflow.shortcuts", "group.is.workflow.my.app"]
         let workflow = [scripts, groups].flatMap { folder in shortcuts.map { folder + "/" + $0 } }
         let printing = ["\(prefs)/org.cups.PrintingPrefs", "\(prefs)/org.cups.PrintingPrefs.plist",
