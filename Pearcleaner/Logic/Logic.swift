@@ -5,6 +5,7 @@
 //
 //  Created by Alin Lupascu on 10/31/23.
 //  Modified by oldwinter to share the Application Support exclusions with uninstall discovery.
+//  Modified by oldwinter to keep unindexed apps on the lightweight streaming path.
 //
 
 import AlinFoundation
@@ -217,11 +218,7 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
     let combinedPaths = apps.map { $0.path }
 
     // Get metadata for all collected app paths
-    var metadataDictionary: [String: [String: Any]] = [:]
-
-    if let metadata = getMDLSMetadata(for: combinedPaths) {
-        metadataDictionary = metadata
-    }
+    let metadataDictionary = getMDLSMetadata(for: combinedPaths) ?? [:]
 
     if useStreaming {
         // === STREAMING MODE: Two-phase streaming for fast initial load ===
@@ -238,16 +235,13 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                 group.enter()
                 queue.async {
                     autoreleasepool {
-                        let chunkMiniInfos: [AppInfoMini] = chunk.compactMap { appURL in
+                        var chunkMiniInfos: [AppInfoMini] = []
+                        let currentBatch: [AppInfo] = chunk.compactMap { appURL in
                             autoreleasepool {
-                                let appPath = appURL.path
-
-                                // Use mini version for fast initial load
-                                if let appMetadata = metadataDictionary[appPath] {
-                                    return MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: appMetadata, atPath: appURL)
-                                } else {
-                                    // Fallback to full version if no metadata
-                                    return AppInfoFetcher.getAppInfo(atPath: appURL)?.toMini()
+                                MetadataAppInfoFetcher.inventoryEntry(at: appURL, metadata: metadataDictionary[appURL.path]) { mini in
+                                    // Fallback records are already complete. Only upgrade mini rows.
+                                    chunkMiniInfos.append(mini)
+                                    return mini.toAppInfo()
                                 }
                             }
                         }
@@ -256,9 +250,9 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                             allMiniInfos.append(contentsOf: chunkMiniInfos)
                         }
 
-                        // Stream to UI as each chunk completes
-                        let currentBatch = chunkMiniInfos.map { $0.toAppInfo() }
-                        Task { @MainActor in
+                        // Enqueue inserts before leaving the group. The same serial queue
+                        // delivers upgrades and completion in order, even for fallback-only scans.
+                        DispatchQueue.main.async {
                             AppState.shared.sortedApps.append(contentsOf: currentBatch)
                             // Sort after each addition to maintain alphabetical order
                             AppState.shared.sortedApps.sort { $0.appName.sortKey < $1.appName.sortKey }
@@ -277,7 +271,7 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                         let fullAppInfo = MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini)
 
                         // Update sorted array on main thread using path as stable identifier
-                        Task { @MainActor in
+                        DispatchQueue.main.async {
                             if let targetIndex = AppState.shared.sortedApps.firstIndex(where: { $0.path == mini.path }) {
                                 AppState.shared.sortedApps[targetIndex] = fullAppInfo
                             }
@@ -286,7 +280,7 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                 }
 
                 // Notify that all apps are fully loaded with complete AppInfo (if setting enabled)
-                Task { @MainActor in
+                DispatchQueue.main.async {
                     let loadOnStartup = UserDefaults.standard.object(forKey: "settings.updater.loadOnStartup") as? Bool ?? true
                     if loadOnStartup {
                         NotificationCenter.default.post(name: NSNotification.Name("AllAppsFullyLoaded"), object: nil)
@@ -312,15 +306,8 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
                 autoreleasepool {
                     let chunkFullInfos: [AppInfo] = chunk.compactMap { appURL in
                         autoreleasepool {
-                            let appPath = appURL.path
-
-                            // Load full AppInfo with all expensive properties
-                            if let appMetadata = metadataDictionary[appPath],
-                               let mini = MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: appMetadata, atPath: appURL) {
-                                return MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini)
-                            } else {
-                                // Fallback to direct full version
-                                return AppInfoFetcher.getAppInfo(atPath: appURL)
+                            MetadataAppInfoFetcher.inventoryEntry(at: appURL, metadata: metadataDictionary[appURL.path]) { mini in
+                                MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini)
                             }
                         }
                     }
