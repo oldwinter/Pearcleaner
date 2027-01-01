@@ -3,12 +3,14 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 10/01/25.
+//  Modified in this fork: await Brew processes and drain their pipes concurrently.
 //
 
 // Modified in this fork: preserve package identity and check exit status for upgrades, pins and uninstalls.
 
 import Foundation
 import AlinFoundation
+import os
 
 enum HomebrewError: Error, LocalizedError {
     case brewNotFound
@@ -199,7 +201,10 @@ class HomebrewController: ObservableObject {
     // Track running operations for cancellation
     // Must be accessed/modified on main thread for SwiftUI observation
     @MainActor @Published var isOperationRunning: Bool = false
-    @MainActor private var runningProcess: Process?
+    @MainActor private var runningCommands: [BrewCommand] = []
+    @MainActor var canCancelOperation: Bool {
+        runningCommands.contains { !$0.cancelled }
+    }
 
     // Console enabled flag (keep for backward compatibility)
     @MainActor @Published var consoleEnabled: Bool = false
@@ -228,6 +233,201 @@ class HomebrewController: ObservableObject {
     }
 
     // MARK: - Shell Command Execution
+
+    @MainActor
+    private final class BrewCommand {
+        private var process: Process?
+        private var readers: [DispatchIO] = []
+        private nonisolated let cancellation = OSAllocatedUnfairLock(initialState: false)
+        private let onCancellation: @MainActor () -> Void
+        var cancelled: Bool { cancellation.withLock { $0 } }
+
+        init(onCancellation: @escaping @MainActor () -> Void) {
+            self.onCancellation = onCancellation
+        }
+
+        // Task cancellation can come from any executor. Claim this command before
+        // hopping to the main actor so an immediate Stop can select the next one.
+        @discardableResult
+        nonisolated func cancel() -> Bool {
+            let firstRequest = cancellation.withLock { requested in
+                guard !requested else { return false }
+                requested = true
+                return true
+            }
+            guard firstRequest else { return false }
+            Task { @MainActor in
+                onCancellation()
+                if let process, process.isRunning {
+                    process.terminate()
+                } else {
+                    stopReading()
+                }
+            }
+            return true
+        }
+
+        private func stopReading() {
+            for reader in readers { reader.close(flags: .stop) }
+            readers.removeAll()
+        }
+
+        enum Purpose { case loginShell, brew }
+
+        func run(_ process: Process, purpose: Purpose) async throws -> (Data, Data) {
+            guard !cancelled else { throw CancellationError() }
+            try Task.checkCancellation()
+            self.process = process
+            defer {
+                self.process = nil
+                // A cancelled stream consumer can finish before its channel.
+                stopReading()
+            }
+
+            let output = Pipe()
+            process.standardOutput = output
+            // A background job from a shell startup file can inherit stderr long
+            // after the environment dump is complete. Only Brew needs that pipe.
+            let errors = purpose == .brew ? Pipe() : nil
+            if let errors {
+                process.standardError = errors
+            } else {
+                process.standardError = FileHandle.nullDevice
+            }
+            let outputChunks = chunks(from: output.fileHandleForReading)
+            let errorChunks = errors.map { chunks(from: $0.fileHandleForReading) }
+            async let stdout = Self.read(outputChunks, stream: purpose == .brew)
+            async let stderr = Self.read(errorChunks, stream: false)
+
+            // Register before launch, even for commands that exit immediately.
+            try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                process.terminationHandler = { _ in done.resume() }
+                do {
+                    try Task.checkCancellation()
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    // No child will close the writers. Let the readers reach EOF.
+                    try? output.fileHandleForWriting.close()
+                    try? errors?.fileHandleForWriting.close()
+                    done.resume(throwing: error)
+                }
+            }
+
+            // A descendant can retain a pipe after the direct child is gone.
+            // Only an explicit cancellation may discard that trailing output.
+            self.process = nil
+            if cancelled || Task.isCancelled { stopReading() }
+            let result = try await (stdout, stderr)
+            guard !cancelled else { throw CancellationError() }
+            try Task.checkCancellation()
+            return result
+        }
+
+        private func chunks(from handle: FileHandle) -> AsyncThrowingStream<Data, Error> {
+            let (stream, sink) = AsyncThrowingStream<Data, Error>.makeStream()
+            let channel = DispatchIO(type: .stream, fileDescriptor: handle.fileDescriptor, queue: .global()) { _ in
+                try? handle.close()
+                sink.finish()
+            }
+            readers.append(channel)
+            channel.setLimit(lowWater: 1)
+            channel.read(offset: 0, length: Int.max, queue: .global()) { done, bytes, code in
+                if let bytes, !bytes.isEmpty { sink.yield(Data(bytes)) }
+                if done {
+                    if code != 0 && code != ECANCELED {
+                        sink.finish(throwing: POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO))
+                    }
+                    channel.close()
+                }
+            }
+            return stream
+        }
+
+        nonisolated private static func read(
+            _ chunks: AsyncThrowingStream<Data, Error>?, stream: Bool
+        ) async throws -> Data {
+            guard let chunks else { return Data() }
+            var data = Data()
+            var printed = 0
+            var iterator = chunks.makeAsyncIterator()
+            while true {
+                let chunk = try await iterator.next() ?? Data()
+                data.append(chunk)
+                if stream && printed < data.count {
+                    var end = data.count
+                    // Keep a partial UTF-8 scalar for the next read, even without a newline.
+                    if !chunk.isEmpty,
+                       let start = data[printed...].suffix(3).lastIndex(where: { $0 & 0xC0 != 0x80 }),
+                       data[start] >= 0xC0, String(data: data[start...], encoding: .utf8) == nil {
+                        end = start
+                    }
+                    if end > printed {
+                        let text = String(decoding: data[printed..<end], as: UTF8.self)
+                        await MainActor.run {
+                            GlobalConsoleManager.shared.appendOutput(text, source: CurrentPage.homebrew.title)
+                        }
+                        printed = end
+                    }
+                }
+                if chunk.isEmpty { return data }
+            }
+        }
+    }
+
+    @MainActor
+    private func beginCommand() throws -> BrewCommand {
+        try Task.checkCancellation()
+        let command = BrewCommand { [weak self] in
+            // A cancellation changes the toolbar even if the command stays active.
+            self?.objectWillChange.send()
+        }
+        runningCommands.append(command)
+        isOperationRunning = true
+        return command
+    }
+
+    @MainActor
+    private func execute(_ process: Process, command: BrewCommand) async throws -> (Data, Data) {
+        defer {
+            runningCommands.removeAll { $0 === command }
+            isOperationRunning = !runningCommands.isEmpty
+        }
+
+        return try await withTaskCancellationHandler {
+            // Use the same login shell and parser as userEnvironment, but drain the
+            // shell while it runs too. Waiting before reading can fill its pipe.
+            let info = ProcessInfo.processInfo
+            let invocation = Process.ExecutionParameters(path: "/usr/bin/env", environment: info.environment)
+                .userShellInvocation()
+            let shell = Process()
+            shell.executableURL = URL(fileURLWithPath: invocation.path)
+            shell.arguments = invocation.arguments
+            shell.environment = invocation.environment
+
+            var environment = info.environment
+            do {
+                let (data, _) = try await command.run(shell, purpose: .loginShell)
+                if shell.terminationStatus == 0 && !data.contains(0) {
+                    var parsed = info.parseEnvOutput(data)
+                    // Banners and multiline values can have lines starting with "=".
+                    parsed.removeValue(forKey: "")
+                    if parsed["HOME"]?.isEmpty == false, parsed["PATH"]?.isEmpty == false {
+                        environment = parsed
+                    }
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // A failed login shell should not prevent Brew from using the parent environment.
+            }
+            environment["SUDO_ASKPASS"] = "\(Bundle.main.bundlePath)/Contents/Resources/askpass.sh"
+            process.environment = environment
+            return try await command.run(process, purpose: .brew)
+        } onCancel: {
+            command.cancel()
+        }
+    }
 
     /// Checks if command output indicates authentication failure
     private func isAuthenticationFailure(_ output: String) -> Bool {
@@ -275,73 +475,15 @@ class HomebrewController: ObservableObject {
 
     func runBrewCommand(_ arguments: [String], requireSuccess: Bool = false) async throws -> (output: String, error: String) {
         // Mark operation as running - explicitly trigger SwiftUI update
-        await MainActor.run {
-            objectWillChange.send()
-            isOperationRunning = true
-            runningProcess = nil  // Clear any stale process reference
-        }
+        let command = try await beginCommand()
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: brewPath)
         process.arguments = arguments
 
-        // Set up environment with SUDO_ASKPASS for password prompts during install/update
-        var environment = ProcessInfo.processInfo.userEnvironment
-        let askpassPath = "\(Bundle.main.bundlePath)/Contents/Resources/askpass.sh"
-        environment["SUDO_ASKPASS"] = askpassPath
-        process.environment = environment
-
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
-        // Store process reference for cancellation
-        await MainActor.run { runningProcess = process }
-
-        try process.run()
-
-        // Read pipes on background thread with console streaming
-        let (outputData, errorData) = await withCheckedContinuation { continuation in
-            Task.detached {
-                var outputData = Data()
-                var errorData = Data()
-
-                let outputHandle = outputPipe.fileHandleForReading
-                let errorHandle = errorPipe.fileHandleForReading
-
-                // Read output with streaming to console
-                while true {
-                    let chunk = outputHandle.availableData
-                    if chunk.isEmpty { break }
-                    outputData.append(chunk)
-
-                    // Stream to console if enabled - check dynamically to support mid-operation console opening
-                    if let text = String(data: chunk, encoding: .utf8) {
-                        await MainActor.run {
-                            GlobalConsoleManager.shared.appendOutput(text, source: CurrentPage.homebrew.title)
-                        }
-                    }
-                }
-
-                // Read error output
-                errorData = errorHandle.readDataToEndOfFile()
-
-                continuation.resume(returning: (outputData, errorData))
-            }
-        }
-
-        process.waitUntilExit()
-
-        // Clear running state - explicitly trigger SwiftUI update
-        await MainActor.run {
-            objectWillChange.send()
-            isOperationRunning = false
-            runningProcess = nil
-        }
-
-        let output = String(data: outputData, encoding: .utf8) ?? ""
-        let error = String(data: errorData, encoding: .utf8) ?? ""
+        let (outputData, errorData) = try await execute(process, command: command)
+        let output = String(decoding: outputData, as: UTF8.self)
+        let error = String(decoding: errorData, as: UTF8.self)
 
         if requireSuccess && process.terminationStatus != 0 {
             let reason = error.isEmpty ? "Exit status \(process.terminationStatus)" : error
@@ -350,12 +492,11 @@ class HomebrewController: ObservableObject {
         return (output, error)
     }
 
-    /// Cancel the currently running Homebrew operation
+    /// Each Stop targets the latest operation still accepting a cancellation request.
     @MainActor func cancelOperation() {
-        guard let process = runningProcess else { return }
-        isOperationRunning = false
-        process.terminate()
-        runningProcess = nil
+        for command in runningCommands.reversed() {
+            if command.cancel() { return }
+        }
     }
 
     // MARK: - Package Loading
