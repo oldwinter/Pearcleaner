@@ -10,7 +10,7 @@
 
 The original author identifies [itsalin.com](https://itsalin.com) as their only website and [warns about unofficial download sites](https://www.reddit.com/r/macapps/comments/1ucstzy/psa_pearcleanercom_is_a_fake_site_pushing_macos/).
 
-**Working on this fork?** Start with the [macOS verification guide](docs/verification.md). Target `oldwinter/Pearcleaner` → `main` when opening a pull request. Include a reproducible example and the checks you ran. Keep fork-specific feedback on the [relevant pull request](https://github.com/oldwinter/Pearcleaner/pulls).
+**Working on this fork?** Start with the [macOS verification guide](docs/verification.md) and [Architecture Decisions (中文)](docs/adr/README.md). Target `oldwinter/Pearcleaner` → `main` when opening a pull request. Include a reproducible example and the checks you ran. Keep fork-specific feedback on the [relevant pull request](https://github.com/oldwinter/Pearcleaner/pulls).
 
 The features and screenshots below describe the original app. For background, see the [upstream README](https://github.com/alienator88/Pearcleaner#readme) and [translation discussion](https://github.com/alienator88/Pearcleaner/discussions/137).
 
