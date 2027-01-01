@@ -5,6 +5,8 @@
 //  Created by Alin Lupascu on 10/13/25.
 //
 
+// Modified in this fork: retain same-name casks and formulae as independent updates.
+
 import Foundation
 
 class HomebrewUpdateChecker {
@@ -99,9 +101,9 @@ class HomebrewUpdateChecker {
         var updateableApps: [UpdateableApp] = []
 
         // Process outdated casks (GUI apps) - no API calls needed, versions already included
-        for outdatedPkg in outdatedPackages where outdatedPkg.isCask {
+        for outdatedPkg in outdatedPackages where outdatedPkg.id.isCask {
             // Find matching app by cask name
-            guard let appInfo = brewApps.first(where: { $0.cask == outdatedPkg.name }) else { continue }
+            guard let appInfo = brewApps.first(where: { outdatedPkg.id.matchesCask($0.cask) }) else { continue }
 
             // Use app's ACTUAL version from Info.plist (ground truth) instead of Homebrew's stale record
             // This eliminates false positives for auto-updating apps (Sparkle, direct downloads)
@@ -168,40 +170,23 @@ class HomebrewUpdateChecker {
                 isIOSApp: false,  // Homebrew apps are never iOS apps
                 foundInRegion: nil,
                 fetchedReleaseNotes: nil,  // Homebrew doesn't provide release notes
-                appcastItem: nil  // Homebrew doesn't use Sparkle
+                appcastItem: nil,
+                homebrewPackageID: outdatedPkg.id
             )
             updateableApps.append(updateableApp)
         }
 
         // Process outdated formulae (CLI tools) if enabled - no API calls needed
         if includeFormulae {
-            // Get the set of cask names we've already processed
-            let processedCasks = Set(brewApps.compactMap { $0.cask })
-
-            for outdatedPkg in outdatedPackages where !outdatedPkg.isCask {
-                // Skip if this formula name matches a cask we already processed
-                guard !processedCasks.contains(outdatedPkg.name) else { continue }
-
-                // Clean versions for comparison (same logic as casks)
-                let installedClean = outdatedPkg.installedVersion.stripBrewRevisionSuffix()
-                let availableClean = outdatedPkg.availableVersion.stripBrewRevisionSuffix()
-
-                // Compare versions using Version struct
-                let installed = Version(versionNumber: installedClean, buildNumber: nil)
-                let available = Version(versionNumber: availableClean, buildNumber: nil)
-
-                // Only add if truly outdated (available > installed)
-                // This filters out revision bumps where user-facing version is identical
-                guard !installed.isEmpty && !available.isEmpty && available > installed else {
-                    continue  // Skip if versions are equal, invalid, or installed is newer
-                }
-
+            // The hybrid check already compares formula revisions. A cask with
+            // the same token has no bearing on this formula's update.
+            for outdatedPkg in outdatedPackages where !outdatedPkg.id.isCask {
                 // Create a minimal AppInfo for the formula (CLI tool)
                 let formulaAppInfo = AppInfo(
                     id: UUID(),
-                    path: URL(fileURLWithPath: "\(HomebrewController.shared.brewPrefix)/bin/\(outdatedPkg.name)"), // Placeholder path
-                    bundleIdentifier: "com.homebrew.formula.\(outdatedPkg.name)",
-                    appName: outdatedPkg.name,
+                    path: URL(fileURLWithPath: "\(HomebrewController.shared.brewPrefix)/bin/\(outdatedPkg.id.name)"), // Placeholder path
+                    bundleIdentifier: "com.homebrew.formula.\(outdatedPkg.id.fullName)",
+                    appName: outdatedPkg.id.name,
                     appVersion: outdatedPkg.installedVersion,
                     appBuildNumber: nil,  // Formulae don't have build numbers
                     appIcon: nil,
@@ -209,7 +194,7 @@ class HomebrewUpdateChecker {
                     wrapped: false,
                     system: false,
                     arch: .universal,
-                    cask: outdatedPkg.name, // Store formula name in cask field for update/uninstall operations
+                    cask: nil,
                     steam: false,
                     hasSparkle: false,  // Formulae (CLI tools) don't have Sparkle
                     isAppStore: false, // Formulae are not from App Store
@@ -244,7 +229,8 @@ class HomebrewUpdateChecker {
                     isPreRelease: false,
                     isIOSApp: false,
                     foundInRegion: nil,
-                    appcastItem: nil  // Homebrew doesn't use Sparkle
+                    appcastItem: nil,
+                    homebrewPackageID: outdatedPkg.id
                 )
                 updateableApps.append(updateableApp)
             }

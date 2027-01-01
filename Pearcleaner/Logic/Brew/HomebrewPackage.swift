@@ -5,13 +5,60 @@
 //  Created by Alin Lupascu on 10/01/25.
 //
 
+// Modified in this fork: coordinate scans, pin changes, upgrades and uninstall confirmations by installation.
+
 import Foundation
+
+/// Core packages can be written with or without the default tap. Other taps
+/// must stay qualified, even when they share a token with a core package.
+struct HomebrewPackageID: Hashable {
+    let name: String
+    let isCask: Bool
+    let tap: String?
+
+    init(name: String, isCask: Bool, tap: String? = nil) {
+        let parts = name.contains("/") ? name.split(separator: "/") : []
+        self.name = parts.count == 3 ? String(parts[2]) : name
+        self.isCask = isCask
+        let source = parts.count == 3 ? parts.prefix(2).joined(separator: "/") : tap
+        let defaultTap = isCask ? "homebrew/cask" : "homebrew/core"
+        self.tap = source == defaultTap || source == "" ? nil : source
+    }
+
+    /// App bundles usually record just a cask token. Respect an explicit tap
+    /// when present, otherwise use the source from the installation receipt.
+    func matchesCask(_ token: String?) -> Bool {
+        guard isCask, let token else { return false }
+        if token == name { return true }
+        return token.contains("/") && HomebrewPackageID(name: token, isCask: true) == self
+    }
+
+    var fullName: String { tap.map { "\($0)/\(name)" } ?? name }
+    var kindFlag: String { isCask ? "--cask" : "--formula" }
+    var upgradeArguments: [String] { ["upgrade", kindFlag, fullName] }
+}
+
+/// Receipt fields shared by Cellar formulae and Caskroom casks.
+struct HomebrewReceipt {
+    let tap: String?
+    let path: String?
+    let installedOnRequest: Bool
+
+    init(data: Data) throws {
+        let receipt = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let source = receipt?["source"] as? [String: Any]
+        tap = source?["tap"] as? String ?? receipt?["tap"] as? String
+        path = source?["path"] as? String
+        installedOnRequest = receipt?["installed_on_request"] as? Bool ?? false
+    }
+}
 
 // MARK: - Legacy Model (for search/list views)
 
 struct HomebrewSearchResult: Identifiable, Hashable {
-    let id = UUID()
+    var id: HomebrewPackageID { HomebrewPackageID(name: name, isCask: isCask, tap: tap) }
     let name: String
+    let isCask: Bool
     let displayName: String?  // Human-readable app name (e.g., "FreeMacSoft AppCleaner" instead of "appcleaner")
     let description: String?
     let homepage: String?
@@ -204,14 +251,227 @@ struct HomebrewAnalytics {
     let install365d: Int?
 }
 
-// Lightweight model for installed packages list (only name + description + version displayed)
+extension String {
+    /// Strip all Homebrew revision suffixes and metadata from version string
+    /// Used for both directory scan and API comparison to ensure consistent version matching
+    /// Handles all common patterns: underscores, hyphens, commas, plus signs
+    ///
+    /// Keeps only alphanumeric characters and periods - strips from first suffix marker onward
+    /// Then trims trailing non-alphanumeric characters (periods, etc.)
+    ///
+    /// Valid characters: digits (0-9), letters (a-z, A-Z), periods (.)
+    /// Suffix markers: anything else (comma, plus, underscore, hyphen, etc.)
+    ///
+    /// Examples:
+    ///   - "0.14.1,fc796f5b" → "0.14.1"
+    ///   - "4.1.0+8404-main" → "4.1.0"
+    ///   - "2.14.1_1" → "2.14.1"
+    ///   - "8.27.2-4" → "8.27.2"
+    ///   - "141.0.7390.122-1.1" → "141.0.7390.122"
+    ///   - "1.0b5" → "1.0b5" (letters preserved)
+    ///   - "1.2.3a" → "1.2.3a" (pre-release preserved)
+    ///   - "v1.2.3" → "v1.2.3" (prefix preserved)
+    ///   - "1.2." → "1.2" (trailing period removed)
+    func stripBrewRevisionSuffix() -> String {
+        var result = self
+
+        // Find first character that's not alphanumeric or period (suffix marker)
+        if let firstSuffixIndex = result.firstIndex(where: { !$0.isLetter && !$0.isNumber && $0 != "." }) {
+            result = String(result[..<firstSuffixIndex])
+        }
+
+        // Trim any trailing periods or other non-alphanumeric characters
+        while let last = result.last, !last.isLetter && !last.isNumber {
+            result.removeLast()
+        }
+
+        return result
+    }
+}
+
+struct HomebrewOutdatedPackage {
+    let id: HomebrewPackageID
+    let installedVersion: String
+    let availableVersion: String
+
+    var displayVersions: OutdatedVersionInfo {
+        OutdatedVersionInfo(
+            installed: id.isCask ? installedVersion.stripBrewRevisionSuffix() : installedVersion,
+            available: id.isCask ? availableVersion.stripBrewRevisionSuffix() : availableVersion
+        )
+    }
+
+    static func versionsByID(_ packages: [Self]) -> [HomebrewPackageID: OutdatedVersionInfo] {
+        // Repeated observations of one installation replace only that exact key.
+        packages.reduce(into: [:]) { $0[$1.id] = $1.displayVersions }
+    }
+}
+
 struct OutdatedVersionInfo: Equatable, Hashable {
     let installed: String
     let available: String
 }
 
+/// Scans can finish in a different order from their requests. A full scan
+/// covers every installation except those with a more recent targeted scan.
+struct HomebrewRefreshState {
+    private enum Phase { case scanning, checking }
+    private var active: [Int: Phase] = [:]
+    private var sequence = 0
+    private var lastFull = 0
+    private var lastTargeted: [HomebrewPackageID: Int] = [:]
+    private var pinWrites: [HomebrewPackageID: (through: Int, pinned: Bool)] = [:]
+
+    var isLoadingPackages: Bool { !active.isEmpty }
+    var isLoadingOutdated: Bool { active.values.contains(.checking) }
+
+    mutating func beginScan() -> Int {
+        sequence += 1
+        active[sequence] = .scanning
+        return sequence
+    }
+
+    /// Only a successful scan supersedes older results. Keep newer overrides
+    /// even when an earlier full scan is still reading the installation folders.
+    mutating func beginCheck(_ scan: Int, targets: Set<HomebrewPackageID>?) {
+        active[scan] = .checking
+        guard scan > lastFull else { return }
+        if let targets {
+            for id in targets where scan > (lastTargeted[id] ?? 0) {
+                lastTargeted[id] = scan
+            }
+        } else {
+            lastFull = scan
+            lastTargeted = lastTargeted.filter { $0.value > scan }
+        }
+    }
+
+    mutating func invalidate(_ id: HomebrewPackageID) {
+        sequence += 1
+        lastTargeted[id] = sequence
+    }
+
+    // A pin command supersedes only the pin bit of snapshots already being read.
+    // A scan started after the command must accept external changes again.
+    mutating func recordPin(_ pinned: Bool, for id: HomebrewPackageID) {
+        if active.values.contains(.scanning) {
+            pinWrites[id] = (sequence, pinned)
+        }
+    }
+
+    func applyingPin(to package: InstalledPackage, scan: Int) -> InstalledPackage {
+        guard let write = pinWrites[package.id], scan <= write.through else { return package }
+        var updated = package
+        updated.isPinned = write.pinned
+        return updated
+    }
+
+    mutating func finish(_ scan: Int) {
+        active[scan] = nil
+        if !active.values.contains(.scanning) { pinWrites.removeAll() }
+    }
+
+    func owns(_ id: HomebrewPackageID, scan: Int) -> Bool {
+        (lastTargeted[id] ?? lastFull) == scan
+    }
+
+    func merging(
+        _ outdated: [HomebrewOutdatedPackage], from scan: Int,
+        into existing: [HomebrewPackageID: OutdatedVersionInfo]
+    ) -> [HomebrewPackageID: OutdatedVersionInfo] {
+        // An absent record clears the status only within this scan's scope.
+        var versions = existing.filter { !owns($0.key, scan: scan) }
+        for (id, info) in HomebrewOutdatedPackage.versionsByID(outdated) where owns(id, scan: scan) {
+            versions[id] = info
+        }
+        return versions
+    }
+}
+
+/// A confirmation applies to one attempt on the installation the user saw.
+struct HomebrewUninstallRequest {
+    let id: HomebrewPackageID
+    let version: String?
+    fileprivate let token = UUID()
+}
+
+struct HomebrewUpgradeState {
+    private(set) var inProgress = Set<HomebrewPackageID>()
+    private enum Command { case running, uninstalling, removed }
+    private var commands: [HomebrewPackageID: Command] = [:]
+    private var confirmations: [HomebrewPackageID: UUID] = [:]
+
+    func isBusy(_ id: HomebrewPackageID) -> Bool {
+        inProgress.contains(id) || commands[id] != nil
+    }
+
+    func isUninstalling(_ id: HomebrewPackageID) -> Bool {
+        commands[id] == .uninstalling
+    }
+
+    // Waiting for either dialog never holds a lock. A later action, removal or
+    // replacement invalidates the old confirmation, even for a reused ID.
+    mutating func prepareUninstall(_ package: InstalledPackage) -> HomebrewUninstallRequest? {
+        guard !isBusy(package.id) else { return nil }
+        let request = HomebrewUninstallRequest(id: package.id, version: package.version)
+        confirmations[package.id] = request.token
+        return request
+    }
+
+    mutating func beginUninstall(_ request: HomebrewUninstallRequest) -> Bool {
+        guard confirmations[request.id] == request.token,
+              startCommand(request.id, upgrading: false) else { return false }
+        commands[request.id] = .uninstalling
+        return true
+    }
+
+    mutating func cancelUninstall(_ request: HomebrewUninstallRequest) {
+        if confirmations[request.id] == request.token { confirmations[request.id] = nil }
+    }
+
+    // The list reserves upgrades (including queued batch members) synchronously.
+    // Only the upgrade itself may start a command under that reservation.
+    mutating func startCommand(_ id: HomebrewPackageID, upgrading: Bool) -> Bool {
+        guard commands[id] == nil, upgrading || !inProgress.contains(id) else { return false }
+        confirmations[id] = nil
+        commands[id] = .running
+        return true
+    }
+
+    mutating func endCommand(_ id: HomebrewPackageID) {
+        commands[id] = nil
+    }
+
+    mutating func removed(_ id: HomebrewPackageID) {
+        confirmations[id] = nil
+        if isBusy(id) { commands[id] = .removed }
+    }
+
+    func checkInstallation(_ id: HomebrewPackageID) throws {
+        guard commands[id] == .running else { throw CancellationError() }
+    }
+
+    /// Claim the entire selection in order before the first upgrade can suspend.
+    /// A stale row or an overlapping batch cannot claim an installation twice.
+    mutating func begin(
+        _ selection: [HomebrewPackageID],
+        outdated: [HomebrewPackageID: OutdatedVersionInfo]
+    ) -> [HomebrewPackageID] {
+        selection.filter { id in
+            guard outdated[id] != nil, commands[id] == nil, inProgress.insert(id).inserted else { return false }
+            confirmations[id] = nil
+            return true
+        }
+    }
+
+    mutating func finish(_ id: HomebrewPackageID) {
+        inProgress.remove(id)
+        if commands[id] == .removed { commands[id] = nil }
+    }
+}
+
 struct InstalledPackage: Identifiable, Equatable, Hashable {
-    let id = UUID()
+    var id: HomebrewPackageID { HomebrewPackageID(name: name, isCask: isCask, tap: tap) }
     let name: String
     let displayName: String?  // Human-readable app name from Ruby file (e.g., "Battery Toolkit" for casks, nil for formulae)
     let description: String?
@@ -225,12 +485,11 @@ struct InstalledPackage: Identifiable, Equatable, Hashable {
     var sizeBytes: Int64?   // Size in bytes for sorting - calculated lazily
 
     static func == (lhs: InstalledPackage, rhs: InstalledPackage) -> Bool {
-        return lhs.name == rhs.name && lhs.isCask == rhs.isCask
+        return lhs.id == rhs.id
     }
 
     func hash(into hasher: inout Hasher) {
-        hasher.combine(name)
-        hasher.combine(isCask)
+        hasher.combine(id)
     }
 }
 
