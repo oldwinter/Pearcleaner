@@ -1,4 +1,4 @@
-//  Modified by oldwinter to block replacement by the upstream cask and skip unknown revision bases.
+//  Modified by oldwinter to block replacement by the upstream cask and compare dated and portable formula versions.
 //
 //  HomebrewController.swift
 //  Pearcleaner
@@ -146,60 +146,47 @@ func parseFormulaConflict(from error: String, package: String) -> HomebrewError?
     return .formulaConflict(package: package, conflicts: "other installed formulae")
 }
 
-/// Homebrew-style package version combining version + revision
-/// Mimics Homebrew's PkgVersion class for accurate formula outdated detection
-/// Examples: "12.2.0_1" → (version: "12.2.0", revision: 1), "12.2.0" → (version: "12.2.0", revision: 0)
-struct PkgVersion: Comparable {
-    let version: String   // Base version: "12.2.0"
-    let revision: Int     // Revision: 1 (or 0 if none)
+/// A formula's upstream version and its independent Homebrew revision.
+/// Different schemes and unknown bases have no ordering, even with a revision.
+struct PkgVersion {
+    private enum Scheme { case standard, date, portable }
+    private let scheme: Scheme
+    private let base: Version
+    private let revision: Version
 
-    /// Parse version string with optional revision suffix
-    /// Examples: "12.2.0_1" → ("12.2.0", 1), "12.2.0" → ("12.2.0", 0)
-    init(_ versionString: String) {
-        // Regex pattern matches Homebrew's REGEX but with Swift-compatible anchors
-        // Group 1: version (non-greedy), Group 2: optional revision after underscore
-        // Use ^ and $ instead of Ruby's \A and \z
-        let regex = /^(.+?)(?:_(\d+))?$/
-        if let match = versionString.firstMatch(of: regex) {
-            self.version = String(match.1)
-            self.revision = match.2.map { Int($0) ?? 0 } ?? 0
+    init(_ raw: String, isCask: Bool = false) {
+        let parts = raw.wholeMatch(of: #/(.+)_([0-9]+)/#)
+        let text = parts.map { String($0.1) } ?? raw
+        revision = Version(versionNumber: nil, buildNumber: parts.map { String($0.2) } ?? "0")
+
+        if !isCask, let date = text.wholeMatch(of: #/([1-9][0-9]{3})-([0-9]{2})-([0-9]{2})/#),
+           DateComponents(calendar: Calendar(identifier: .gregorian), year: Int(date.1),
+                          month: Int(date.2), day: Int(date.3)).isValidDate {
+            scheme = .date
+            base = Version(versionNumber: text.replacingOccurrences(of: "-", with: "."), buildNumber: nil)
+        } else if !isCask, let patch = text.wholeMatch(of: #/([0-9]+\.[0-9]+)p([0-9]+)/#) {
+            // OpenSSH's pN belongs to the release and precedes Homebrew's _N.
+            scheme = .portable
+            base = Version(versionNumber: String(patch.1), buildNumber: String(patch.2))
         } else {
-            // Fallback: treat entire string as version with revision 0
-            self.version = versionString
-            self.revision = 0
+            scheme = .standard
+            base = Version(versionNumber: text, buildNumber: nil)
         }
     }
 
-    /// Initialize with explicit version and revision
-    init(version: String, revision: Int) {
-        self.version = version
-        self.revision = revision
+    static func > (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.scheme == rhs.scheme, !lhs.base.isEmpty, !rhs.base.isEmpty else { return false }
+        return lhs.base == rhs.base ? lhs.revision > rhs.revision : lhs.base > rhs.base
     }
 
-    /// Compare exactly like Homebrew: version first, then revision
-    /// Ruby implementation:
-    ///   version_comparison = (version <=> other.version)
-    ///   return if version_comparison.nil?
-    ///   version_comparison.nonzero? || revision <=> other.revision
-    static func < (lhs: PkgVersion, rhs: PkgVersion) -> Bool {
-        // Use existing Version struct for semantic comparison
-        let lhsVer = Version(versionNumber: lhs.version, buildNumber: nil)
-        let rhsVer = Version(versionNumber: rhs.version, buildNumber: nil)
-
-        // Unknown base versions cannot be ordered by the revision alone.
-        guard !lhsVer.isEmpty, !rhsVer.isEmpty else { return false }
-        if lhsVer != rhsVer {
-            return lhsVer < rhsVer
+    /// Use the same ordering when multiple kegs remain in the Cellar.
+    /// Keep the existing directory choice for ties and unrecognized formats.
+    static func latest(in versions: [String]) -> String? {
+        guard var latest = versions.max() else { return nil }
+        for version in versions where version != latest && PkgVersion(version) > PkgVersion(latest) {
+            latest = version
         }
-
-        // Versions equal, compare revisions
-        return lhs.revision < rhs.revision
-    }
-
-    static func == (lhs: PkgVersion, rhs: PkgVersion) -> Bool {
-        let lhsVer = Version(versionNumber: lhs.version, buildNumber: nil)
-        let rhsVer = Version(versionNumber: rhs.version, buildNumber: nil)
-        return lhsVer == rhsVer && lhs.revision == rhs.revision
+        return latest
     }
 }
 
@@ -706,7 +693,7 @@ class HomebrewController: ObservableObject {
         // Find latest version directory
         guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarPath)
                 .filter({ !$0.hasPrefix(".") }),
-              let latestVersion = versions.sorted().last else {
+              let latestVersion = PkgVersion.latest(in: versions) else {
             return nil
         }
 
@@ -2089,7 +2076,7 @@ class HomebrewController: ObservableObject {
                     let cellarPath = "\(brewPrefix)/Cellar/\(package.id.name)"
                     guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarPath)
                             .filter({ !$0.hasPrefix(".") }),
-                          let latestVersion = versions.sorted().last else {
+                          let latestVersion = PkgVersion.latest(in: versions) else {
                         continue
                     }
                     receiptPath = "\(cellarPath)/\(latestVersion)/INSTALL_RECEIPT.json"
@@ -2154,8 +2141,8 @@ class HomebrewController: ObservableObject {
             logger.log(.homebrew, "    Tap version from .rb: \(availableVersion) (base: \(baseVersion), revision: \(tapRevision))")
 
             // Compare using PkgVersion for revision-aware comparison (formulae and casks in taps)
-            let installed = PkgVersion(installedVersion)
-            let available = PkgVersion(availableVersion)
+            let installed = PkgVersion(installedVersion, isCask: package.isCask)
+            let available = PkgVersion(availableVersion, isCask: package.isCask)
 
             logger.log(.homebrew, "    Comparing: \(installedVersion) vs \(availableVersion)")
 

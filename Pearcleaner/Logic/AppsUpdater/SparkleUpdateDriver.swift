@@ -1,4 +1,4 @@
-// Modified by oldwinter to require a validated appcast before starting Sparkle.
+// Modified by oldwinter to recheck the selected release or delta and finish each queued operation once.
 //
 //  SparkleUpdateDriver.swift
 //  Pearcleaner
@@ -20,9 +20,10 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     private let feedURL: URL?
     private let includePreReleases: Bool
     private let cachedAppcastItem: SUAppcastItem?  // Pre-validated item from check phase
+    private var selectedRelease: SUAppcastItem?
     private var updater: SPUUpdater?
     private let progressCallback: (Double, UpdateStatus) -> Void
-    private let completionCallback: (Bool, Error?) -> Void
+    private var completionCallback: ((Bool, Error?) -> Void)?
 
     private var downloadedBytes: Int64 = 0
     private var totalBytes: Int64 = 0
@@ -45,6 +46,7 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
         self.feedURL = SparkleUpdateChecker.feedURL(from: bundle)
         self.includePreReleases = includePreReleases
         self.cachedAppcastItem = cachedAppcastItem
+        self.selectedRelease = cachedAppcastItem
         self.progressCallback = progressCallback
         self.completionCallback = completionCallback
         super.init()
@@ -62,7 +64,7 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     func startUpdate() {
         // Never let a missing delegate URL fall through to Sparkle's raw plist value.
         guard feedURL != nil, cachedAppcastItem != nil else {
-            completionCallback(false, URLError(.resourceUnavailable))
+            finish(false, URLError(.resourceUnavailable))
             return
         }
 
@@ -97,8 +99,35 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
             Task { @MainActor in
                 GlobalConsoleManager.shared.appendOutput("✗ Failed to start Sparkle updater: \(error.localizedDescription)\n", source: CurrentPage.updater.title)
             }
-            completionCallback(false, error)
+            finish(false, error)
         }
+    }
+
+    // Sparkle delivers these callbacks on the main thread. Consume the
+    // completion before calling out, including during reentrant teardown.
+    private func finish(_ success: Bool, _ error: Error?) {
+        guard let completionCallback else { return }
+        self.completionCallback = nil
+        updater = nil
+        completionCallback(success, error)
+    }
+
+    private func canInstall(_ item: SUAppcastItem) -> Bool {
+        // A resume can bypass bestValidUpdate. In that case the only
+        // authorized release and delta list are the ones from the check.
+        guard let release = selectedRelease, !release.isDeltaUpdate,
+              release.hasValidDownload, item.hasValidDownload,
+              release.supportsSystem(SparkleUpdateChecker.currentMacOSVersion),
+              item.supportsSystem(SparkleUpdateChecker.currentMacOSVersion) else { return false }
+
+        // The target may have been updated while this operation was queued.
+        guard let installed = Version(sparkleBundle: appBundle), let build = installed.buildNumber,
+              release.upgradeVersion(from: installed) != nil,
+              release.matchesDownload(item, from: build) else { return false }
+
+        // Use the same release as the checker. A verified delta can display
+        // its build (such as "200a") in place of the parent's short version.
+        return includePreReleases || !release.isPreRelease
     }
 
     // MARK: - SPUUserDriver Protocol (Auto-approve installation, track progress)
@@ -113,6 +142,13 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     func showUpdateFound(with appcastItem: SUAppcastItem,
                         state: SPUUserUpdateState,
                         reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        guard completionCallback != nil, canInstall(appcastItem) else {
+            // Dismiss without recording a skipped version in the target app.
+            reply(.dismiss)
+            finish(false, URLError(.resourceUnavailable))
+            return
+        }
+
         logger.log(.sparkle, "  ✓ Update found: \(appcastItem.displayVersionString) (build \(appcastItem.versionString))")
         if let fileURL = appcastItem.fileURL {
             logger.log(.sparkle, "  Download URL: \(fileURL.absoluteString)")
@@ -190,6 +226,10 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
 
     func showUpdateInstalledAndRelaunched(_ relaunched: Bool,
                                          acknowledgement: @escaping () -> Void) {
+        guard completionCallback != nil else {
+            acknowledgement()
+            return
+        }
         logger.log(.sparkle, "  ✓✓✓ Update installed successfully!")
         if relaunched {
             logger.log(.sparkle, "  App relaunched")
@@ -203,7 +243,7 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
         }
 
         progressCallback(1.0, .completed)
-        completionCallback(true, nil)
+        finish(true, nil)
         acknowledgement()
     }
 
@@ -222,7 +262,7 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
             GlobalConsoleManager.shared.appendOutput("✗ Sparkle updater error: \(error.localizedDescription)\n", source: CurrentPage.updater.title)
         }
 
-        completionCallback(false, error)
+        finish(false, error)
         acknowledgement()
     }
 
@@ -246,6 +286,8 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
             GlobalConsoleManager.shared.appendOutput("No update available: \(error.localizedDescription)\n", source: CurrentPage.updater.title)
         }
 
+        // Release the waiting operation if the chosen offer disappeared.
+        finish(false, error)
         acknowledgement()
     }
 
@@ -270,8 +312,7 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     }
 
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
-        // Auto-approve installation
-        reply(.install)
+        reply(completionCallback == nil ? .dismiss : .install)
     }
 
     func dismissUpdateInstallation() {
@@ -279,6 +320,13 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     }
 
     // MARK: - SPUUpdaterDelegate Protocol
+
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        // Authorization cancellation and deferral bypass showUpdaterError.
+        // UI dismissal alone can also occur during normal teardown.
+        guard updateCheck == .updates, let error else { return }
+        finish(false, error)
+    }
 
     func feedURLString(for updater: SPUUpdater) -> String? {
         feedURL?.absoluteString
@@ -296,14 +344,16 @@ class SparkleUpdateDriver: NSObject, SPUUserDriver, SPUUpdaterDelegate, @uncheck
     }
 
     func bestValidUpdate(in appcast: SUAppcast, for updater: SPUUpdater) -> SUAppcastItem? {
-        // If we have a cached appcast item from the check phase, use it
-        // This ensures consistent version selection between check and install
-        if let cachedItem = cachedAppcastItem {
-            logger.log(.sparkle, "  ✅ Using cached appcast item: \(cachedItem.displayVersionString) (build: \(cachedItem.versionString))")
-            logger.log(.sparkle, "     Skipping re-validation - item was already validated during check phase")
-            return cachedItem
+        // Resolve the previously chosen offer against the current feed.
+        // Sparkle must be free to filter it out or choose a matching delta.
+        guard let cachedAppcastItem, let item = appcast.items.first(where: {
+            !$0.isDeltaUpdate && $0.hasValidDownload &&
+            (includePreReleases || !$0.isPreRelease) && $0.matchesOffer(cachedAppcastItem)
+        }) else {
+            selectedRelease = nil
+            return SUAppcastItem.empty()
         }
-
-        return SUAppcastItem.empty()
+        selectedRelease = item
+        return item
     }
 }
