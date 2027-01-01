@@ -1,4 +1,5 @@
 //  Modified by oldwinter for the unofficial build to avoid modifying previously installed login items and extensions.
+//  Modified by oldwinter to leave move errors to the reviewed app.
 //
 //  Logic.swift
 //  Pearcleaner
@@ -461,9 +462,8 @@ func moveFilesToTrash(appState: AppState, at fileURLs: [URL]) -> Bool {
         return false
     }
 
-    let result = FileManagerUndo.shared.deleteFiles(at: validFileURLs)
-
-    return result
+    // FilesView checks that the same app is still open before reporting a failure.
+    return FileManagerUndo.shared.deleteFiles(at: validFileURLs, reportTrashError: false)
 }
 
 func moveFilesToTrashCLI(at fileURLs: [URL]) -> Bool {

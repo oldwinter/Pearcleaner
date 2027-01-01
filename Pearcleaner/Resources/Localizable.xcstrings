@@ -951,6 +951,34 @@
         }
       }
     },
+    "≥ %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≥ %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≥ %@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≥ %@"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≥ %@"
+          }
+        }
+      }
+    },
     "%lld app%@" : {
       "localizations" : {
         "de" : {
@@ -2741,6 +2769,34 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%1$lld 時間表%2$@ 啟動"
+          }
+        }
+      }
+    },
+    "%lld selected outside filters" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld selected outside filters"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "其中 %lld 项不在筛选结果中"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "其中 %lld 項不在篩選結果中"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "其中 %lld 項不在篩選結果中"
           }
         }
       }
@@ -9600,6 +9656,62 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "宣佈"
+          }
+        }
+      }
+    },
+    "Any Size" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Any Size"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不限大小"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不限大小"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不限大小"
+          }
+        }
+      }
+    },
+    "App folders changed. Refresh to verify installed apps." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "App folders changed. Refresh to verify installed apps."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用文件夹已更改。请刷新以重新核实已安装的应用。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "應用程式資料夾已變更。請重新整理以核實已安裝的應用程式。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "應用程式資料夾已更改。請重新整理以核實已安裝的應用程式。"
           }
         }
       }
@@ -17047,6 +17159,34 @@
         }
       }
     },
+    "Clear Filters" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear Filters"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除筛选"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除篩選"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除篩選"
+          }
+        }
+      }
+    },
     "Clear text" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -19175,6 +19315,34 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "複製"
+          }
+        }
+      }
+    },
+    "Copy All Selected Paths (%lld)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy All Selected Paths (%lld)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制全部已选路径（%lld 项）"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "複製所有已選路徑（%lld 個項目）"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "複製所有已選路徑（%lld 個項目）"
           }
         }
       }
@@ -23719,6 +23887,62 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "取消選取此類別中的所有文件"
+          }
+        }
+      }
+    },
+    "Deselect items in the Trash to continue." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deselect items in the Trash to continue."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请取消勾选废纸篓中的项目后再继续。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請取消勾選垃圾桶中的項目後再繼續。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請取消勾選垃圾桶中的項目後再繼續。"
+          }
+        }
+      }
+    },
+    "Deselect Matches" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deselect Matches"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消选择匹配项"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消選取相符項目"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消選取相符項目"
           }
         }
       }
@@ -38055,6 +38279,34 @@
         }
       }
     },
+    "Installed apps could not be verified. Refresh to retry." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installed apps could not be verified. Refresh to retry."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法核实已安装的应用，请刷新重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法核實已安裝的應用程式，請重新整理再試一次。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法核實已安裝的應用程式，請重新整理再試。"
+          }
+        }
+      }
+    },
     "Installed from tap: %@" : {
       "localizations" : {
         "de" : {
@@ -44681,6 +44933,34 @@
         }
       }
     },
+    "Matches: %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Matches: %lld"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "匹配 %lld 项"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "相符 %lld 項"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "相符 %lld 項"
+          }
+        }
+      }
+    },
     "Max Value" : {
       "localizations" : {
         "de" : {
@@ -44913,6 +45193,34 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "MB"
+          }
+        }
+      }
+    },
+    "Minimum Size" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Minimum Size"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "大小下限"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "大小下限"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "大小下限"
           }
         }
       }
@@ -47635,6 +47943,34 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "沒有加入檔案或資料夾"
+          }
+        }
+      }
+    },
+    "No files selected" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No files selected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚未选择文件"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚未選取檔案"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚未選取檔案"
           }
         }
       }
@@ -52362,6 +52698,118 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "選項"
+          }
+        }
+      }
+    },
+    "Orphan scan paused. An app could not be identified. Check the app, then refresh." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Orphan scan paused. An app could not be identified. Check the app, then refresh."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立文件扫描已暂停。无法确认应用身份。请检查该应用后刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。無法確認應用程式身分。請檢查該應用程式後重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。無法確認應用程式身份。請檢查該應用程式後重新整理。"
+          }
+        }
+      }
+    },
+    "Orphan scan paused. App folders could not be verified. Reconnect the drive or check Settings → Folders, then refresh." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Orphan scan paused. App folders could not be verified. Reconnect the drive or check Settings → Folders, then refresh."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立文件扫描已暂停。无法核实应用文件夹。请重新连接磁盘或检查“设置 → 文件夹”，然后刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。無法核實應用程式資料夾。請重新連接磁碟或檢查「設定 → 資料夾」，然後重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。無法核實應用程式資料夾。請重新連接磁碟或檢查「設定 → 資料夾」，然後重新整理。"
+          }
+        }
+      }
+    },
+    "Orphan scan paused. Check that the link target is available. Add it in Settings → Folders only if it’s an app folder. Then refresh." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Orphan scan paused. Check that the link target is available. Add it in Settings → Folders only if it’s an app folder. Then refresh."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立文件扫描已暂停。请先确认链接目标可用。仅当目标是应用文件夹时，才在“设置 → 文件夹”中添加它。完成后刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。請先確認連結目標可用。僅當目標是應用程式資料夾時，才將它加入「設定 → 資料夾」。完成後重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。請先確認連結目標可用。只有在目標是應用程式資料夾時，才將它加入「設定 → 資料夾」。完成後重新整理。"
+          }
+        }
+      }
+    },
+    "Orphan scan paused. No apps were found. Check Settings → Folders, then refresh." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Orphan scan paused. No apps were found. Check Settings → Folders, then refresh."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立文件扫描已暂停。未找到应用。请检查“设置 → 文件夹”，然后刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。找不到應用程式。請檢查「設定 → 資料夾」，然後重新整理。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "孤立檔案掃描已暫停。找不到應用程式。請檢查「設定 → 資料夾」，然後重新整理。"
           }
         }
       }
@@ -58760,6 +59208,34 @@
         }
       }
     },
+    "Refresh to check whether previously excluded items can be shown." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh to check whether previously excluded items can be shown."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刷新后将重新检查已取消排除的项目，只显示符合条件的项目。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新整理後會重新檢查已取消排除的項目，只顯示符合條件的項目。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新整理後會重新檢查已取消排除的項目，只顯示符合條件的項目。"
+          }
+        }
+      }
+    },
     "Refresh updater" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -64080,6 +64556,34 @@
         }
       }
     },
+    "Review All Selected" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Review All Selected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "核对全部已选项"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "檢視所有已選項目"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "檢視所有已選項目"
+          }
+        }
+      }
+    },
     "Right click to reset size" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -66796,6 +67300,35 @@
         }
       }
     },
+    "Search name or path" : {
+      "comment" : "Added by oldwinter for file selection review in the unofficial maintenance fork.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search name or path"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索名称或路径"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜尋名稱或路徑"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜尋名稱或路徑"
+          }
+        }
+      }
+    },
     "Search Sensitivity" : {
       "localizations" : {
         "de" : {
@@ -69039,6 +69572,34 @@
         }
       }
     },
+    "Select Matches" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Select Matches"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全选匹配项"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全選相符項目"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全選相符項目"
+          }
+        }
+      }
+    },
     "Selected Items:" : {
       "localizations" : {
         "de" : {
@@ -69153,6 +69714,90 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "所選項目:"
+          }
+        }
+      }
+    },
+    "Selected Only" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selected Only"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅看已选"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只看已選項目"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只看已選項目"
+          }
+        }
+      }
+    },
+    "Selected: %lld · ≈%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selected: %lld · ≈%@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已选 %lld 项 · 约 %@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已選 %lld 項 · 約 %@"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已選 %lld 項 · 約 %@"
+          }
+        }
+      }
+    },
+    "Selection unavailable" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selection unavailable"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不可勾选"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法勾選"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法勾選"
           }
         }
       }

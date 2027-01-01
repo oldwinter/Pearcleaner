@@ -1,3 +1,4 @@
+// Modified by oldwinter to tie removal, delayed package sync and queue updates to the reviewed app.
 //  Modified by oldwinter for the unofficial build to leave existing Sentinel processes alone.
 //
 //  FilesView.swift
@@ -37,17 +38,15 @@ struct FilesView: View {
     @State private var permissionsSheetWindow: NSWindow?
     @State private var reviewedTarget: HomebrewController.FileTarget?
 
+    @State private var filter = FileReviewFilter()
+
+    private var fileReview: FileReview {
+        FileReview(files: sortedFiles, sizes: appState.appInfo.fileSize, selected: appState.selectedItems,
+                   filter: filter, home: home)
+    }
+
     var body: some View {
-
-        var totalSelectedSize: String {
-            var total: Int64 = 0
-            for url in appState.selectedItems {
-                let size = appState.appInfo.fileSize[url] ?? 0
-                total += size
-            }
-            return formatByte(size: total).human
-        }
-
+        let review = fileReview
         let displaySizeTotal = formatByte(size: appState.appInfo.totalSize).human
 
         VStack(alignment: .center) {
@@ -69,15 +68,14 @@ struct FilesView: View {
                 ZStack {
 
                     FileListView(
-                        sortedFiles: $sortedFiles,
                         infoSidebar: $infoSidebar,
-                        selectedSort: $selectedSort,
-                        viewMode: $viewMode,
+                        viewMode: viewMode,
+                        filter: $filter,
+                        review: review,
                         locations: locations,
                         windowController: windowController,
                         handleUninstallAction: handleUninstallAction,
-                        displaySizeTotal: displaySizeTotal,
-                        totalSelectedSize: totalSelectedSize,
+                        totalSelectedSize: formatByte(size: review.selectedBytes).human,
                         updateSortedFiles: updateSortedFiles,
                         removeSingleZombieAssociation: removeSingleZombieAssociation,
                         removePath: removePath
@@ -93,6 +91,11 @@ struct FilesView: View {
 
             }
 
+        }
+        .onChange(of: appState.appInfo.fileSize) { sizes in
+            guard !appState.showProgress else { return }
+            appState.selectedItems.formIntersection(sizes.keys)
+            updateSortedFiles()
         }
         .sheet(
             isPresented: $showAlert,
@@ -231,6 +234,17 @@ struct FilesView: View {
 
     // Function to handle the uninstall action
     private func handleUninstallAction() {
+        let appPath = appState.appInfo.path
+        let appID = appState.appInfo.id
+        func isCurrentApp() -> Bool {
+            appState.currentPage == .applications && appState.currentView == .files &&
+                appState.appInfo.id == appID && appState.appInfo.path == appPath
+        }
+        func reviewedRemoval() -> FileReview.Removal? {
+            guard isCurrentApp() else { return nil }
+            return fileReview.removal(for: appPath, wrapped: appState.appInfo.wrapped)
+        }
+        guard let removal = reviewedRemoval() else { return }
         // Dragged or deep-linked bundles can bypass the application list's name filter.
         guard appState.appInfo.bundleIdentifier != Bundle.main.bundleIdentifier else {
             printOS("Cannot uninstall Pearcleaner with this build.")
@@ -270,10 +284,9 @@ struct FilesView: View {
             message: String(localized: "Are you sure you want to remove these files?"),
             style: .warning,
             onOk: {
-                Task {
+                Task { @MainActor in
+                    guard reviewedRemoval() == removal else { return }
                     GlobalConsoleManager.shared.appendOutput("Starting deletion for \(appState.appInfo.appName)...\n", source: CurrentPage.applications.title)
-                    let selectedItemsArray = Array(appState.selectedItems)
-                    var appWasRemoved = false
 
                     guard sameSelection(), fileClaim?.begin() != false else { return changed() }
                     defer { fileClaim?.finish() }
@@ -292,20 +305,32 @@ struct FilesView: View {
                     await killApp(appId: appState.appInfo.bundleIdentifier)
                     guard await fileClaim?.matches(app) != false, sameSelection() else { return changed() }
 
+                    guard reviewedRemoval() == removal else { return }
                     // Trash the files
-                    let _ = moveFilesToTrash(appState: appState, at: selectedItemsArray)
+                    switch removal.moveToTrash(
+                        exists: { FileManager.default.fileExists(atPath: $0.path) },
+                        move: { moveFilesToTrash(appState: appState, at: Array($0)) },
+                        isCurrent: isCurrentApp
+                    ) {
+                    case .superseded: return
+                    case .moved: break
+                    case .failed:
+                        printOS("Could not confirm removal of the selected files.")
+                        appState.trashError = true
+                        return
+                    }
 
-                    // Always cleanup UI, regardless of whether files physically existed
                     updateOnMain {
+                        guard isCurrentApp() else { return }
                         // Remove selected items from app's file list
                         guard moved else { return }
                         appState.appInfo.fileSize = appState.appInfo.fileSize.filter {
-                            !selectedItemsArray.contains($0.key)
+                            !removal.files.contains($0.key)
                         }
                         appState.appInfo.fileIcon = appState.appInfo.fileIcon.filter {
-                            !selectedItemsArray.contains($0.key)
+                            !removal.files.contains($0.key)
                         }
-                        appState.selectedItems.removeAll()
+                        appState.selectedItems.subtract(removal.files)
                         updateSortedFiles()
                     }
                     guard moved else {
@@ -313,54 +338,14 @@ struct FilesView: View {
                         return
                     }
 
-                    // Determine if it's a full delete
-                    let appPath = appState.appInfo.path.absoluteString
-                    let appRemoved = selectedItemsArray.contains(where: {
-                        $0.absoluteString == appPath
-                    })
-
-                    // For wrapped apps, also check if the container is being deleted
-                    let containerRemoved: Bool = {
-                        if appState.appInfo.wrapped {
-                            // Get container path by going up two levels from inner app
-                            // e.g., Container.app/Wrapper/ActualApp.app -> Container.app
-                            let containerPath = appState.appInfo.path
-                                .deletingLastPathComponent()  // Remove ActualApp.app -> Container.app/Wrapper
-                                .deletingLastPathComponent()  // Remove Wrapper -> Container.app
-
-                            return selectedItemsArray.contains(where: {
-                                $0.absoluteString == containerPath.absoluteString
-                            })
-                        }
-                        return false
-                    }()
-
-                    let mainAppRemoved = !appState.appInfo.wrapped && appRemoved
-                    let wrappedAppRemoved = appState.appInfo.wrapped && (appRemoved || containerRemoved)
-
-                    let isInTrash = appState.appInfo.path.path.contains(".Trash")
-
-                    var deleteType: DeleteType
-
-                    if mainAppRemoved || wrappedAppRemoved || isInTrash {
-                        deleteType = .fullDelete
-                    } else {
-                        deleteType = .semiDelete
-                    }
-
-                    switch deleteType {
-                    case .fullDelete:
-                        // The main app bundle is deleted or is already in Trash (Sentinel delete)
-                        appWasRemoved = true
-                        // Remove the app from the app list
-                        await removeApp(appState: appState, withPath: appState.appInfo.path)
+                    let appWasRemoved = removal.bundle != nil
+                    let isInTrash = FileReview.isInTrash(appPath)
+                    if appWasRemoved {
+                        await removeApp(appState: appState, withPath: appPath)
+                        guard isCurrentApp() else { return }
                         GlobalConsoleManager.shared.appendOutput("✓ Completed full deletion for \(appState.appInfo.appName)\n", source: CurrentPage.applications.title)
-
-                    case .semiDelete:
-                        // Some files deleted but main app bundle remains
-                        // App remains in the list; removes only deleted items
+                    } else {
                         GlobalConsoleManager.shared.appendOutput("✓ Completed partial deletion for \(appState.appInfo.appName)\n", source: CurrentPage.applications.title)
-                        break
                     }
 
                     // Process the next app if in external mode
@@ -379,10 +364,39 @@ struct FilesView: View {
         // Store the current app path before any removal
         let currentAppPath = appState.appInfo.path
 
+        // A request for leftovers can advance the queue but cannot authorize a cask uninstall.
+        guard appWasRemoved, !isInTrash else {
+            finishExternalApp(at: currentAppPath, appWasRemoved: false)
+            return
+        }
+
         // Check if the current app requires brew cleanup (Is brew cleanup enabled, was main app bundle removed or was main bundle in Trash)
         if brew && appWasRemoved && !isInTrash, let selectedCask {
             let caskName = selectedCask.id.fullName
             // Set flag to show progress indicator
+            // Retire the moved entry now. The asynchronous command works on a
+            // snapshot, so it can never remove a later drop at the same path.
+            let owner = self.appState
+            let appID = owner.appInfo.id
+            let source = owner.appInfo.cask
+            let appState = FileCleanup(paths: owner.externalPaths) { owner.isBrewCleanupInProgress = $0 }
+            if let index = owner.externalPaths.firstIndex(of: currentAppPath) {
+                owner.externalPaths.remove(at: index)
+            }
+            // A refresh can publish empty then the same ID within one render pass.
+            let observation = owner.$appInfo.sink { [weak appState] app in
+                if app.id != appID || app.path != currentAppPath || app.cask != source {
+                    appState?.isBrewCleanupInProgress = false
+                }
+            }
+            @MainActor func processRemainingApps(appWasRemoved: Bool) async {
+                defer { observation.cancel() }
+                guard owner.currentPage == .applications, owner.currentView == .files,
+                      owner.appInfo.id == appID, owner.appInfo.path == currentAppPath,
+                      appState.canAdvance(owner.externalPaths, removed: currentAppPath) else { return }
+                await self.processRemainingApps(appWasRemoved: appWasRemoved)
+            }
+
             updateOnMain {
                 appState.isBrewCleanupInProgress = true
             }
@@ -419,13 +433,19 @@ struct FilesView: View {
             return
         }
 
-        // Remove the CURRENT app from the queue (not necessarily the first)
+        finishExternalApp(at: currentAppPath, appWasRemoved: appWasRemoved)
+    }
+
+    private func finishExternalApp(at currentAppPath: URL, appWasRemoved: Bool) {
+        let appID = appState.appInfo.id
         if let index = appState.externalPaths.firstIndex(of: currentAppPath) {
             appState.externalPaths.remove(at: index)
         }
 
         // Continue processing remaining apps
-        Task {
+        Task { @MainActor in
+            guard appState.currentPage == .applications, appState.currentView == .files,
+                  appState.appInfo.id == appID, appState.appInfo.path == currentAppPath else { return }
             await processRemainingApps(appWasRemoved: appWasRemoved)
         }
     }
@@ -627,12 +647,6 @@ struct FilesView: View {
 
 }
 
-// Define the DeleteType enum
-enum DeleteType {
-    case fullDelete
-    case semiDelete
-}
-
 struct FileDetailsItem: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.colorScheme) var colorScheme
@@ -650,92 +664,74 @@ struct FileDetailsItem: View {
         let displaySize = formatByte(size: size).human
 
         HStack(alignment: .center, spacing: 15) {
-            Button(action: {
-                if !self.path.path.contains(".Trash") {
-                    isSelected.toggle()
-                }
-            }) {
+            Button(action: { isSelected.toggle() }) {
                 EmptyView()
             }
             .buttonStyle(CircleCheckboxButtonStyle(isSelected: isSelected))
-            .disabled(self.path.path.contains(".Trash"))
+            .fileReviewCheckbox(path: path, isSelected: $isSelected)
 
-            if let appIcon = iconImage {
-                appIcon
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 30, height: 30)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .center) {
-                    Text(showLocalized(url: path))
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        .font(.title3)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(path.lastPathComponent)
-                        .overlay {
-                            if isHovered {
-                                VStack {
-                                    Spacer()
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(
-                                            ThemeColors.shared(for: colorScheme).primaryText
-                                                .opacity(0.5)
-                                        )
-                                        .frame(height: 1.5)
-                                        .offset(y: 3)
+            FileReviewDetails(icon: iconImage) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .center) {
+                        Text(showLocalized(url: path))
+                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                            .font(.title3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(path.lastPathComponent)
+                            .overlay {
+                                if isHovered {
+                                    VStack {
+                                        Spacer()
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .fill(
+                                                ThemeColors.shared(for: colorScheme).primaryText
+                                                    .opacity(0.5)
+                                            )
+                                            .frame(height: 1.5)
+                                            .offset(y: 3)
+                                    }
                                 }
                             }
+
+                        if isNested(path: path) {
+                            InfoButton(
+                                text: String(
+                                    localized:
+                                        "Application file is nested within subdirectories. To prevent deleting incorrect folders, Pearcleaner will leave these alone. You may manually delete the remaining folders if required."
+                                ))
                         }
 
-                    if isNested(path: path) {
-                        InfoButton(
-                            text: String(
-                                localized:
-                                    "Application file is nested within subdirectories. To prevent deleting incorrect folders, Pearcleaner will leave these alone. You may manually delete the remaining folders if required."
-                            ))
+                        if let imageView = folderImages(for: path.path) {
+                            imageView
+                        }
+
+                        if ZombieFileStorage.shared.isPathAssociated(path) {
+                            Image(systemName: "link")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 13)
+                                .foregroundStyle(
+                                    ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5))
+                        }
+
                     }
 
-                    if let imageView = folderImages(for: path.path) {
-                        imageView
-                    }
-
-                    if ZombieFileStorage.shared.isPathAssociated(path) {
-                        Image(systemName: "link")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 13)
-                            .foregroundStyle(
-                                ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5))
-                    }
-
+                    FileReviewPath(path: path.path)
                 }
-
-                path.path.pathWithArrows(
-                    separatorColor: ThemeColors.shared(for: colorScheme).primaryText
-                )
-                .font(.footnote)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                .help(path.path)
-
-            }
-            .onTapGesture {
-                NSWorkspace.shared.selectFile(
-                    path.path, inFileViewerRootedAtPath: path.deletingLastPathComponent().path)
-            }
-            .onHover { hovering in
-                withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                    self.isHovered = hovering
+                .onTapGesture {
+                    NSWorkspace.shared.selectFile(
+                        path.path, inFileViewerRootedAtPath: path.deletingLastPathComponent().path)
+                }
+                .onHover { hovering in
+                    withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
+                        self.isHovered = hovering
+                    }
                 }
             }
-
-            Spacer()
 
             Text(verbatim: "\(displaySize)")
+                .fixedSize()
                 .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
 
         }

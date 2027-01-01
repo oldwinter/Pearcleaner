@@ -1,3 +1,4 @@
+// Modified by oldwinter to scope file commands to the focused, reviewed application list.
 //  Modified by oldwinter for the unofficial build to disconnect the upstream self-updater.
 //
 //  AppCommands.swift
@@ -10,6 +11,19 @@ import SwiftUI
 import AlinFoundation
 
 struct AppCommands: Commands {
+
+    @FocusedValue(\.reviewedAppFiles) private var reviewedAppFiles
+
+    private var canUseAppFiles: Bool {
+        appState.currentPage == .applications && appState.currentView == .files &&
+            !appState.showProgress && !appState.selectedItems.isEmpty &&
+            reviewedAppFiles == appState.selectedItems &&
+            appState.selectedItems.isSubset(of: appState.appInfo.fileSize.keys)
+    }
+
+    private var canExportAppFiles: Bool {
+        canUseAppFiles && !appState.appInfo.bundleIdentifier.isEmpty
+    }
 
     let appState: AppState
     let locations: Locations
@@ -263,36 +277,36 @@ struct AppCommands: Commands {
 
             Button
             {
-                if !appState.selectedItems.isEmpty {
+                if canUseAppFiles {
                     createTarArchive(appState: appState)
                 }
             } label: {
                 Label("Bundle Files...", systemImage: "archivebox")
             }
             .keyboardShortcut("b", modifiers: .command)
-            .disabled(appState.selectedItems.isEmpty)
+            .disabled(!canUseAppFiles)
 
             Button
             {
-                if !appState.appInfo.bundleIdentifier.isEmpty {
+                if canExportAppFiles {
                     saveURLsToFile(appState: appState)
                 }
             } label: {
                 Label("Export File Paths...", systemImage: "square.and.arrow.up")
             }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(appState.selectedItems.isEmpty)
+            .disabled(!canExportAppFiles)
 
             Button
             {
-                if !appState.appInfo.bundleIdentifier.isEmpty {
+                if canExportAppFiles {
                     saveURLsToFile(appState: appState, copy: true)
                 }
             } label: {
                 Label("Copy File Paths", systemImage: "square.and.arrow.up")
             }
             .keyboardShortcut("c", modifiers: [.command, .option])
-            .disabled(appState.selectedItems.isEmpty)
+            .disabled(!canExportAppFiles)
 
         }
 

@@ -20,11 +20,13 @@ mkdir "$HOME"
     sed -n '/^func listAppSupportDirectories()/,/^}/p' Pearcleaner/Logic/Logic.swift
 } > "$build/Definitions.swift"
 
+# Modified by oldwinter to include the GUI's Foundation-only file selection policy.
 # The app's logging and icon dependencies are stubbed in Fixtures.swift.
 touch "$build/AlinFoundation.swift"
 target="$(uname -m)-apple-macosx13.0"
 swiftc -j 1 -target "$target" -emit-module -module-name AlinFoundation "$build/AlinFoundation.swift" -o "$build/AlinFoundation.swiftmodule"
 set -- -target "$target" -swift-version 5 -I "$build" "$build/Definitions.swift" \
+    Pearcleaner/Views/FilesView/FileReview.swift \
     Pearcleaner/Logic/AppPathsFetch.swift Pearcleaner/Logic/Conditions.swift Pearcleaner/Logic/Locations.swift \
     Tests/UninstallGuards/Fixtures.swift
 # Check system API integration first. Only isolated builds are executed.

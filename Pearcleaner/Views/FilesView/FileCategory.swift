@@ -1,3 +1,4 @@
+// Modified by oldwinter for grouped results and localized unavailable-selection hints.
 //
 //  FileCategory.swift
 //  Pearcleaner
@@ -148,8 +149,66 @@ struct GroupedFiles {
     var isExpanded: Bool
 
     // Selection state
+    var canToggle: Bool
     var allSelected: Bool      // All files in category selected
     var someSelected: Bool     // Some (but not all) files selected
+}
+
+extension FileReview {
+    func groups(sizes: [URL: Int64], collapsed: Set<FileCategory>) -> [GroupedFiles] {
+        Dictionary(grouping: matches, by: categorizeFile).map { category, files in
+            let scope = toggleScope.intersection(files)
+            let allSelected = !scope.isEmpty && scope.isSubset(of: selected)
+            return GroupedFiles(
+                category: category,
+                files: files,
+                totalSize: files.reduce(0) { $0 + (sizes[$1] ?? 0) },
+                isExpanded: !collapsed.contains(category),
+                canToggle: !scope.isEmpty,
+                allSelected: allSelected,
+                someSelected: !allSelected && !selected.isDisjoint(with: files)
+            )
+        }.sorted { $0.category.sortOrder < $1.category.sortOrder }
+    }
+}
+
+// Keep the filename and path readable when the sidebar leaves little room for the list.
+struct FileReviewDetails<Content: View>: View {
+    let icon: Image?
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            if let icon {
+                HStack(spacing: 15) {
+                    icon
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 30, height: 30)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    content.frame(idealWidth: 210, maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            content.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct FileReviewPath: View {
+    let path: String
+    @Environment(\.colorScheme) var colorScheme
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            path.pathWithArrows(separatorColor: ThemeColors.shared(for: colorScheme).primaryText)
+            Text(verbatim: path)
+                .lineLimit(2)
+                .truncationMode(.middle)
+        }
+        .font(.footnote)
+        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+        .help(path)
+    }
 }
 
 // MARK: - FileCategoryView Component
@@ -188,7 +247,12 @@ struct FileCategoryView: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
-                .help(group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
+                .disabled(!group.canToggle)
+                .opacity(group.canToggle ? 1 : 0.45)
+                .accessibilityLabel(Text(verbatim: group.category.rawValue))
+                .accessibilityAddTraits(group.allSelected ? .isSelected : [])
+                .help(!group.canToggle ? String(localized: "Selection unavailable") :
+                      group.allSelected ? String(localized: "Deselect all files in this category") : String(localized: "Select all files in this category"))
 
                 // Category name
                 Text(group.category.rawValue)
@@ -249,7 +313,6 @@ struct ZombieFileCategoryView: View {
     let onToggleExpand: () -> Void
     let onToggleSelection: () -> Void
     let fileItemBinding: (URL) -> Binding<Bool>
-    @Binding var memoizedFiles: [URL]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -274,7 +337,12 @@ struct ZombieFileCategoryView: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
-                .help(group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
+                .disabled(!group.canToggle)
+                .opacity(group.canToggle ? 1 : 0.45)
+                .accessibilityLabel(Text(verbatim: group.category.rawValue))
+                .accessibilityAddTraits(group.allSelected ? .isSelected : [])
+                .help(!group.canToggle ? String(localized: "Selection unavailable") :
+                      group.allSelected ? String(localized: "Deselect all files in this category") : String(localized: "Select all files in this category"))
 
                 // Category name
                 Text(group.category.rawValue)
@@ -305,14 +373,11 @@ struct ZombieFileCategoryView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(group.files.enumerated()), id: \.element) { index, path in
                         VStack(spacing: 0) {
-                            if let fileSize = appState.zombieFile.fileSize[path],
-                               let fileIcon = appState.zombieFile.fileIcon[path],
-                               let iconImage = fileIcon.map(Image.init(nsImage:)) {
+                            if let fileSize = appState.zombieFile.fileSize[path] {
                                 ZombieFileDetailsItem(
                                     size: fileSize,
-                                    icon: iconImage,
+                                    icon: appState.zombieFile.fileIcon[path].flatMap { $0.map(Image.init(nsImage:)) },
                                     path: path,
-                                    memoizedFiles: $memoizedFiles,
                                     isSelected: fileItemBinding(path)
                                 )
                                 .padding(.leading, 35) // Indent files under category
@@ -327,5 +392,23 @@ struct ZombieFileCategoryView: View {
                 }
             }
         }
+    }
+}
+
+extension View {
+    // The visual checkbox is a custom button. Expose the native checkbox role and state to VoiceOver.
+    func fileReviewCheckbox(path: URL, isSelected: Binding<Bool>) -> some View {
+        let disabled = !isSelected.wrappedValue && FileReview.isInTrash(path)
+        let hint = Text(verbatim: disabled ? String(localized: "Selection unavailable") + " · " + path.path : path.path)
+        return self
+            .disabled(disabled)
+            .opacity(disabled ? 0.45 : 1)
+            .help(hint)
+            .accessibilityRepresentation {
+                Toggle(isOn: isSelected) { Text(verbatim: path.lastPathComponent) }
+                    .toggleStyle(.checkbox)
+                    .disabled(disabled)
+                    .accessibilityHint(hint)
+            }
     }
 }

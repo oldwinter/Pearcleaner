@@ -1,3 +1,4 @@
+// Modified by oldwinter to remove exclusions without inserting unchecked files.
 //
 //  ZombieSidebarView.swift
 //  Pearcleaner
@@ -17,8 +18,7 @@ struct ZombieSidebarView: View {
     let selectedCount: Int
     let totalCount: Int
     @ObservedObject var fsm: FolderSettingsManager
-    @Binding var memoizedFiles: [URL]
-    let onRestoreFile: (URL) -> Void
+    let removeExclusion: (String) -> Void
     @Environment(\.colorScheme) var colorScheme
 
     var body: some View {
@@ -29,7 +29,7 @@ struct ZombieSidebarView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     ZombieSizeInfoSection(displaySizeTotal: displaySizeTotal, selectedCount: selectedCount, totalCount: totalCount)
                     Divider()
-                    ZombieExcludedPathsSection(fsm: fsm, memoizedFiles: $memoizedFiles, onRestoreFile: onRestoreFile)
+                    ZombieExcludedPathsSection(fsm: fsm, removeExclusion: removeExclusion)
                     Spacer()
                     ZombieSidebarFooter()
                 }
@@ -78,8 +78,7 @@ struct ZombieSizeInfoSection: View {
 // Excluded paths section component
 struct ZombieExcludedPathsSection: View {
     @ObservedObject var fsm: FolderSettingsManager
-    @Binding var memoizedFiles: [URL]
-    let onRestoreFile: (URL) -> Void
+    let removeExclusion: (String) -> Void
     @Environment(\.colorScheme) var colorScheme
     
     private var sortedExcludedPaths: [String] {
@@ -102,7 +101,7 @@ struct ZombieExcludedPathsSection: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(sortedExcludedPaths, id: \.self) { path in
-                            ZombieExcludedPathRow(path: path, fsm: fsm, memoizedFiles: $memoizedFiles, onRestoreFile: onRestoreFile)
+                            ZombieExcludedPathRow(path: path, removeExclusion: removeExclusion)
                         }
                     }
                 }
@@ -116,15 +115,12 @@ struct ZombieExcludedPathRow: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.colorScheme) var colorScheme
     let path: String
-    @ObservedObject var fsm: FolderSettingsManager
-    @Binding var memoizedFiles: [URL]
-    let onRestoreFile: (URL) -> Void
+    let removeExclusion: (String) -> Void
     @State private var isHovered = false
     
     private var associationInfo: (isAssociated: Bool, appName: String?) {
-        let pathURL = URL(fileURLWithPath: path)
         for (appPath, associatedFiles) in ZombieFileStorage.shared.associatedFiles {
-            if associatedFiles.contains(pathURL) {
+            if associatedFiles.contains(where: { $0.path == path }) {
                 // File is associated, now get the app name
                 let appName = appState.sortedApps.first(where: { $0.path == appPath })?.appName
                 ?? appPath.lastPathComponent.replacingOccurrences(of: ".app", with: "")
@@ -140,7 +136,7 @@ struct ZombieExcludedPathRow: View {
 
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 4) {
-                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                        Text((path as NSString).lastPathComponent)
                             .font(.caption)
                             .lineLimit(1)
                             .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
@@ -179,24 +175,7 @@ struct ZombieExcludedPathRow: View {
             Spacer()
             
             Button {
-                let pathURL = URL(fileURLWithPath: path)
-                
-                // Remove from exclusion list
-                fsm.removePathZ(path)
-                
-                // If this was an associated file, also remove the association
-                if associationInfo.isAssociated {
-                    // Find which app this is associated with and remove the association
-                    for (appPath, associatedFiles) in ZombieFileStorage.shared.associatedFiles {
-                        if associatedFiles.contains(pathURL) {
-                            ZombieFileStorage.shared.removeAssociation(appPath: appPath, zombieFilePath: pathURL)
-                            break
-                        }
-                    }
-                }
-                
-                // Restore file to memoized list
-                onRestoreFile(pathURL)
+                removeExclusion(path)
             } label: {
                 Image(systemName: "minus.circle")
                     .foregroundStyle(.red)
