@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 3/20/24.
+//  Modified in the maintenance fork: share default application roots with the read-only CLI.
 //
 
 
@@ -416,7 +417,9 @@ class FolderSettingsManager: ObservableObject {
     private let appsKey = "settings.folders.apps"
     private let zombieKey = "settings.folders.zombie"
     private let appsExclusionKey = "settings.folders.appsExclusion"
-    let defaultPaths = ["/Applications", "\(NSHomeDirectory())/Applications"]
+    static let userApplications = "\(NSHomeDirectory())/Applications"
+    static let defaultAppPaths = ["/Applications", userApplications]
+    let defaultPaths = FolderSettingsManager.defaultAppPaths
 
     init() {
         loadDefaultPathsIfNeeded()

@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 3/20/24.
+//  Modified in the maintenance fork: share entitlement matching with CLI discovery.
 //
 
 import Foundation
@@ -688,7 +689,7 @@ class SteamAppInfoFetcher {
 
 
 
-private func getEntitlements(for appPath: String) -> [String]? {
+func getEntitlements(for appPath: String) -> [String]? {
     return autoreleasepool { () -> [String]? in
         let appURL = URL(fileURLWithPath: appPath) as CFURL
         var staticCode: SecStaticCode?

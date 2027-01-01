@@ -3,55 +3,159 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 3/20/24.
+//  Modified in the maintenance fork: require a complete CLI inventory, verify linked
+//  directories against actual traversal and stop on unreadable search locations.
 //
 
 import Foundation
 import AppKit
 import AlinFoundation
 
+// Only matching data belongs here. CLI discovery must not depend on Spotlight,
+// UI streaming, icon loading or updater notifications.
+struct OrphanAppIdentity {
+    let formattedBundleId: String
+    let formattedNames: Set<String>
+    let formattedEntitlements: [String]
+
+    init(bundleID: String, names: [String], entitlements: [String]?) {
+        formattedBundleId = bundleID.pearFormat()
+        formattedNames = Set(names.map { $0.pearFormat() }.filter { !$0.isEmpty })
+        formattedEntitlements = (entitlements ?? []).map { $0.pearFormat() }.filter { !$0.isEmpty }
+    }
+}
+
+struct OrphanInventory {
+    let apps: [OrphanAppIdentity]
+
+    struct Failure: LocalizedError {
+        let reason: String
+        var errorDescription: String? {
+            "Incomplete application inventory: \(reason). Nothing removed."
+        }
+    }
+
+    init(roots: Set<String>, userApplications: String) throws {
+        var found: [OrphanAppIdentity] = []
+        var directories = roots.sorted().map { URL(fileURLWithPath: $0, isDirectory: true) }
+        var scanned = Set<String>()
+        var links: [(source: URL, target: URL)] = []
+        while let directory = directories.popLast() {
+            do {
+                let resolved = directory.resolvingSymlinksInPath()
+                if directory.pathExtension.lowercased() == "app" || resolved.pathExtension.lowercased() == "app" {
+                    found.append(try Self.identity(at: directory))
+                    continue
+                }
+                guard !scanned.contains(resolved.path),
+                      let entries = try Self.entries(in: resolved, userApplications: userApplications) else { continue }
+                scanned.insert(resolved.path)
+                for entry in entries {
+                    if entry.pathExtension.lowercased() == "app" {
+                        found.append(try Self.identity(at: entry))
+                        continue
+                    }
+                    let values = try entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    guard let isDirectory = values.isDirectory, let isLink = values.isSymbolicLink else {
+                        throw Failure(reason: "cannot inspect \(entry.path)")
+                    }
+                    if isLink {
+                        let target = entry.resolvingSymlinksInPath()
+                        let type = try target.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        guard type.isSymbolicLink == false, let isFolder = type.isDirectory else {
+                            throw Failure(reason: "broken or cyclic link at \(entry.path)")
+                        }
+                        if isFolder { links.append((entry, target)) }
+                    } else if isDirectory {
+                        directories.append(entry)
+                    }
+                }
+            } catch let error as Failure {
+                throw error
+            } catch {
+                throw Failure(reason: "cannot scan \(directory.path) (\(error.localizedDescription))")
+            }
+        }
+        // Only an enumerated directory is covered. A root prefix alone misses
+        // directories inside .app bundles, which stop traversal. Check after
+        // all roots so a link can safely point to a later configured folder.
+        for link in links where !scanned.contains(link.target.path) {
+            throw Failure(reason: "unresolved application folder link at \(link.source.path) to \(link.target.path)")
+        }
+        guard !found.isEmpty else { throw Failure(reason: "no installed applications found") }
+        apps = found
+    }
+
+    private static func entries(in folder: URL, userApplications: String) throws -> [URL]? {
+        do {
+            return try FileManager.default.contentsOfDirectory(
+                at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile && folder.path == userApplications {
+            // ~/Applications need not exist. A dangling link is a failed scan.
+            guard (try? FileManager.default.destinationOfSymbolicLink(atPath: folder.path)) == nil else {
+                throw Failure(reason: "broken link at \(folder.path)")
+            }
+            return nil
+        }
+    }
+
+    private static func identity(at app: URL) throws -> OrphanAppIdentity {
+        var bundle = app.resolvingSymlinksInPath()
+        let wrapper = bundle.appendingPathComponent("Wrapper")
+        if FileManager.default.fileExists(atPath: wrapper.path) {
+            let wrapped = try FileManager.default.contentsOfDirectory(at: wrapper, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension.lowercased() == "app" }
+            guard wrapped.count == 1 else { throw Failure(reason: "cannot identify wrapped app at \(app.path)") }
+            bundle = wrapped[0]
+        }
+
+        // Read the current file even if the importer returned stale or partial metadata.
+        let plist = bundle.appendingPathComponent("Contents/Info.plist")
+        let url = FileManager.default.fileExists(atPath: plist.path) ? plist : bundle.appendingPathComponent("Info.plist")
+        guard let info = NSDictionary(contentsOf: url),
+              let id = info["CFBundleIdentifier"] as? String,
+              !id.isEmpty, id.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw Failure(reason: "cannot read a bundle identifier for \(app.path)")
+        }
+        let names: [String] = [
+            app.deletingPathExtension().lastPathComponent, app.localizedName(),
+            bundle.deletingPathExtension().lastPathComponent,
+            info["CFBundleName"] as? String, info["CFBundleDisplayName"] as? String
+        ].compactMap { $0 }
+        return OrphanAppIdentity(bundleID: id, names: names, entitlements: getEntitlements(for: bundle.path))
+    }
+}
+
 class ReversePathsSearcher {
     private let appState: AppState?
-    private let locations: Locations
-    private let fsm: FolderSettingsManager
+    private let paths: [String]
     private let fileManager = FileManager.default
     private var collection: [URL] = []
     private var fileSize: [URL: Int64] = [:]
     private var fileIcon: [URL: NSImage?] = [:]
     private let dispatchGroup = DispatchGroup()
-    private let sortedApps: [AppInfo]
     private let streamingMode: Bool
     private var shouldStop = false
 
-    // Cached formatted data to avoid repeated .pearFormat() calls
-    private lazy var formattedExclusionList: [String] = {
-        fsm.fileFolderPathsZ.map { $0.pearFormat() }
-    }()
-
-    private struct CachedAppIdentifiers {
-        let formattedBundleId: String
-        let formattedAppName: String
-        let formattedEntitlements: [String]
-    }
-
-    private lazy var cachedAppIdentifiers: [CachedAppIdentifiers] = {
-        sortedApps.map { app in
-            CachedAppIdentifiers(
-                formattedBundleId: app.bundleIdentifier.pearFormat(),
-                formattedAppName: app.appName.pearFormat(),
-                formattedEntitlements: app.entitlements?.compactMap { entitlement in
-                    let formatted = entitlement.pearFormat()
-                    return formatted.isEmpty ? nil : formatted
-                } ?? []
-            )
-        }
-    }()
+    private let formattedExclusionList: [String]
+    private let cachedAppIdentifiers: [OrphanAppIdentity]
 
     init(appState: AppState? = nil, locations: Locations, fsm: FolderSettingsManager, sortedApps: [AppInfo], streamingMode: Bool = true) {
         self.appState = appState
-        self.locations = locations
-        self.fsm = fsm
-        self.sortedApps = sortedApps
+        paths = locations.reverse.paths
+        formattedExclusionList = fsm.fileFolderPathsZ.map { $0.pearFormat() }
+        cachedAppIdentifiers = sortedApps.map {
+            OrphanAppIdentity(bundleID: $0.bundleIdentifier, names: [$0.appName], entitlements: $0.entitlements)
+        }
         self.streamingMode = streamingMode
+    }
+
+    init(paths: [String], exclusions: [String], inventory: OrphanInventory) {
+        appState = nil
+        self.paths = paths
+        formattedExclusionList = exclusions.map { $0.pearFormat() }
+        cachedAppIdentifiers = inventory.apps
+        streamingMode = false
     }
 
     func stop() {
@@ -60,7 +164,7 @@ class ReversePathsSearcher {
 
     func reversePathsSearch(completion: @escaping () -> Void = {}) {
         Task(priority: .high) {
-            await GlobalConsoleManager.shared.appendOutput("Scanning \(locations.reverse.paths.count) system locations for orphaned files...\n", source: CurrentPage.orphans.title)
+            await GlobalConsoleManager.shared.appendOutput("Scanning \(paths.count) system locations for orphaned files...\n", source: CurrentPage.orphans.title)
 
             if streamingMode {
                 await self.processLocationsStreaming()
@@ -78,7 +182,7 @@ class ReversePathsSearcher {
         let batchSize = 10
         var totalFound = 0
 
-        for location in locations.reverse.paths where fileManager.fileExists(atPath: location) {
+        for location in paths where fileManager.fileExists(atPath: location) {
             if shouldStop {
                 break
             }
@@ -172,35 +276,44 @@ class ReversePathsSearcher {
         }
     }
 
-    func reversePathsSearchCLI() -> [URL] {
-            self.processLocationsCLI()
+    private struct SearchFailure: LocalizedError {
+        let location: String
+        let cause: Error
+        var errorDescription: String? {
+            "Cannot scan orphan location \(location) (\(cause.localizedDescription)). Nothing removed."
+        }
+    }
+
+    func reversePathsSearchCLI() throws -> [URL] {
+        for location in paths {
+            do {
+                try processLocation(location)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile &&
+                (try? fileManager.destinationOfSymbolicLink(atPath: location)) == nil {
+                // A missing standard Library subdirectory is optional.
+                continue
+            } catch {
+                throw SearchFailure(location: location, cause: error)
+            }
+        }
         return collection
     }
 
     private func processLocations() {
-        for location in locations.reverse.paths where fileManager.fileExists(atPath: location) {
+        for location in paths where fileManager.fileExists(atPath: location) {
             dispatchGroup.enter()
-            processLocation(location)
-            dispatchGroup.leave()
-        }
-    }
-
-    private func processLocationsCLI() {
-        for location in locations.reverse.paths where fileManager.fileExists(atPath: location) {
-            processLocation(location)
-        }
-    }
-
-    private func processLocation(_ location: String) {
-
-        do {
-            let contents = try fileManager.contentsOfDirectory(atPath: location)
-            contents.forEach { scannedItemName in
-                let scannedItemURL = URL(fileURLWithPath: location).appendingPathComponent(scannedItemName)
-                processItem(scannedItemName, scannedItemURL: scannedItemURL)
+            defer { dispatchGroup.leave() }
+            do {
+                try processLocation(location)
+            } catch {
+                printOS("Error processing location: \(location), error: \(error)")
             }
-        } catch {
-            printOS("Error processing location: \(location), error: \(error)")
+        }
+    }
+
+    private func processLocation(_ location: String) throws {
+        for name in try fileManager.contentsOfDirectory(atPath: location) {
+            processItem(name, scannedItemURL: URL(fileURLWithPath: location).appendingPathComponent(name))
         }
     }
 
@@ -227,12 +340,16 @@ class ReversePathsSearcher {
     private func isRelatedToInstalledApp(scannedItemURL: URL) -> Bool {
         let normalizedItemPath = scannedItemURL.path.pearFormat()
 
-        for (_, cached) in cachedAppIdentifiers.enumerated() {
-            // Only match if bundle ID or app name is at least 5 characters (avoids false positives from short words like "test", "alin", etc.)
-            if !cached.formattedBundleId.isEmpty && cached.formattedBundleId.count >= 5 && normalizedItemPath.contains(cached.formattedBundleId) {
-                return true
-            }
-            if !cached.formattedAppName.isEmpty && cached.formattedAppName.count >= 5 && normalizedItemPath.contains(cached.formattedAppName) {
+        // Short names need an exact match. A substring such as "Arc" in
+        // "Archive" must not hide an unrelated orphan.
+        let name = scannedItemURL.lastPathComponent.pearFormat()
+        let stem = scannedItemURL.deletingPathExtension().lastPathComponent.pearFormat()
+        func matches(_ identifier: String) -> Bool {
+            !identifier.isEmpty && (name == identifier || stem == identifier ||
+                (identifier.count >= 5 && normalizedItemPath.contains(identifier)))
+        }
+        for cached in cachedAppIdentifiers {
+            if matches(cached.formattedBundleId) || cached.formattedNames.contains(where: matches) {
                 return true
             }
 

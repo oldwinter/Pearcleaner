@@ -3,6 +3,7 @@
 //  Pearcleaner
 //
 //  Created by Alin Lupascu on 11/10/23.
+//  Modified in the maintenance fork: expose orphan locations without other startup scans.
 //
 
 import Foundation
@@ -41,6 +42,31 @@ class Locations: ObservableObject {
         "WebKit",
         "Extensions",
         "Frameworks"
+    ]
+
+    static let orphanPaths = [
+        "\(home)/Library/Application Scripts",
+        "\(home)/Library/Application Support",
+        "\(home)/Library/Application Support/Caches",
+        "\(home)/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments",
+        "\(home)/Library/Containers",
+        "\(home)/Library/Caches",
+        "\(home)/Library/HTTPStorages",
+        "\(home)/Library/Internet Plug-Ins",
+        "\(home)/Library/LaunchAgents",
+        "\(home)/Library/Logs",
+        "\(home)/Library/Preferences",
+        "\(home)/Library/PreferencePanes",
+        "\(home)/Library/Preferences/ByHost",
+        "\(home)/Library/Saved Application State",
+        "\(home)/Library/WebKit",
+        "/Users/Shared/Library/Application Support",
+        "/Library/Application Support",
+        "/Library/Application Support/CrashReporter",
+        "/Library/Internet Plug-Ins",
+        "/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+        "/Library/PrivilegedHelperTools",
     ]
 
     let cacheDir: String
@@ -130,30 +156,7 @@ class Locations: ObservableObject {
 
 
 
-        self.reverse = Category(name: "Reverse", paths: [
-            "\(home)/Library/Application Scripts",
-            "\(home)/Library/Application Support",
-            "\(home)/Library/Application Support/Caches",
-            "\(home)/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments",
-            "\(home)/Library/Containers",
-            "\(home)/Library/Caches",
-            "\(home)/Library/HTTPStorages",
-            "\(home)/Library/Internet Plug-Ins",
-            "\(home)/Library/LaunchAgents",
-            "\(home)/Library/Logs",
-            "\(home)/Library/Preferences",
-            "\(home)/Library/PreferencePanes",
-            "\(home)/Library/Preferences/ByHost",
-            "\(home)/Library/Saved Application State",
-            "\(home)/Library/WebKit",
-            "/Users/Shared/Library/Application Support",
-            "/Library/Application Support",
-            "/Library/Application Support/CrashReporter",
-            "/Library/Internet Plug-Ins",
-            "/Library/LaunchAgents",
-            "/Library/LaunchDaemons",
-            "/Library/PrivilegedHelperTools",
-        ])
+        self.reverse = Category(name: "Reverse", paths: Self.orphanPaths)
 
         self.plugins = PluginCategory(name: "Plugins", subcategories: [
             "Audio": [
