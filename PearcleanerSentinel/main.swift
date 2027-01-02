@@ -13,13 +13,15 @@ main()
 var globalFileWatcher: FileWatcher?
 
 func startGlobalFileWatcher() {
+    stopGlobalFileWatcher()
     let home = FileManager.default.homeDirectoryForCurrentUser.path
-    globalFileWatcher = FileWatcher(["\(home)/.Trash"])
-    globalFileWatcher?.queue = DispatchQueue.global()
-    globalFileWatcher?.callback = { event in
+    let watcher = FileWatcher(["\(home)/.Trash"])
+    watcher.queue = DispatchQueue.global()
+    watcher.callback = { event in
         checkApp(file: event.path)
     }
-    globalFileWatcher?.start()
+    globalFileWatcher = watcher
+    watcher.start()
 }
 
 func stopGlobalFileWatcher() {
@@ -48,19 +50,33 @@ func main() {
 
 func checkApp(file: String) {
     let app = URL(fileURLWithPath: file)
-    let appExt = app.pathExtension
-    if appExt == "app" {
-        if let appBundle = Bundle(url: app) {
-            if appBundle.bundleIdentifier == "com.alienator88.Pearcleaner" {
-                return
-            } else {
-                if FileManager.default.isInTrash(app) {
-                    NSWorkspace.shared.open(URL(string: "pear://openApp?path=\(file)")!)
-                }
-            }
-        } else {
-            print("Error: Unable to get bundle information for \(file)")
+    guard app.pathExtension.lowercased() == "app" else { return }
+    if let values = try? app.resourceValues(forKeys: [.isSymbolicLinkKey]),
+       values.isSymbolicLink == true {
+        return
+    }
+    // Only act on apps placed directly in ~/.Trash (ignore Pearcleaner's own timestamped Trash bundles).
+    let homeTrash = URL(fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.path)
+        .appendingPathComponent(".Trash")
+        .standardizedFileURL.path
+    guard app.deletingLastPathComponent().standardizedFileURL.path == homeTrash else {
+        return
+    }
+    if let appBundle = Bundle(url: app) {
+        if appBundle.bundleIdentifier == "com.alienator88.Pearcleaner" {
+            return
         }
+        if FileManager.default.isInTrash(app) {
+            var components = URLComponents()
+            components.scheme = "pear"
+            components.host = "openApp"
+            components.queryItems = [URLQueryItem(name: "path", value: app.path)]
+            if let url = components.url {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    } else {
+        print("Error: Unable to get bundle information for \(file)")
     }
 }
 

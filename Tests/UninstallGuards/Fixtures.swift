@@ -93,6 +93,7 @@ final class AppState {
     var selectedItems: Set<URL> = []
     var progressStep = 0
     var showProgress = false
+    func completeAppScan(scanID: UUID, appPath: URL) -> Bool { true }
 }
 
 final class FolderSettingsManager {

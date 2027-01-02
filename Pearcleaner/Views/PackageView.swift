@@ -298,8 +298,8 @@ struct PackageView: View {
     
     private func loadBOMFilesIfNeeded(for packageId: String) {
         // Find the package and check if BOM files are already loaded
-        guard let packageIndex = packages.firstIndex(where: { $0.packageId == packageId }),
-              !packages[packageIndex].bomFilesLoaded else {
+        guard let initialIndex = packages.firstIndex(where: { $0.packageId == packageId }),
+              !packages[initialIndex].bomFilesLoaded else {
             return
         }
         
@@ -307,9 +307,10 @@ struct PackageView: View {
             let bomFiles = await loadBOMFiles(for: packageId)
             
             await MainActor.run {
-                if packageIndex < packages.count {
-                    packages[packageIndex].bomFiles = bomFiles
-                    packages[packageIndex].bomFilesLoaded = true
+                // Re-lookup by packageId after await so array mutations cannot overwrite another package's BOM files.
+                if let currentIndex = packages.firstIndex(where: { $0.packageId == packageId }) {
+                    packages[currentIndex].bomFiles = bomFiles
+                    packages[currentIndex].bomFilesLoaded = true
                 }
             }
         }
@@ -500,9 +501,9 @@ struct PackageView: View {
 
         await MainActor.run {
             if existingFiles.isEmpty {
-                // Close the sheet if it was open
+                // Close the sheet via its sheetParent so the modal loading sheet is never stranded.
                 if let sheetWindow = self.uninstallSheetWindow,
-                   let parentWindow = NSApp.keyWindow {
+                   let parentWindow = sheetWindow.sheetParent ?? NSApp.keyWindow {
                     parentWindow.endSheet(sheetWindow)
                 }
                 self.uninstallSheetWindow = nil
@@ -601,22 +602,27 @@ struct PackageView: View {
             }
         }
 
-        // Step 2: Delete receipt files (must use privileged commands as they're system files)
-        let receiptsSuccess = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let receiptPaths = package.receiptStoragePaths
+        // Step 2: Only delete receipt files if BOM file deletion succeeded.
+        let receiptsSuccess: Bool
+        if bomFilesSuccess {
+            receiptsSuccess = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let receiptPaths = PKGPathSafety.filterReceiptPaths(package.receiptStoragePaths)
 
-                guard !receiptPaths.isEmpty else {
-                    continuation.resume(returning: true)
-                    return
+                    guard !receiptPaths.isEmpty else {
+                        continuation.resume(returning: true)
+                        return
+                    }
+
+                    // Use FileManagerUndo to safely delete receipt files to trash
+                    let receiptURLs = receiptPaths.map { URL(fileURLWithPath: $0) }
+                    let success = FileManagerUndo.shared.deleteFiles(at: receiptURLs, bundleName: "PKG-\(package.packageId)")
+
+                    continuation.resume(returning: success)
                 }
-
-                // Use FileManagerUndo to safely delete receipt files to trash
-                let receiptURLs = receiptPaths.map { URL(fileURLWithPath: $0) }
-                let success = FileManagerUndo.shared.deleteFiles(at: receiptURLs, bundleName: "PKG-\(package.packageId)")
-
-                continuation.resume(returning: success)
             }
+        } else {
+            receiptsSuccess = false
         }
 
         await MainActor.run {
@@ -646,14 +652,12 @@ struct PackageView: View {
     }
 
     private func extractAppBundleName(from bomFiles: [String]) -> String? {
-        // Look for .app bundle in the BOM files
+        // Look for .app bundle in the BOM files (both top-level Foo.app and internal Foo.app/... entries).
         for file in bomFiles {
-            if file.contains(".app/") {
-                let components = file.components(separatedBy: "/")
-                for component in components {
-                    if component.hasSuffix(".app") {
-                        return component
-                    }
+            let components = file.components(separatedBy: "/")
+            for component in components {
+                if component.hasSuffix(".app") {
+                    return component
                 }
             }
         }
@@ -1316,51 +1320,26 @@ private func filterAppBundleInternals(_ files: [String]) -> [String] {
 }
 
 private func getBomFilesByExistence(for package: PackageInfo) -> (existing: [String], deleted: [String]) {
-    let systemDirectoriesToFilter = [
-        "/Applications", "/Library", "/Library/Application Support", "/Library/Frameworks",
-        "/Library/LaunchAgents", "/Library/LaunchDaemons", "/Library/PreferencePanes",
-        "/Library/PrivilegedHelperTools", "/Library/QuickLook", "/Library/Receipts",
-        "/Library/StartupItems", "/System", "/System/Library", "/root", "/",
-        "/usr", "/usr/bin", "/usr/lib", "/usr/libexec", "/usr/local", "/usr/local/bin",
-        "/usr/local/lib", "/usr/local/share", "/usr/sbin", "/usr/share", "/var",
-        "/var/db", "/var/log", "/private", "/private/etc", "/private/tmp",
-        "/private/var", "/etc", "/tmp", "/opt", "/opt/local", "/opt/local/bin", "/opt/local/lib",
-        // Additional high-risk directories that should NEVER be deleted as parent directories
-        "/Library/Extensions",  // Kernel extensions
-        "/Library/Audio", "/Library/Audio/Plug-Ins", "/Library/Audio/Plug-Ins/HAL",  // Audio plugins
-        "/Library/Audio/Plug-Ins/Components", "/Library/Audio/Plug-Ins/VST", "/Library/Audio/Plug-Ins/VST3",
-        "/Library/Preferences",  // System preferences
-        "/Library/LaunchAgents", "/Library/LaunchDaemons",  // Launch items
-        "/Library/Components"  // System components
-    ]
-    
     var existingFiles: [String] = []
     var deletedFiles: [String] = []
     
-    // Create a list that includes the install location (if not root) plus all BOM files
-    var filesToProcess = package.bomFiles
+    // Create a normalized list that includes the install location (if not root or a shared system dir) plus all BOM files.
+    var filesToProcess = package.bomFiles.map { PKGPathSafety.normalizedDirectory($0) }
     
-    // Add install location to the list if it's meaningful and not a system directory
     if !package.installLocation.isEmpty && package.installLocation != "/" {
-        var installLocationPath = package.installLocation
-        if !installLocationPath.hasPrefix("/") {
-            installLocationPath = "/" + installLocationPath
-        }
-        
-        if !systemDirectoriesToFilter.contains(installLocationPath) && !filesToProcess.contains(installLocationPath) {
+        let installLocationPath = PKGPathSafety.normalizedDirectory(package.installLocation)
+        if !PKGPathSafety.isProtectedDirectory(installLocationPath) && !filesToProcess.contains(installLocationPath) {
             filesToProcess.append(installLocationPath)
         }
     }
     
     for file in filesToProcess {
-        // Filter out system directories themselves (but NOT their children)
-        // e.g., filter "/Library/Extensions" but allow "/Library/Extensions/Foo.kext"
-        if systemDirectoriesToFilter.contains(file) {
+        if PKGPathSafety.isProtectedDirectory(file) {
             continue
         }
 
-        // Check if file exists
-        if FileManager.default.fileExists(atPath: file) {
+        // Check if file exists (without dereferencing symlinks unnecessarily)
+        if DeletionSafety.entryExists(atPath: file) {
             existingFiles.append(file)
         } else {
             deletedFiles.append(file)

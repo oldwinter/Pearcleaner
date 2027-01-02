@@ -427,12 +427,60 @@ class FolderSettingsManager: ObservableObject {
 
 
 
+    /// Validates an Application Folder root before persisting (blocks `/`, `/System`, `~`, relative paths, and symlinks to protected system roots).
+    static func validatedAppFolderPath(_ rawPath: String, homeDirectory: String = NSHomeDirectory()) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        let expanded: String
+        if trimmed == "~" || trimmed == "~/" {
+            expanded = homeDirectory
+        } else if trimmed.hasPrefix("~/") {
+            expanded = homeDirectory + String(trimmed.dropFirst(1))
+        } else if trimmed.hasPrefix("~") {
+            expanded = (trimmed as NSString).expandingTildeInPath
+        } else {
+            expanded = trimmed
+        }
+        guard expanded.hasPrefix("/") else { return nil }
+
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
+        let normalizedHome = URL(fileURLWithPath: homeDirectory).standardizedFileURL.path.lowercased()
+        let resolvedHome = URL(fileURLWithPath: homeDirectory).resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+
+        let disallowedRoots: Set<String> = [
+            "/", "/system", "/system/applications", "/system/library",
+            "/library", "/usr", "/bin", "/sbin", "/etc", "/var", "/tmp",
+            "/private", "/private/etc", "/private/var", "/private/tmp",
+            "/users", "/volumes",
+            normalizedHome, resolvedHome
+        ]
+
+        for candidate in [standardized.lowercased(), resolved.lowercased()] {
+            if disallowedRoots.contains(candidate) || candidate.hasPrefix("/system/") {
+                return nil
+            }
+        }
+        return standardized
+    }
+
+    static func sanitizeExclusionEntry(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+            let expanded = trimmed.hasPrefix("~") ? (trimmed as NSString).expandingTildeInPath : trimmed
+            return URL(fileURLWithPath: expanded).standardizedFileURL.path
+        }
+        return trimmed
+    }
+
     // Application folders //////////////////////////////////////////////////////////////////////////////////
     private func loadDefaultPathsIfNeeded() {
         var appsPaths = UserDefaults.standard.stringArray(forKey: appsKey) ?? defaultPaths
         let zombiePaths = UserDefaults.standard.stringArray(forKey: zombieKey) ?? []
         let appsExclusionPaths = UserDefaults.standard.stringArray(forKey: appsExclusionKey) ?? []
-        if appsPaths.count < 2 {
+        appsPaths = appsPaths.compactMap { Self.validatedAppFolderPath($0) }
+        if appsPaths.isEmpty {
             appsPaths = defaultPaths
         }
         UserDefaults.standard.set(appsPaths, forKey: appsKey)
@@ -442,8 +490,12 @@ class FolderSettingsManager: ObservableObject {
     }
 
     func addPath(_ path: String) {
-        if !self.folderPaths.contains(path) {
-            self.folderPaths.append(path)
+        guard let sanitized = Self.validatedAppFolderPath(path) else {
+            printOS("⚠️ Rejected unsafe application folder path: '\(path)'")
+            return
+        }
+        if !self.folderPaths.contains(sanitized) {
+            self.folderPaths.append(sanitized)
             UserDefaults.standard.set(self.folderPaths, forKey: appsKey)
         }
     }
@@ -473,7 +525,7 @@ class FolderSettingsManager: ObservableObject {
 
     // Orphaned files //////////////////////////////////////////////////////////////////////////////////
     func addPathZ(_ path: String) {
-        let sanitizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard let sanitizedPath = Self.sanitizeExclusionEntry(path) else { return }
 
         if !self.fileFolderPathsZ.contains(sanitizedPath) {
             self.fileFolderPathsZ.append(sanitizedPath)
@@ -482,8 +534,10 @@ class FolderSettingsManager: ObservableObject {
     }
 
     func addKeywordZ(_ keyword: String) {
-        if !self.fileFolderPathsZ.contains(keyword) {
-            self.fileFolderPathsZ.append(keyword)
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !self.fileFolderPathsZ.contains(trimmed) {
+            self.fileFolderPathsZ.append(trimmed)
             UserDefaults.standard.set(self.fileFolderPathsZ, forKey: zombieKey)
         }
     }
@@ -518,13 +572,7 @@ class FolderSettingsManager: ObservableObject {
 
     // App file exclusions //////////////////////////////////////////////////////////////////////////////////
     func addPathApps(_ path: String) {
-        // Only standardize if it's an actual file path (starts with / or ~), not a keyword
-        let sanitizedPath: String
-        if path.hasPrefix("/") || path.hasPrefix("~") {
-            sanitizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
-        } else {
-            sanitizedPath = path
-        }
+        guard let sanitizedPath = Self.sanitizeExclusionEntry(path) else { return }
 
         if !self.fileFolderPathsApps.contains(sanitizedPath) {
             self.fileFolderPathsApps.append(sanitizedPath)
@@ -533,8 +581,10 @@ class FolderSettingsManager: ObservableObject {
     }
 
     func addKeywordApps(_ keyword: String) {
-        if !self.fileFolderPathsApps.contains(keyword) {
-            self.fileFolderPathsApps.append(keyword)
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !self.fileFolderPathsApps.contains(trimmed) {
+            self.fileFolderPathsApps.append(trimmed)
             UserDefaults.standard.set(self.fileFolderPathsApps, forKey: appsExclusionKey)
         }
     }

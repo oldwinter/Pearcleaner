@@ -63,6 +63,7 @@ struct GridAppItem: View {
             }
 
             Button(action: {
+                guard appState.canSwitchAppOrPage else { return }
                 if !isSelected {
                     updateOnMain {
                         appState.appInfo = .empty
@@ -76,6 +77,7 @@ struct GridAppItem: View {
                     // Closing the same item
                     withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
                         updateOnMain {
+                            guard appState.resetAppUninstallState() else { return }
                             appState.appInfo = .empty
                             appState.selectedItems = []
                             appState.currentView = .empty

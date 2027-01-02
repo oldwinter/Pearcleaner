@@ -17,11 +17,23 @@ struct OrphanAppIdentity {
     let formattedBundleId: String
     let formattedNames: Set<String>
     let formattedEntitlements: [String]
+    let formattedVendor: String?
+    let formattedProduct: String?
 
     init(bundleID: String, names: [String], entitlements: [String]?) {
         formattedBundleId = bundleID.pearFormat()
         formattedNames = Set(names.map { $0.pearFormat() }.filter { !$0.isEmpty })
         formattedEntitlements = (entitlements ?? []).map { $0.pearFormat() }.filter { !$0.isEmpty }
+        let components = bundleID.lowercased().split(separator: ".").map(String.init)
+        if components.count >= 3 {
+            let vendor = components[1].pearFormat()
+            let product = components.last!.pearFormat()
+            formattedVendor = vendor.count >= 3 ? vendor : nil
+            formattedProduct = product.count >= 3 ? product : nil
+        } else {
+            formattedVendor = nil
+            formattedProduct = nil
+        }
     }
 }
 
@@ -102,11 +114,21 @@ struct OrphanInventory {
     private static func identity(at app: URL) throws -> OrphanAppIdentity {
         var bundle = app.resolvingSymlinksInPath()
         let wrapper = bundle.appendingPathComponent("Wrapper")
-        if FileManager.default.fileExists(atPath: wrapper.path) {
-            let wrapped = try FileManager.default.contentsOfDirectory(at: wrapper, includingPropertiesForKeys: nil)
-                .filter { $0.pathExtension.lowercased() == "app" }
-            guard wrapped.count == 1 else { throw Failure(reason: "cannot identify wrapped app at \(app.path)") }
-            bundle = wrapped[0]
+        if let wrapperValues = try? wrapper.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
+            if wrapperValues.isSymbolicLink == true {
+                throw Failure(reason: "symlinked Wrapper directory at \(app.path)")
+            }
+            if wrapperValues.isDirectory == true {
+                let wrapped = try FileManager.default.contentsOfDirectory(
+                    at: wrapper,
+                    includingPropertiesForKeys: [.isSymbolicLinkKey]
+                ).filter { $0.pathExtension.lowercased() == "app" }
+                guard wrapped.count == 1,
+                      (try? wrapped[0].resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else {
+                    throw Failure(reason: "cannot identify wrapped app at \(app.path)")
+                }
+                bundle = wrapped[0]
+            }
         }
 
         // Read the current file even if the importer returned stale or partial metadata.
@@ -139,21 +161,57 @@ class ReversePathsSearcher {
 
     private let formattedExclusionList: [String]
     private let cachedAppIdentifiers: [OrphanAppIdentity]
+    private let scanID: UUID?
 
-    init(appState: AppState? = nil, locations: Locations, fsm: FolderSettingsManager, sortedApps: [AppInfo], streamingMode: Bool = true) {
+    init(appState: AppState? = nil, locations: Locations, fsm: FolderSettingsManager, sortedApps: [AppInfo], streamingMode: Bool = true, scanID: UUID? = nil) {
         self.appState = appState
+        self.scanID = scanID
         paths = locations.reverse.paths
-        formattedExclusionList = fsm.fileFolderPathsZ.map { $0.pearFormat() }
-        cachedAppIdentifiers = sortedApps.map {
-            OrphanAppIdentity(bundleID: $0.bundleIdentifier, names: [$0.appName], entitlements: $0.entitlements)
+        var exclusions: Set<String> = []
+        for entry in fsm.fileFolderPathsZ {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            exclusions.insert(trimmed.pearFormat())
+            if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+                let expanded = (trimmed as NSString).expandingTildeInPath
+                let url = URL(fileURLWithPath: expanded)
+                exclusions.insert(url.standardizedFileURL.path.pearFormat())
+                exclusions.insert(url.resolvingSymlinksInPath().standardizedFileURL.path.pearFormat())
+            }
+        }
+        formattedExclusionList = Array(exclusions)
+        cachedAppIdentifiers = sortedApps.map { app in
+            var names: [String] = [app.appName, app.path.deletingPathExtension().lastPathComponent]
+            if let bundle = Bundle(url: app.path) {
+                if let bundleName = bundle.infoDictionary?["CFBundleName"] as? String {
+                    names.append(bundleName)
+                }
+                if let displayName = bundle.infoDictionary?["CFBundleDisplayName"] as? String {
+                    names.append(displayName)
+                }
+            }
+            return OrphanAppIdentity(bundleID: app.bundleIdentifier, names: names, entitlements: app.entitlements)
         }
         self.streamingMode = streamingMode
     }
 
     init(paths: [String], exclusions: [String], inventory: OrphanInventory) {
         appState = nil
+        scanID = nil
         self.paths = paths
-        formattedExclusionList = exclusions.map { $0.pearFormat() }
+        var normalizedExclusions: Set<String> = []
+        for entry in exclusions {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            normalizedExclusions.insert(trimmed.pearFormat())
+            if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+                let expanded = (trimmed as NSString).expandingTildeInPath
+                let url = URL(fileURLWithPath: expanded)
+                normalizedExclusions.insert(url.standardizedFileURL.path.pearFormat())
+                normalizedExclusions.insert(url.resolvingSymlinksInPath().standardizedFileURL.path.pearFormat())
+            }
+        }
+        formattedExclusionList = Array(normalizedExclusions)
         cachedAppIdentifiers = inventory.apps
         streamingMode = false
     }
@@ -178,6 +236,17 @@ class ReversePathsSearcher {
     }
 
     private func processLocationsStreaming() async {
+        // Fail closed: never flag everything as orphaned if installed app inventory is empty.
+        guard !cachedAppIdentifiers.isEmpty else {
+            await MainActor.run {
+                GlobalConsoleManager.shared.appendOutput("⚠️ Skipping orphan scan: installed application list is empty.\n", source: CurrentPage.orphans.title)
+                if self.scanID == nil {
+                    self.appState?.showProgress = false
+                }
+            }
+            return
+        }
+
         var batch: [(url: URL, size: Int64, icon: NSImage?)] = []
         let batchSize = 10
         var totalFound = 0
@@ -194,24 +263,41 @@ class ReversePathsSearcher {
             }
         }
 
-        // Flush any remaining items
-        if !batch.isEmpty {
+        // Flush any remaining items only if not stopped
+        if !shouldStop && !batch.isEmpty {
             await flushBatch(&batch)
         }
 
         // Capture totalFound value before MainActor.run to avoid concurrency issues
         let finalCount = totalFound
+        let wasStopped = shouldStop
 
-        // Mark scanning as complete
+        // Mark scanning as complete (only if still active)
         await MainActor.run {
-            self.appState?.showProgress = false
-            if !shouldStop {
+            if !wasStopped {
+                if self.scanID == nil {
+                    self.appState?.showProgress = false
+                }
                 GlobalConsoleManager.shared.appendOutput("✓ Orphan scan complete, found \(finalCount) orphaned files\n", source: CurrentPage.orphans.title)
             }
         }
     }
 
+    private func isSymlinkedDirectory(_ location: String) -> Bool {
+        let url = URL(fileURLWithPath: location)
+        if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
+           values.isSymbolicLink == true {
+            return true
+        }
+        return false
+    }
+
     private func processLocationStreaming(_ location: String, batch: inout [(url: URL, size: Int64, icon: NSImage?)], batchSize: Int) async {
+        // Never follow a symlinked search root (e.g. ~/Library/Preferences -> ~/Documents/SyncedPrefs).
+        guard !isSymlinkedDirectory(location) else {
+            printOS("Skipping symlinked orphan scan root: \(location)")
+            return
+        }
         do {
             let contents = try fileManager.contentsOfDirectory(atPath: location)
             for scannedItemName in contents {
@@ -226,10 +312,27 @@ class ReversePathsSearcher {
         }
     }
 
+    private func isExcludedPath(_ scannedItemURL: URL) -> Bool {
+        let standardizedPath = scannedItemURL.standardizedFileURL.path
+        let normalizedItemPath = standardizedPath.pearFormat()
+        let resolvedItemPath = scannedItemURL.resolvingSymlinksInPath().standardizedFileURL.path.pearFormat()
+        if normalizedItemPath.contains("dsstore") || normalizedItemPath.contains("daemonnameoridentifierhere") {
+            return true
+        }
+        for excluded in formattedExclusionList where !excluded.isEmpty {
+            if normalizedItemPath == excluded || normalizedItemPath.contains(excluded) ||
+                resolvedItemPath == excluded || resolvedItemPath.contains(excluded) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func processItemStreaming(_ scannedItemName: String, scannedItemURL: URL, batch: inout [(url: URL, size: Int64, icon: NSImage?)], batchSize: Int) async {
         let normalizedItemPath = scannedItemURL.standardizedFileURL.path.pearFormat()
+        let resolvedItemPath = scannedItemURL.resolvingSymlinksInPath().standardizedFileURL.path.pearFormat()
 
-        if formattedExclusionList.contains(normalizedItemPath) || normalizedItemPath.contains("dsstore") || normalizedItemPath.contains("daemonnameoridentifierhere") || formattedExclusionList.first(where: { normalizedItemPath.contains($0) }) != nil {
+        if isExcludedPath(scannedItemURL) {
             return
         }
 
@@ -238,7 +341,8 @@ class ReversePathsSearcher {
               !skipReverse.contains(where: { normalizedItemName.contains($0) }),
               isSupportedFileType(at: scannedItemURL.path),
               !isRelatedToInstalledApp(scannedItemURL: scannedItemURL),
-        !isExcludedByConditions(normalizedItemPath: normalizedItemPath) else {
+              !isExcludedByConditions(normalizedItemPath: normalizedItemPath),
+              !isExcludedByConditions(normalizedItemPath: resolvedItemPath) else {
             return
         }
 
@@ -258,8 +362,10 @@ class ReversePathsSearcher {
     private func flushBatch(_ batch: inout [(url: URL, size: Int64, icon: NSImage?)]) async {
         let batchCopy = batch
         batch.removeAll()
+        guard !shouldStop else { return }
 
         await MainActor.run {
+            guard !self.shouldStop else { return }
             var updatedZombieFile = self.appState?.zombieFile ?? ZombieFile.empty
             for item in batchCopy {
                 updatedZombieFile.fileSize[item.url] = item.size
@@ -312,6 +418,10 @@ class ReversePathsSearcher {
     }
 
     private func processLocation(_ location: String) throws {
+        // Never traverse through a symlinked Library root into an arbitrary user folder.
+        if isSymlinkedDirectory(location) {
+            return
+        }
         for name in try fileManager.contentsOfDirectory(atPath: location) {
             processItem(name, scannedItemURL: URL(fileURLWithPath: location).appendingPathComponent(name))
         }
@@ -319,8 +429,9 @@ class ReversePathsSearcher {
 
     private func processItem(_ scannedItemName: String, scannedItemURL: URL) {
         let normalizedItemPath = scannedItemURL.standardizedFileURL.path.pearFormat()
+        let resolvedItemPath = scannedItemURL.resolvingSymlinksInPath().standardizedFileURL.path.pearFormat()
 
-        if formattedExclusionList.contains(normalizedItemPath) || normalizedItemPath.contains("dsstore") || normalizedItemPath.contains("daemonnameoridentifierhere") || formattedExclusionList.first(where: { normalizedItemPath.contains($0) }) != nil {
+        if isExcludedPath(scannedItemURL) {
             return
         }
 
@@ -329,7 +440,8 @@ class ReversePathsSearcher {
               !skipReverse.contains(where: { normalizedItemName.contains($0) }),
               isSupportedFileType(at: scannedItemURL.path),
               !isRelatedToInstalledApp(scannedItemURL: scannedItemURL),
-        !isExcludedByConditions(normalizedItemPath: normalizedItemPath) else {
+              !isExcludedByConditions(normalizedItemPath: normalizedItemPath),
+              !isExcludedByConditions(normalizedItemPath: resolvedItemPath) else {
 
             return
         }
@@ -340,16 +452,43 @@ class ReversePathsSearcher {
     private func isRelatedToInstalledApp(scannedItemURL: URL) -> Bool {
         let normalizedItemPath = scannedItemURL.path.pearFormat()
 
-        // Short names need an exact match. A substring such as "Arc" in
-        // "Archive" must not hide an unrelated orphan.
+        // Short names need an exact match or pure numeric version suffix (e.g., "Anki" -> "Anki2").
+        // A substring with letters such as "Arc" in "Archive" must not hide an unrelated orphan.
         let name = scannedItemURL.lastPathComponent.pearFormat()
         let stem = scannedItemURL.deletingPathExtension().lastPathComponent.pearFormat()
         func matches(_ identifier: String) -> Bool {
-            !identifier.isEmpty && (name == identifier || stem == identifier ||
-                (identifier.count >= 5 && normalizedItemPath.contains(identifier)))
+            guard !identifier.isEmpty else { return false }
+            if name == identifier || stem == identifier {
+                return true
+            }
+            if identifier.count >= 5 && normalizedItemPath.contains(identifier) {
+                return true
+            }
+            // Protect versioned data folders for short-named apps (e.g. Anki -> Anki2, GIMP -> GIMP210)
+            // while refusing letter suffixes (Arc must NOT match Archive).
+            if identifier.count >= 3 {
+                for candidate in [name, stem] where candidate.hasPrefix(identifier) {
+                    let suffix = candidate.dropFirst(identifier.count)
+                    if !suffix.isEmpty && suffix.allSatisfy(\.isNumber) {
+                        return true
+                    }
+                }
+            }
+            return false
         }
         for cached in cachedAppIdentifiers {
             if matches(cached.formattedBundleId) || cached.formattedNames.contains(where: matches) {
+                return true
+            }
+
+            // Protect shared vendor directories (exact folder/stem match, e.g., Adobe, JetBrains)
+            // when an installed app belongs to that vendor, without hiding sibling orphans like org.example.Gone.plist.
+            if let vendor = cached.formattedVendor, (name == vendor || stem == vendor) {
+                return true
+            }
+
+            // Protect product-named data directories derived from 3+-part bundle IDs (e.g. com.obsproject.obs-studio -> obs-studio).
+            if let product = cached.formattedProduct, matches(product) {
                 return true
             }
 

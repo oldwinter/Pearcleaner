@@ -80,17 +80,11 @@ struct FileListView: View {
     }
 
     var body: some View {
+        let visibleSelected = SelectionSafety.visibleSelectedItems(selected: selectedFileItemsLocal, visible: filteredFiles)
+        let allVisibleSelected = SelectionSafety.areAllVisibleSelected(selected: selectedFileItemsLocal, visible: filteredFiles)
+
         VStack(spacing: 0) {
-            if appState.appInfo.fileSize.keys.count == 0 && !appState.isBrewCleanupInProgress {
-                VStack {
-                    Spacer()
-                    Text(appState.externalMode ? "Sentinel Monitor found no other files to remove" : "There are no files to remove")
-                        .font(.title2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            } else if appState.isBrewCleanupInProgress && appState.appInfo.fileSize.keys.count == 0 {
+            if appState.isBrewCleanupInProgress {
                 VStack {
                     Spacer()
                     HStack(spacing: 12) {
@@ -99,6 +93,15 @@ struct FileListView: View {
                             .font(.title2)
                             .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                     }
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else if appState.appInfo.fileSize.keys.count == 0 {
+                VStack {
+                    Spacer()
+                    Text(appState.externalMode ? "Sentinel Monitor found no other files to remove" : "There are no files to remove")
+                        .font(.title2)
+                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
@@ -132,7 +135,7 @@ struct FileListView: View {
 
                     // Stats header
                     HStack {
-                        Text("\(selectedFileItemsLocal.count)/\(filteredFiles.count) file\(filteredFiles.count == 1 ? "" : "s")")
+                        Text("\(visibleSelected.count)/\(filteredFiles.count) file\(filteredFiles.count == 1 ? "" : "s")")
                             .font(.caption)
                             .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
 
@@ -214,8 +217,20 @@ struct FileListView: View {
                             lastRefreshDate = Date()
                         }
                     }
-                    .onChange(of: appState.showProgress) { isShowing in
-                        // When scan completes (showProgress becomes false), update refresh date
+                    .onChange(of: searchText) { _ in
+                        // Never allow search-hidden items to remain silently selected for deletion.
+                        let pruned = SelectionSafety.visibleSelectedItems(selected: selectedFileItemsLocal, visible: filteredFiles)
+                        if pruned != selectedFileItemsLocal {
+                            selectedFileItemsLocal = pruned
+                            appState.selectedItems = pruned
+                        }
+                    }
+                    .onChange(of: appState.appInfo.fileSize) { _ in
+                        updateSortedFiles()
+                        updateMemoizedFiles()
+                    }
+                    .onChange(of: appState.isScanningAppFiles) { isShowing in
+                        // When scan completes, update refresh date
                         if !isShowing && appState.appInfo.fileSize.keys.count > 0 {
                             lastRefreshDate = Date()
                         }
@@ -247,17 +262,16 @@ struct FileListView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 20)
                 .safeAreaInset(edge: .bottom) {
-                    if !selectedFileItemsLocal.isEmpty {
+                    if !visibleSelected.isEmpty {
                         HStack {
                             Spacer()
 
                             HStack(spacing: 10) {
-                                Button(selectedFileItemsLocal.count == filteredFiles.count ? "Deselect All" : "Select All") {
-                                    if selectedFileItemsLocal.count == filteredFiles.count {
-                                        selectedFileItemsLocal.removeAll()
-                                    } else {
-                                        selectedFileItemsLocal = Set(filteredFiles)
-                                    }
+                                Button(allVisibleSelected ? "Deselect All" : "Select All") {
+                                    selectedFileItemsLocal = SelectionSafety.toggleAllVisible(
+                                        selected: visibleSelected,
+                                        visible: filteredFiles
+                                    )
                                     appState.selectedItems = selectedFileItemsLocal
                                 }
                                 .buttonStyle(ControlGroupButtonStyle(
@@ -266,10 +280,18 @@ struct FileListView: View {
                                     level: .primary,
                                     skipControlGroup: true
                                 ))
+                                .disabled(appState.isDeletingAppFiles || appState.isBrewCleanupInProgress)
 
                                 Divider().frame(height: 10)
 
                                 Button {
+                                    // Ensure only visible selected items can ever be submitted for deletion.
+                                    let activeVisible = SelectionSafety.visibleSelectedItems(
+                                        selected: selectedFileItemsLocal,
+                                        visible: filteredFiles
+                                    )
+                                    selectedFileItemsLocal = activeVisible
+                                    appState.selectedItems = activeVisible
                                     handleUninstallAction()
                                 } label: {
                                     Label {
@@ -284,6 +306,7 @@ struct FileListView: View {
                                     level: .primary,
                                     skipControlGroup: true
                                 ))
+                                .disabled(appState.isDeletingAppFiles || appState.isBrewCleanupInProgress)
                             }
                             .controlGroup(Capsule(style: .continuous), level: .primary)
 
@@ -300,7 +323,11 @@ struct FileListView: View {
                         ForEach(appState.externalPaths, id: \.self) { path in
                             HStack(spacing: 5) {
                                 Button(path.deletingPathExtension().lastPathComponent) {
-                                    let newApp = AppInfoFetcher.getAppInfo(atPath: path)!
+                                    guard appState.canSwitchAppOrPage else { return }
+                                    guard let newApp = AppInfoFetcher.getAppInfo(atPath: path) else {
+                                        removePath(path)
+                                        return
+                                    }
                                     updateOnMain {
                                         appState.appInfo = newApp
                                     }
@@ -308,12 +335,14 @@ struct FileListView: View {
                                         appInfo: newApp, appState: appState, locations: locations)
                                 }
                                 .buttonStyle(.link)
+                                .disabled(!appState.canSwitchAppOrPage)
                                 Button {
                                     removePath(path)
                                 } label: {
                                     Image(systemName: "minus.circle")
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(!appState.canSwitchAppOrPage)
                             }
                             .controlSize(.small)
                         }

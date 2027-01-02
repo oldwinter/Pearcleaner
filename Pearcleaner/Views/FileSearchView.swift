@@ -18,6 +18,8 @@ struct FileSearchView: View {
     @State private var selectedVolumeName: String = "Startup Disk"
     @State private var activeFilters: [FilterType] = []
     @State private var isSearching: Bool = false
+    @State private var isDeleting: Bool = false
+    @AppStorage("settings.general.confirmAlert") private var confirmAlert: Bool = false
     @State private var includeSubfolders: Bool = true
     @State private var includeHiddenFiles: Bool = false
     @State private var caseSensitive: Bool = false
@@ -383,19 +385,24 @@ struct FileSearchView: View {
             // Bottom status bar - always visible when there are results
             if !results.isEmpty || isSearching {
                 HStack(spacing: 12) {
-                    // Select-all text button on far left
+                    let visibleIDs = sortedResults.map(\.id)
+                    let allVisibleSelected = SelectionSafety.areAllVisibleSelected(
+                        selected: selectedResults,
+                        visible: visibleIDs
+                    )
+                    // Select-all text button operates strictly on visible filtered rows
                     Button(action: {
-                        if selectedResults.count == results.count {
-                            selectedResults.removeAll()
-                        } else {
-                            selectedResults = Set(results.map { $0.id })
-                        }
+                        selectedResults = SelectionSafety.toggleAllVisible(
+                            selected: SelectionSafety.visibleSelectedItems(selected: selectedResults, visible: visibleIDs),
+                            visible: visibleIDs
+                        )
                     }) {
-                        Text(selectedResults.count == results.count && !results.isEmpty ? "Deselect All" : "Select All")
+                        Text(allVisibleSelected ? "Deselect All" : "Select All")
                             .font(.caption)
                             .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                     }
                     .buttonStyle(.plain)
+                    .disabled(isDeleting)
                     .padding(.leading, 4)
 
                     // Path when single item selected
@@ -446,6 +453,14 @@ struct FileSearchView: View {
                 .padding(.vertical, 8)
                 .background(ThemeColors.shared(for: colorScheme).primaryBG)
             }
+        }
+        .onDisappear {
+            stopSearch()
+        }
+        .onChange(of: filterText) { _ in
+            // Prune filter-hidden selections so invisible rows cannot be bulk-deleted.
+            let visibleIDs = sortedResults.map(\.id)
+            selectedResults = SelectionSafety.visibleSelectedItems(selected: selectedResults, visible: visibleIDs)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("FileSearchViewShouldUndo"))) { _ in
             // Restore deleted items from cache after undo
@@ -619,11 +634,14 @@ struct FileSearchView: View {
     }
 
     private func startSearch() {
+        currentSearcher?.stop()
+        currentSearcher = nil
         GlobalConsoleManager.shared.appendOutput("Starting file search in \(selectedVolumeName)...\n", source: CurrentPage.fileSearch.title)
         isSearching = true
         hasSearched = true
         results.removeAll()
         selectedResults.removeAll()
+        deletedItemsCache.removeAll()
 
         // Start elapsed time tracking
         searchStartTime = Date()
@@ -649,9 +667,11 @@ struct FileSearchView: View {
             searchType: searchType,
             excludeSystemFolders: excludeSystemFolders,
             onBatchFound: { batch in
+                guard self.currentSearcher === searcher else { return }
                 results.append(contentsOf: batch)
             },
             completion: {
+                guard self.currentSearcher === searcher else { return }
                 isSearching = false
                 currentSearcher = nil
                 GlobalConsoleManager.shared.appendOutput("✓ File search completed - found \(results.count) result(s)\n", source: CurrentPage.fileSearch.title)
@@ -683,38 +703,58 @@ struct FileSearchView: View {
     }
 
     private func performRename(result: FileSearchResult, newName: String) {
-        let newURL = result.url.deletingLastPathComponent().appendingPathComponent(newName)
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\0") else {
+            showCustomAlert(
+                title: "Invalid Name",
+                message: "File names cannot be empty, '.', '..', or contain path separators.",
+                style: .warning
+            )
+            return
+        }
 
-        // Always use helper for file operations (works for all file types)
-        let command = "/bin/mv \"\(result.url.path)\" \"\(newURL.path)\""
+        let parentURL = result.url.deletingLastPathComponent()
+        let newURL = parentURL.appendingPathComponent(trimmed).standardizedFileURL
+        guard newURL.deletingLastPathComponent().standardizedFileURL.path == parentURL.standardizedFileURL.path,
+              !DeletionSafety.entryExists(atPath: newURL.path) else {
+            showCustomAlert(
+                title: "Rename Failed",
+                message: "A file or folder named '\(trimmed)' already exists or the destination is invalid.",
+                style: .warning
+            )
+            return
+        }
 
-        Task {
-            let moveResult = try! await runSUCommand(
+        let command = "/bin/mv -n -- \(DeletionSafety.shellQuote(result.url.path)) \(DeletionSafety.shellQuote(newURL.path))"
+
+        Task { @MainActor in
+            let moveResult = (try? await runSUCommand(
                 command,
                 errorContext: "Failed to rename file",
                 throwOnFailure: false
-            )
+            )) ?? (false, "Failed to invoke move command")
 
             if moveResult.0 {
-                // Update the result in the list
                 if let index = results.firstIndex(where: { $0.id == result.id }) {
-                let updatedResult = FileSearchResult(
-                    url: newURL,
-                    name: newName,
-                    type: result.type,
-                    size: result.size,
-                    dateModified: result.dateModified,
-                    isDirectory: result.isDirectory,
-                    icon: result.icon
-                )
-                results[index] = updatedResult
+                    let updatedResult = FileSearchResult(
+                        url: newURL,
+                        name: trimmed,
+                        type: result.type,
+                        size: result.size,
+                        dateModified: result.dateModified,
+                        isDirectory: result.isDirectory,
+                        icon: result.icon
+                    )
+                    results[index] = updatedResult
                 }
             } else {
-                let error = NSError(domain: "com.pearcleaner.rename", code: 1,
-                                  userInfo: [NSLocalizedDescriptionKey: "Failed to rename file"])
                 showCustomAlert(
                     title: "Rename Failed",
-                    message: "Failed to rename '\(result.name)' to '\(newName)'. Error: \(error.localizedDescription)",
+                    message: "Failed to rename '\(result.name)' to '\(trimmed)'. \(moveResult.1)",
                     style: .critical
                 )
             }
@@ -722,64 +762,87 @@ struct FileSearchView: View {
     }
 
     private func deleteFile(_ result: FileSearchResult) {
-        Task {
-            GlobalConsoleManager.shared.appendOutput("Starting deletion of \(result.name)...\n", source: CurrentPage.fileSearch.title)
-            let success = await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let success = FileManagerUndo.shared.deleteFiles(at: [result.url], bundleName: "File Search - \(result.name)")
-                    continuation.resume(returning: success)
-                }
-            }
+        guard !isDeleting else { return }
+        showCustomAlert(
+            enabled: confirmAlert,
+            title: String(localized: "Warning"),
+            message: String(localized: "Are you sure you want to move '\(result.name)' to Trash?"),
+            style: .warning,
+            onOk: {
+                isDeleting = true
+                Task {
+                    GlobalConsoleManager.shared.appendOutput("Starting deletion of \(result.name)...\n", source: CurrentPage.fileSearch.title)
+                    let success = await withCheckedContinuation { continuation in
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let success = FileManagerUndo.shared.deleteFiles(at: [result.url], bundleName: "File Search - \(result.name)")
+                            continuation.resume(returning: success)
+                        }
+                    }
 
-            await MainActor.run {
-                if success {
-                    GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(result.name)\n", source: CurrentPage.fileSearch.title)
-                    // Cache the deleted item before removing
-                    deletedItemsCache.append(result)
-                    results.removeAll { $0.id == result.id }
-                    selectedResults.remove(result.id)
-                } else {
-                    showCustomAlert(
-                        title: "Deletion Failed",
-                        message: "Failed to delete '\(result.name)'. The file may require additional permissions or may not exist.",
-                        style: .critical
-                    )
+                    await MainActor.run {
+                        isDeleting = false
+                        if success {
+                            GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(result.name)\n", source: CurrentPage.fileSearch.title)
+                            deletedItemsCache.append(result)
+                            results.removeAll { $0.id == result.id }
+                            selectedResults.remove(result.id)
+                        } else {
+                            showCustomAlert(
+                                title: "Deletion Failed",
+                                message: "Failed to delete '\(result.name)'. The file may require additional permissions or may not exist.",
+                                style: .critical
+                            )
+                        }
+                    }
                 }
             }
-        }
+        )
     }
 
     private func deleteSelectedItems() {
-        let itemsToDelete = results.filter { selectedResults.contains($0.id) }
+        guard !isDeleting else { return }
+        // Only delete items currently visible under the active filter.
+        let visibleIDs = Set(sortedResults.map(\.id))
+        let itemsToDelete = sortedResults.filter { selectedResults.contains($0.id) && visibleIDs.contains($0.id) }
+        guard !itemsToDelete.isEmpty else { return }
         let urlsToDelete = itemsToDelete.map { $0.url }
 
-        Task {
-            GlobalConsoleManager.shared.appendOutput("Starting deletion of \(itemsToDelete.count) selected file(s)...\n", source: CurrentPage.fileSearch.title)
-            let success = await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let bundleName = "File Search (\(itemsToDelete.count) items)"
-                    let success = FileManagerUndo.shared.deleteFiles(at: urlsToDelete, bundleName: bundleName)
-                    continuation.resume(returning: success)
-                }
-            }
+        showCustomAlert(
+            enabled: confirmAlert || itemsToDelete.count > 1,
+            title: String(localized: "Warning"),
+            message: String(localized: "Are you sure you want to move \(itemsToDelete.count) selected item(s) to Trash?"),
+            style: .warning,
+            onOk: {
+                isDeleting = true
+                Task {
+                    GlobalConsoleManager.shared.appendOutput("Starting deletion of \(itemsToDelete.count) selected file(s)...\n", source: CurrentPage.fileSearch.title)
+                    let success = await withCheckedContinuation { continuation in
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let bundleName = "File Search (\(itemsToDelete.count) items)"
+                            let success = FileManagerUndo.shared.deleteFiles(at: urlsToDelete, bundleName: bundleName)
+                            continuation.resume(returning: success)
+                        }
+                    }
 
-            await MainActor.run {
-                if success {
-                    GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(itemsToDelete.count) file(s)\n", source: CurrentPage.fileSearch.title)
-                    // Cache the deleted items before removing
-                    deletedItemsCache.append(contentsOf: itemsToDelete)
-                    let deletedIds = Set(itemsToDelete.map { $0.id })
-                    results.removeAll { deletedIds.contains($0.id) }
-                    selectedResults.removeAll()
-                } else {
-                    showCustomAlert(
-                        title: "Deletion Failed",
-                        message: "Failed to delete some selected files. They may require additional permissions or may not exist.",
-                        style: .critical
-                    )
+                    await MainActor.run {
+                        isDeleting = false
+                        if success {
+                            GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(itemsToDelete.count) file(s)\n", source: CurrentPage.fileSearch.title)
+                            deletedItemsCache.append(contentsOf: itemsToDelete)
+                            let deletedIds = Set(itemsToDelete.map { $0.id })
+                            results.removeAll { deletedIds.contains($0.id) }
+                            selectedResults.subtract(deletedIds)
+                        } else {
+                            showCustomAlert(
+                                title: "Deletion Failed",
+                                message: "Failed to delete some selected files. They may require additional permissions or may not exist.",
+                                style: .critical
+                            )
+                        }
+                    }
                 }
             }
-        }
+        )
     }
 
     private func formatBytes(_ bytes: Int64) -> String {

@@ -22,17 +22,11 @@ struct Condition: Codable {
         self.bundle_id = bundle_id.pearFormat()
         self.include = include.map { $0.pearFormat() }
         self.exclude = exclude.map { $0.pearFormat() }
-        self.includeForce = includeForce?.compactMap { path in
-            if let url = URL(string: path), FileManager.default.fileExists(atPath: url.path) {
-                return url
-            }
-            return nil
+        self.includeForce = includeForce?.map { path in
+            URL(fileURLWithPath: path).standardizedFileURL
         }
-        self.excludeForce = excludeForce?.compactMap { path in
-            if let url = URL(string: path), FileManager.default.fileExists(atPath: url.path) {
-                return url
-            }
-            return nil
+        self.excludeForce = excludeForce?.map { path in
+            URL(fileURLWithPath: path).standardizedFileURL
         }
     }
 }

@@ -280,13 +280,16 @@ struct ExtraOptions: View {
 
                 if appState.appInfo.arch == .universal {
                     Button("Lipo Architectures") {
+                        let targetApp = appState.appInfo
                         let title = NSLocalizedString("App Lipo", comment: "Lipo alert title")
-                        let message = String(format: NSLocalizedString("Pearcleaner will strip the %@ architecture from %@'s executable file to save space. Would you like to proceed?", comment: "Lipo alert message"), isOSArm() ? "intel" : "arm64", appState.appInfo.appName)
+                        let message = String(format: NSLocalizedString("Pearcleaner will strip the %@ architecture from %@'s executable file to save space. Would you like to proceed?", comment: "Lipo alert message"), isOSArm() ? "intel" : "arm64", targetApp.appName)
                         showCustomAlert(title: title, message: message, style: .informational, onOk: {
                             Task {
-                                // Kill app if running before lipo'ing to prevent corruption
-                                await killApp(appId: appState.appInfo.bundleIdentifier)
-                                let _ = thinAppBundleArchitecture(at: appState.appInfo.path, of: appState.appInfo.arch)
+                                // Kill app if running before lipo'ing using the snapshotted targetApp
+                                await killApp(appId: targetApp.bundleIdentifier)
+                                let _ = await Task.detached(priority: .userInitiated) {
+                                    thinAppBundleArchitecture(at: targetApp.path, of: targetApp.arch)
+                                }.value
                             }
                         })
                     }
@@ -294,12 +297,13 @@ struct ExtraOptions: View {
 
                 Menu("Translations") {
                     Button("Auto Prune (Keep macOS Language)") {
+                        let targetApp = appState.appInfo
                         let title = NSLocalizedString("Prune Translations", comment: "Prune alert title")
                         let message = String(format: NSLocalizedString("This will remove all unused language translation files except your macOS language", comment: "Prune alert message"))
                         showCustomAlert(title: title, message: message, style: .warning, onOk: {
                             Task {
                                 do {
-                                    try await pruneLanguages(in: appState.appInfo.path.path, showAlert: true)
+                                    try await pruneLanguages(in: targetApp.path.path, showAlert: true)
                                 } catch {
                                     printOS("Translation prune error: \(error)")
                                 }
@@ -308,8 +312,9 @@ struct ExtraOptions: View {
                     }
 
                     Button("Choose Languages...") {
+                        let targetApp = appState.appInfo
                         Task {
-                            await showLanguageSelectionSheet()
+                            await showLanguageSelectionSheet(for: targetApp)
                         }
                     }
                 }
@@ -333,27 +338,33 @@ struct ExtraOptions: View {
 
     // MARK: - Language Selection Sheet
 
-    private func showLanguageSelectionSheet() async {
+    private func showLanguageSelectionSheet(for targetApp: AppInfo) async {
         guard let parentWindow = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }) else {
             return
         }
 
         await MainActor.run {
+            // Dismiss any existing sheet before opening a new one
+            if let existing = self.languageSheetWindow {
+                (existing.sheetParent ?? parentWindow).endSheet(existing)
+                self.languageSheetWindow = nil
+            }
+
             // Set initial loading state
             self.isLoadingLanguages = true
             self.availableLanguages = []
             self.selectedLanguagesToRemove = []
 
-            // Create the SwiftUI view with loading state
+            // Create the SwiftUI view with loading state for the snapshotted targetApp
             let contentView = TranslationSelectionSheet(
-                appName: appState.appInfo.appName,
-                appPath: appState.appInfo.path.path,
+                appName: targetApp.appName,
+                appPath: targetApp.path.path,
                 languages: $availableLanguages,
                 selectedLanguages: $selectedLanguagesToRemove,
                 isLoading: $isLoadingLanguages,
                 onConfirm: {
                     if let sheetWindow = self.languageSheetWindow {
-                        parentWindow.endSheet(sheetWindow)
+                        (sheetWindow.sheetParent ?? parentWindow).endSheet(sheetWindow)
                     }
                     self.languageSheetWindow = nil
                     Task {
@@ -362,7 +373,7 @@ struct ExtraOptions: View {
                 },
                 onCancel: {
                     if let sheetWindow = self.languageSheetWindow {
-                        parentWindow.endSheet(sheetWindow)
+                        (sheetWindow.sheetParent ?? parentWindow).endSheet(sheetWindow)
                     }
                     self.languageSheetWindow = nil
                 }
@@ -387,11 +398,12 @@ struct ExtraOptions: View {
             self.languageSheetWindow = sheetWindow
         }
 
-        // Load languages in background
-        let languages = await findAvailableLanguages(in: appState.appInfo.path.path)
+        // Load languages for the snapshotted targetApp in background
+        let languages = await findAvailableLanguages(in: targetApp.path.path)
 
-        // Update with results
+        // Update with results only if this sheet is still presented
         await MainActor.run {
+            guard self.languageSheetWindow != nil else { return }
             self.availableLanguages = languages
             self.isLoadingLanguages = false
         }

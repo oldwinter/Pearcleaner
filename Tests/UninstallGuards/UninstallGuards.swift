@@ -54,6 +54,9 @@ struct UninstallGuards {
         let timestamp = "2026-12-27-143022"
         let reportID = "8A1B2C3D-4E5F-6789-ABCD-EF0123456789"
         let scenarios = [
+            Scenario("Apple", "com.apple", path: "Applications/Vendor/Apple.app"),
+            Scenario("Adobe", "com.adobe.Adobe"),
+            Scenario("Caches", "com.thirdparty.caches"),
             Scenario("Pixelmator Pro Creator Studio", "com.apple.pixelmator", [
                 "Library/Preferences/com.apple.pixelmator.plist", "Library/Preferences/com.apple.pixelmator.helper.plist",
                 "Library/Preferences/ByHost/com.apple.pixelmator.\(byHost)", "\(recent)/com.apple.pixelmator.sfl3",
@@ -159,7 +162,7 @@ struct UninstallGuards {
             "\(diagnostics)/Editor-\(timestamp)-extra.ips", "\(diagnostics)/Editor_\(timestamp)_.crash",
             "\(diagnostics)/Editor_\(timestamp).crash", "\(diagnostics)/Editor_\(timestamp)_Host.crash.bak",
             "\(diagnostics)/Slack-\(timestamp).ips", "\(diagnostics)/Slack_\(timestamp)_Test-Mac.crash",
-            "Library/Preferences/com.apple.plist", "Library/Preferences/org.vendor.plist", "Library/Preferences/net.io.plist",
+            "Library/Preferences/com.apple.plist", "Library/Preferences/com.google.plist", "Library/Preferences/org.vendor.plist", "Library/Preferences/net.io.plist",
             "Library/Preferences/notion.id.helper.plist", "Library/Preferences/md.obsidian.helper.plist",
             "Library/Preferences/com.acme.myeditor.plist", "Library/Preferences/com.acme.my_editor2.plist",
             "Library/Preferences/com.apple.dock.plist", "Library/Preferences/com.apple.finder.plist",
@@ -184,7 +187,8 @@ struct UninstallGuards {
         let protectedDirs = [
             "Library/Group Containers/\(safariHost)", "Library/Group Containers/\(chromeHost)",
             "Library/Application Scripts/\(safariHost)", "Library/Application Scripts/\(chromeHost)",
-            "Library/Group Containers/com.apple", "Library/Application Support/Com", "Library/Caches/Google",
+            "Library/Group Containers/com.apple", "Library/Group Containers/com.google", "Library/Application Support/Adobe", "Library/Caches/Adobe", "Library/Application Support/Caches", "Library/Application Support/Com", "Library/Caches/Google",
+            "Library/Application Support/Steam/steamapps/common/Steam",
             "Library/Application Support/Notion", "Library/Application Support/Obsidian", "Library/Caches/mpv",
             "Library/Application Support/Slack", "Library/Caches/Slack", "Library/Logs/Slack", ".config/Slack",
             "Library/Containers/\(webID).helper", "Library/Application Support/Steam",
@@ -247,6 +251,29 @@ struct UninstallGuards {
         let link = "Library/Caches/OpenSCAD"
         try fm.createSymbolicLink(at: url(link), withDestinationURL: url("Documents/OpenSCAD"))
         try fm.createSymbolicLink(at: url("Library/Caches/LinkCo"), withDestinationURL: url("Projects/LinkCo"))
+        // Symlinked custom app folder pointing into a Library directory must still protect that target.
+        let linkedAppRoot = url("LinkedCustomApps")
+        try fm.createSymbolicLink(at: linkedAppRoot, withDestinationURL: url("Library/Application Support/OpenSCAD"))
+        let symlinkedAppFolderCheck = AppFileOwnership(
+            app: scenarios.first { $0.app.appName == "OpenSCAD" }!.app,
+            locations: Locations(),
+            settings: {
+                let s = FolderSettingsManager.shared
+                s.folderPaths.append(linkedAppRoot.path)
+                return s
+            }()
+        )
+        precondition(!symlinkedAppFolderCheck.allows(url("Library/Application Support/OpenSCAD"), verifiedContainers: []),
+                     "Symlinked custom app folder must protect its resolved target")
+        FolderSettingsManager.shared.folderPaths.removeAll { $0 == linkedAppRoot.path }
+        // Associated zombie file recreated as a symlink to ~/Documents must be rejected by ownership safety guard.
+        let editorOwnerCheck = AppFileOwnership(
+            app: scenarios.first { $0.app.bundleIdentifier == "com.acme.Editor" }!.app,
+            locations: Locations(),
+            settings: .shared
+        )
+        precondition(!editorOwnerCheck.allowsAssociatedZombieFile(url(link)),
+                     "Associated zombie file pointing via symlink to ~/Documents must be rejected")
         FolderSettingsManager.shared.fileFolderPathsApps = ["Editor.helper"]
 
         // Construct Locations only after populating the tree. The production helper expands

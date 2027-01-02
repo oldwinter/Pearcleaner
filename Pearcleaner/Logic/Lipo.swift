@@ -72,17 +72,22 @@ func recursivelyThinBundle(at path: URL, dryRun: Bool = false) -> (success: Bool
     }
 
     var processedFiles: [String] = []
+    var failedFiles: [String] = []
     var skippedFiles: [String] = []
     var totalPreSize: UInt64 = 0
     var totalPostSize: UInt64 = 0
 
-    // Collect all file URLs first to avoid keeping enumerator handles open
+    // Collect all regular, non-symlink file URLs first to avoid keeping enumerator handles open
     var candidateFiles: [URL] = []
     autoreleasepool {
         for case let fileURL as URL in enumerator {
             autoreleasepool {
-                // Skip directories early
-                let resourceValues = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
+                // Skip directories and symbolic links (never follow symlinks outside the bundle or double-count framework links)
+                let resourceValues = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if resourceValues?.isSymbolicLink == true {
+                    enumerator.skipDescendants()
+                    return
+                }
                 if resourceValues?.isDirectory == true {
                     return
                 }
@@ -135,11 +140,11 @@ func recursivelyThinBundle(at path: URL, dryRun: Bool = false) -> (success: Bool
                                     }
                                     processedFiles.append(fileURL.path)
                                 } else {
-                                    skippedFiles.append(fileURL.path)
+                                    failedFiles.append(fileURL.path)
                                 }
                             }
                         } else {
-                            skippedFiles.append(fileURL.path)
+                            failedFiles.append(fileURL.path)
                         }
                     }
                 }
@@ -147,7 +152,7 @@ func recursivelyThinBundle(at path: URL, dryRun: Bool = false) -> (success: Bool
         }
     }
 
-    let success = processedFiles.count > 0 || (processedFiles.count == 0 && skippedFiles.count >= 0)
+    let success = !processedFiles.isEmpty && failedFiles.isEmpty
     var sizes: [String: UInt64]? = nil
 
     if totalPreSize > 0 {
@@ -232,8 +237,17 @@ public func isExecutableBinary(_ url: URL) -> Bool {
     let MH_MAGIC: UInt32 = 0xfeedface
     let MH_CIGAM: UInt32 = 0xcefaedfe
 
-    return magic == FAT_MAGIC || magic == FAT_MAGIC_SWAPPED ||
-           magic == MH_MAGIC_64 || magic == MH_CIGAM_64 ||
+    if magic == FAT_MAGIC || magic == FAT_MAGIC_SWAPPED {
+        // Distinguish real Fat Mach-O binaries from Java .class files (which also start with 0xCAFEBABE
+        // followed by minor_version + major_version >= 45).
+        guard let countData = try? fileHandle.read(upToCount: 4), countData.count == 4 else {
+            return false
+        }
+        let nfatArch = countData.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
+        return nfatArch >= 1 && nfatArch <= 20
+    }
+
+    return magic == MH_MAGIC_64 || magic == MH_CIGAM_64 ||
            magic == MH_MAGIC || magic == MH_CIGAM
 }
 
@@ -247,6 +261,13 @@ public func thinBinaryUsingMachO(executablePath: String) -> Bool {
     targetArch = "x86_64"
 #endif
 
+    // Never follow symlinks when thinning binaries (prevents overwriting targets outside the app bundle).
+    var linkStat = stat()
+    guard lstat(executablePath, &linkStat) == 0,
+          (linkStat.st_mode & S_IFMT) == S_IFREG else {
+        return false
+    }
+
     // Find the app bundle path by searching up the directory tree
     let executableURL = URL(fileURLWithPath: executablePath)
     let appBundlePath = findAppBundlePath(from: executableURL)
@@ -254,7 +275,7 @@ public func thinBinaryUsingMachO(executablePath: String) -> Bool {
     return autoreleasepool {
         do {
             // Use FileHandle instead of loading entire file into memory
-            guard let fileHandle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: executablePath)) else {
+            guard let fileHandle = try? FileHandle(forReadingFrom: executableURL) else {
                 return false
             }
             defer {
@@ -274,13 +295,14 @@ public func thinBinaryUsingMachO(executablePath: String) -> Bool {
                 )
             }
 
-            guard fatHeader.magic == FAT_MAGIC else {
-    //            printOS("Mach-O Error: Not a universal binary, skipping thinning.")
+            // Guard against Java .class files (0xCAFEBABE + class version >= 45) and absurd arch counts.
+            guard fatHeader.magic == FAT_MAGIC,
+                  fatHeader.numArchitectures >= 1,
+                  fatHeader.numArchitectures <= 20 else {
                 return false
             }
 
-            var offset = 8
-            var foundArch: FatArch?
+            var matchingArches: [FatArch] = []
 
             for _ in 0..<fatHeader.numArchitectures {
                 guard let archData = try? fileHandle.read(upToCount: 20), archData.count == 20 else {
@@ -299,31 +321,59 @@ public func thinBinaryUsingMachO(executablePath: String) -> Bool {
 
                 let cpuType = arch.cpuType
                 if (targetArch == "arm64" && cpuType == 0x100000C) || (targetArch == "x86_64" && cpuType == 0x01000007) {
-                    foundArch = arch
-                    break
+                    matchingArches.append(arch)
                 }
-
-                offset += 20
             }
 
-            guard let targetArchData = foundArch else {
-    //            printOS("Mach-O Error: Target architecture \(targetArch) not found in binary.")
+            // Prefer standard ABI subtype (arm64 subtype 0 / x86_64 subtype 3) over arm64e (2) or x86_64h (8).
+            let subtypeMask: UInt32 = 0x00FFFFFF
+            let targetArchData: FatArch?
+            if targetArch == "arm64" {
+                targetArchData = matchingArches.first(where: { ($0.cpuSubtype & subtypeMask) == 0 })
+                    ?? matchingArches.first(where: { ($0.cpuSubtype & subtypeMask) != 2 })
+            } else {
+                targetArchData = matchingArches.first(where: { ($0.cpuSubtype & subtypeMask) == 3 })
+                    ?? matchingArches.first
+            }
+
+            guard let targetArchData = targetArchData else {
                 return false
             }
 
-            // Now read the entire file to extract the target slice
-            // We need to do this to get the complete architecture slice
-            try? fileHandle.seek(toOffset: 0)
+            // Now read the entire file and validate slice bounds with overflow-safe UInt64 arithmetic.
+            try fileHandle.seek(toOffset: 0)
             guard let fileData = try? fileHandle.readToEnd() else {
                 return false
             }
 
-            let extractedData = fileData.subdata(in: Int(targetArchData.offset)..<Int(targetArchData.offset + targetArchData.size))
-            try extractedData.write(to: URL(fileURLWithPath: executablePath))
+            let sliceStart = UInt64(targetArchData.offset)
+            let sliceSize = UInt64(targetArchData.size)
+            let (sliceEnd, overflow) = sliceStart.addingReportingOverflow(sliceSize)
+            guard !overflow,
+                  sliceSize >= 4,
+                  sliceEnd <= UInt64(fileData.count) else {
+                return false
+            }
 
-            // Update file timestamp to refresh Finder bundle size right away
+            let extractedData = fileData.subdata(in: Int(sliceStart)..<Int(sliceEnd))
+            // Verify extracted slice starts with a valid Mach-O magic before overwriting the binary.
+            let sliceMagic = extractedData.withUnsafeBytes { $0.load(as: UInt32.self) }
+            let validMachOMagics: Set<UInt32> = [0xfeedfacf, 0xcffaedfe, 0xfeedface, 0xcefaedfe]
+            guard validMachOMagics.contains(sliceMagic) else {
+                return false
+            }
+
+            // Write atomically via a temporary file in the same directory and preserve permissions.
+            let originalAttrs = try? FileManager.default.attributesOfItem(atPath: executablePath)
+            let posixPermissions = originalAttrs?[.posixPermissions] as? NSNumber
+            try extractedData.write(to: executableURL, options: .atomic)
+            if let perms = posixPermissions {
+                try? FileManager.default.setAttributes([.posixPermissions: perms], ofItemAtPath: executablePath)
+            }
+
+            // Best-effort bundle mtime refresh so Finder updates size; never report failure after successful write.
             if !appBundlePath.path.isEmpty && appBundlePath.path != "/" {
-                try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: appBundlePath.path)
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: appBundlePath.path)
             }
 
             return true
@@ -379,7 +429,7 @@ public func getArchitectureSliceSizes(from executablePath: String) throws -> (ar
         var intelSize: UInt32 = 0
 
         if header.magic == FAT_MAGIC {
-            guard header.numArchitectures > 0 && header.numArchitectures < 100 else {
+            guard header.numArchitectures > 0 && header.numArchitectures <= 20 else {
                 throw NSError(domain: "LipoError", code: 5, userInfo: [NSLocalizedDescriptionKey: "Invalid number of architectures"])
             }
 
@@ -410,15 +460,16 @@ public func getArchitectureSliceSizes(from executablePath: String) throws -> (ar
                 offset += 20
             }
         } else {
-            // For a lipo'd binary, assume the whole file is the slice.
-            // Read bytes 4-8 to check CPU type
-            try? fileHandle.seek(toOffset: 4)
-            guard let cpuTypeData = try? fileHandle.read(upToCount: 4), cpuTypeData.count == 4 else {
+            // For a thin Mach-O binary, decode CPU type according to its magic endianness.
+            let rawMagic = headerData.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
+            let rawCPU = headerData.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) }
+            let cpuType: UInt32
+            if rawMagic == 0xfeedfacf || rawMagic == 0xfeedface {
+                cpuType = rawCPU
+            } else if rawMagic == 0xcffaedfe || rawMagic == 0xcefaedfe {
+                cpuType = rawCPU.byteSwapped
+            } else {
                 return (arm: 0, intel: 0, full: fullSize)
-            }
-
-            let cpuType = cpuTypeData.withUnsafeBytes {
-                $0.load(as: UInt32.self).bigEndian
             }
             if cpuType == 0x100000C {
                 armSize = fullSize
@@ -433,22 +484,34 @@ public func getArchitectureSliceSizes(from executablePath: String) throws -> (ar
 
 
 
-// Get size of files (logical size - matches Finder)
+// Get size of files (logical size - matches Finder; never follows symlinks into external directories)
 public func totalSizeOnDisk(for paths: [URL]) -> Int64 {
     let fileManager = FileManager.default
     var totalFileSize: Int64 = 0
 
     for url in paths {
+        // Check symlink without dereferencing: moving a symlink to Trash moves only the link, never its target.
+        if let linkValues = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey]),
+           linkValues.isSymbolicLink == true {
+            if let size = linkValues.fileSize {
+                totalFileSize += Int64(size)
+            }
+            continue
+        }
+
         var isDirectory: ObjCBool = false
         if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) {
-            let keys: [URLResourceKey] = [.fileSizeKey]
+            let keys: [URLResourceKey] = [.fileSizeKey, .isSymbolicLinkKey]
             if isDirectory.boolValue {
 
                 //MARK: Directory Size
                 if let enumerator = fileManager.enumerator(at: url, includingPropertiesForKeys: keys, errorHandler: nil) {
                     for case let fileURL as URL in enumerator {
-                        do {
-                            if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                        if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey]) {
+                            if values.isSymbolicLink == true {
+                                enumerator.skipDescendants()
+                            }
+                            if let size = values.fileSize {
                                 totalFileSize += Int64(size)
                             }
                         }
@@ -456,10 +519,8 @@ public func totalSizeOnDisk(for paths: [URL]) -> Int64 {
                 }
             } else {
                 //MARK: File Size
-                do {
-                    if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
-                        totalFileSize += Int64(size)
-                    }
+                if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                    totalFileSize += Int64(size)
                 }
             }
         }

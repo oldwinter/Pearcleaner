@@ -470,7 +470,7 @@ class AppInfoFetcher {
     static let fileManager = FileManager.default
 
     public static func getAppInfo(atPath path: URL, wrapped: Bool = false, dates: (creation: Date?, contentChange: Date?, lastUsed: Date?, dateAdded: Date?)? = nil) -> AppInfo? {
-        if isDirectoryWrapped(path: path) {
+        if !wrapped && isDirectoryWrapped(path: path) {
             return handleWrappedDirectory(atPath: path, dates: dates)
         } else {
             return createAppInfoFromBundle(atPath: path, wrapped: wrapped, dates: dates)
@@ -479,19 +479,31 @@ class AppInfoFetcher {
 
     public static func isDirectoryWrapped(path: URL) -> Bool {
         let wrapperURL = path.appendingPathComponent("Wrapper")
-        return fileManager.fileExists(atPath: wrapperURL.path)
+        guard let values = try? wrapperURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              values.isSymbolicLink == false, values.isDirectory == true else {
+            return false
+        }
+        return true
     }
 
     private static func handleWrappedDirectory(atPath path: URL, dates: (creation: Date?, contentChange: Date?, lastUsed: Date?, dateAdded: Date?)? = nil) -> AppInfo? {
         let wrapperURL = path.appendingPathComponent("Wrapper")
+        guard isDirectoryWrapped(path: path) else { return nil }
         do {
-            let contents = try fileManager.contentsOfDirectory(at: wrapperURL, includingPropertiesForKeys: nil)
-            guard let firstAppFile = contents.first(where: { $0.pathExtension == "app" }) else {
-                printOS("No .app files found in the 'Wrapper' directory: \(wrapperURL)")
+            let contents = try fileManager.contentsOfDirectory(
+                at: wrapperURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+            )
+            guard let firstAppFile = contents.first(where: { item in
+                guard item.pathExtension.lowercased() == "app" else { return false }
+                let values = try? item.resourceValues(forKeys: [.isSymbolicLinkKey])
+                return values?.isSymbolicLink == false
+            }) else {
+                printOS("No non-symlink .app files found in the 'Wrapper' directory: \(wrapperURL)")
                 return nil
             }
             let fullPath = wrapperURL.appendingPathComponent(firstAppFile.lastPathComponent)
-            return getAppInfo(atPath: fullPath, wrapped: true, dates: dates)
+            return createAppInfoFromBundle(atPath: fullPath, wrapped: true, dates: dates)
         } catch {
             printOS("Error reading contents of 'Wrapper' directory: \(error.localizedDescription)\n\(wrapperURL)")
             return nil
@@ -596,6 +608,15 @@ class SteamAppInfoFetcher {
     
     /// Check if a failed app bundle is actually a Steam game launcher and find the real bundle
     static func checkForSteamGame(launcherPath: URL) -> AppInfo? {
+        // Require real Steam launcher evidence (Contents/MacOS/run.sh containing steam://run/<digits>)
+        // so an arbitrary broken .app cannot hijack an installed Steam game's files.
+        let runScript = launcherPath.appendingPathComponent("Contents/MacOS/run.sh")
+        guard let scriptContent = try? String(contentsOf: runScript, encoding: .utf8),
+              let runRange = scriptContent.range(of: "steam://run/"),
+              !scriptContent[runRange.upperBound...].prefix(while: \.isNumber).isEmpty else {
+            return nil
+        }
+
         // Extract the app name from the launcher path (e.g., "Helltaker" from "Helltaker.app")
         let appName = launcherPath.deletingPathExtension().lastPathComponent
         
@@ -648,8 +669,10 @@ class SteamAppInfoFetcher {
             return nil
         }
         
-        // Handle missing bundle identifier by providing a fallback
-        let bundleIdentifier = bundle.bundleIdentifier?.isEmpty == false ? bundle.bundleIdentifier! : "com.no.bundleid"
+        // Require a real bundle identifier; never synthesize a fake multi-component ID.
+        guard let bundleIdentifier = bundle.bundleIdentifier, !bundleIdentifier.isEmpty else {
+            return nil
+        }
         
         // Use the game folder name as the app name
         let appName = gameFolderName.capitalizingFirstLetter()

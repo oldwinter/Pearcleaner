@@ -101,9 +101,10 @@ struct HelperSettingsTab: View {
 
             })
 
-            PearGroupBox(header: {
-                Text("Helper Playground").foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText).font(.title2)
-            }, content: {
+            if showTestingUI {
+                PearGroupBox(header: {
+                    Text("Helper Playground").foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText).font(.title2)
+                }, content: {
                 VStack {
 
                     Picker("Example privileged commands", selection: $commandToRun) {
@@ -172,6 +173,7 @@ struct HelperSettingsTab: View {
             })
             .disabled(!helperToolManager.isHelperToolInstalled)
             .opacity(helperToolManager.isHelperToolInstalled ? 1 : 0.5)
+            }
 
 
         }

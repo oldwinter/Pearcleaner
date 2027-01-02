@@ -16,10 +16,46 @@ enum CodesignCheckError: Error {
 
 struct CodesignCheck {
 
+    static let expectedClientIdentifier = "com.alienator88.Pearcleaner"
+
     // MARK: - Compare Functions
 
+    /// Pure certificate/identifier check so unit tests can exercise the empty-cert
+    /// and identifier boundaries without requiring live signed Mach-O processes.
+    public static func signingIdentityMatches(
+        selfCerts: [Data],
+        clientCerts: [Data],
+        clientIdentifier: String?,
+        expectedIdentifier: String = expectedClientIdentifier
+    ) -> Bool {
+        guard !selfCerts.isEmpty, !clientCerts.isEmpty, selfCerts == clientCerts else {
+            return false
+        }
+        guard let clientIdentifier, clientIdentifier == expectedIdentifier else {
+            return false
+        }
+        return true
+    }
+
+    public static func codeSigningMatches(connection: NSXPCConnection) throws -> Bool {
+        guard let tokenValue = connection.value(forKey: "auditToken") as? NSValue else {
+            return false
+        }
+        var auditToken = audit_token_t()
+        tokenValue.getValue(&auditToken)
+        return try codeSigningMatches(auditToken: auditToken)
+    }
+
+    public static func codeSigningMatches(auditToken: audit_token_t) throws -> Bool {
+        var tokenCopy = auditToken
+        let tokenData = Data(bytes: &tokenCopy, count: MemoryLayout<audit_token_t>.size)
+        guard let clientCode = try secCode(forAuditToken: tokenData) else { return false }
+        return try validateClientCode(clientCode)
+    }
+
     public static func codeSigningMatches(pid: pid_t) throws -> Bool {
-        return try self.codeSigningCertificatesForSelf() == self.codeSigningCertificates(forPID: pid)
+        guard let clientCode = try secCode(forPID: pid) else { return false }
+        return try validateClientCode(clientCode)
     }
 
     // MARK: - Public Functions
@@ -41,6 +77,28 @@ struct CodesignCheck {
 
     // MARK: - Private Functions
 
+    private static func validateClientCode(_ clientCode: SecCode) throws -> Bool {
+        // Validate live dynamic process integrity first (prevents modified/injected processes).
+        try executeSecFunction { SecCodeCheckValidity(clientCode, SecCSFlags(rawValue: 0), nil) }
+
+        guard let clientStatic = try secStaticCode(forSecCode: clientCode),
+              let selfStatic = try secStaticCodeSelf(),
+              let clientInfo = try secCodeInfo(forStaticCode: clientStatic),
+              let selfInfo = try secCodeInfo(forStaticCode: selfStatic) else {
+            return false
+        }
+
+        let selfCerts = (selfInfo[kSecCodeInfoCertificates as String] as? [SecCertificate] ?? []).map { SecCertificateCopyData($0) as Data }
+        let clientCerts = (clientInfo[kSecCodeInfoCertificates as String] as? [SecCertificate] ?? []).map { SecCertificateCopyData($0) as Data }
+        let clientIdentifier = clientInfo[kSecCodeInfoIdentifier as String] as? String
+
+        return signingIdentityMatches(
+            selfCerts: selfCerts,
+            clientCerts: clientCerts,
+            clientIdentifier: clientIdentifier
+        )
+    }
+
     private static func executeSecFunction(_ secFunction: () -> (OSStatus) ) throws {
         let osStatus = secFunction()
         guard osStatus == errSecSuccess else {
@@ -57,12 +115,28 @@ struct CodesignCheck {
         return try secStaticCode(forSecCode: secCode)
     }
 
-    private static func secStaticCode(forPID pid: pid_t) throws -> SecStaticCode? {
+    private static func secCode(forAuditToken auditToken: Data) throws -> SecCode? {
+        var secCodeAudit: SecCode?
+        try executeSecFunction {
+            SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: auditToken] as CFDictionary, [], &secCodeAudit)
+        }
+        guard let secCode = secCodeAudit else {
+            throw CodesignCheckError.message("SecCode returned empty from SecCodeCopyGuestWithAttributes(audit)")
+        }
+        return secCode
+    }
+
+    private static func secCode(forPID pid: pid_t) throws -> SecCode? {
         var secCodePID: SecCode?
         try executeSecFunction { SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &secCodePID) }
         guard let secCode = secCodePID else {
-            throw CodesignCheckError.message("SecCode returned empty from SecCodeCopyGuestWithAttributes")
+            throw CodesignCheckError.message("SecCode returned empty from SecCodeCopyGuestWithAttributes(pid)")
         }
+        return secCode
+    }
+
+    private static func secStaticCode(forPID pid: pid_t) throws -> SecStaticCode? {
+        guard let secCode = try secCode(forPID: pid) else { return nil }
         return try secStaticCode(forSecCode: secCode)
     }
 
@@ -85,7 +159,7 @@ struct CodesignCheck {
     }
 
     private static func isValid(secStaticCode: SecStaticCode) throws {
-        try executeSecFunction { SecStaticCodeCheckValidity(secStaticCode, SecCSFlags(rawValue: kSecCSDoNotValidateResources | kSecCSCheckNestedCode), nil) }
+        try executeSecFunction { SecStaticCodeCheckValidity(secStaticCode, SecCSFlags(rawValue: kSecCSCheckNestedCode), nil) }
     }
 
     private static func secCodeInfo(forStaticCode secStaticCode: SecStaticCode) throws -> [String: Any]? {

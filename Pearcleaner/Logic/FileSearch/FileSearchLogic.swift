@@ -24,7 +24,7 @@ class FileSearchEngine {
     private var excludeSystemFolders = true
     private var searchRootPath = ""
 
-    // Common system folder names to exclude (relative to macOS root)
+    // Common system folder names to exclude (relative to macOS root / volume root)
     private let systemFoldersToExclude = [
         "System",
         "private",
@@ -33,7 +33,10 @@ class FileSearchEngine {
         "sbin",
         "cores",
         "dev",
-        "etc"
+        "etc",
+        "var",
+        "tmp",
+        "Volumes"
     ]
 
     func stop() {
@@ -51,19 +54,22 @@ class FileSearchEngine {
         onBatchFound: @escaping ([FileSearchResult]) -> Void,
         completion: @escaping () -> Void
     ) {
+        self.shouldStop = false
         self.caseSensitive = caseSensitive
         self.searchType = searchType
         self.excludeSystemFolders = excludeSystemFolders
-        self.searchRootPath = rootPath
+        self.searchRootPath = URL(fileURLWithPath: rootPath).standardizedFileURL.path
         Task(priority: .high) {
             await performSearch(
-                rootPath: rootPath,
+                rootPath: self.searchRootPath,
                 filters: filters,
                 includeSubfolders: includeSubfolders,
                 includeHiddenFiles: includeHiddenFiles,
                 onBatchFound: onBatchFound
             )
-            completion()
+            await MainActor.run {
+                completion()
+            }
         }
     }
 
@@ -79,22 +85,26 @@ class FileSearchEngine {
         onBatchFound: @escaping ([FileSearchResult]) -> Void,
         completion: @escaping () -> Void
     ) {
+        self.shouldStop = false
         self.caseSensitive = caseSensitive
         self.searchType = searchType
         self.excludeSystemFolders = excludeSystemFolders
         Task(priority: .high) {
             for rootPath in rootPaths {
                 if shouldStop { break }
-                self.searchRootPath = rootPath
+                let normalizedRoot = URL(fileURLWithPath: rootPath).standardizedFileURL.path
+                self.searchRootPath = normalizedRoot
                 await performSearch(
-                    rootPath: rootPath,
+                    rootPath: normalizedRoot,
                     filters: filters,
                     includeSubfolders: includeSubfolders,
                     includeHiddenFiles: includeHiddenFiles,
                     onBatchFound: onBatchFound
                 )
             }
-            completion()
+            await MainActor.run {
+                completion()
+            }
         }
     }
 
@@ -128,14 +138,23 @@ class FileSearchEngine {
 
                 if shouldStop { return }
 
-                // Then search other top-level directories
+                // Then search other top-level directories (honoring includeHiddenFiles and skipping symlinks to system folders)
                 do {
-                    let topLevelContents = try fileManager.contentsOfDirectory(at: URL(fileURLWithPath: rootPath), includingPropertiesForKeys: [], options: [])
+                    let topLevelContents = try fileManager.contentsOfDirectory(
+                        at: URL(fileURLWithPath: rootPath),
+                        includingPropertiesForKeys: [.isSymbolicLinkKey],
+                        options: includeHiddenFiles ? [] : [.skipsHiddenFiles]
+                    )
                     for topLevelURL in topLevelContents {
                         if shouldStop { break }
 
                         // Skip Users since we already searched it
                         if topLevelURL.lastPathComponent == "Users" { continue }
+
+                        // Skip symlinks at root (e.g. /var -> /private/var, /tmp -> /private/tmp)
+                        if (try? topLevelURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                            continue
+                        }
 
                         // Skip system folders if enabled
                         if excludeSystemFolders && shouldExcludeSystemPath(topLevelURL.path) { continue }
@@ -181,8 +200,8 @@ class FileSearchEngine {
             }
         }
 
-        // Flush remaining items
-        if !batch.isEmpty {
+        // Flush remaining items only if not stopped
+        if !shouldStop && !batch.isEmpty {
             await flushBatch(&batch, onBatchFound: onBatchFound)
         }
     }
@@ -206,8 +225,9 @@ class FileSearchEngine {
 
         // Drive the enumerator manually to avoid Sequence.makeIterator in async context (Swift 6)
         while !shouldStop, let fileURL = enumerator.nextObject() as? URL {
-            // Skip system folders if enabled
+            // Skip system folders if enabled and prune their subtrees immediately
             if excludeSystemFolders && shouldExcludeSystemPath(fileURL.path) {
+                enumerator.skipDescendants()
                 continue
             }
 
@@ -229,8 +249,10 @@ class FileSearchEngine {
     ) async {
         let batchCopy = batch
         batch.removeAll()
+        guard !shouldStop else { return }
 
         await MainActor.run {
+            guard !self.shouldStop else { return }
             onBatchFound(batchCopy)
         }
     }
@@ -471,15 +493,15 @@ class FileSearchEngine {
     }
 
     private func getFinderComment(for url: URL) -> String {
-        // Finder comments are stored in the kMDItemFinderComment extended attribute
+        // Finder comments are stored in the kMDItemFinderComment extended attribute (do not follow symlinks)
         guard let data = url.withUnsafeFileSystemRepresentation({ path -> Data? in
             guard let path = path else { return nil }
             let attrName = "com.apple.metadata:kMDItemFinderComment"
-            let length = getxattr(path, attrName, nil, 0, 0, 0)
+            let length = getxattr(path, attrName, nil, 0, 0, XATTR_NOFOLLOW)
             guard length > 0 else { return nil }
             var data = Data(count: length)
             let result = data.withUnsafeMutableBytes { buffer in
-                getxattr(path, attrName, buffer.baseAddress, length, 0, 0)
+                getxattr(path, attrName, buffer.baseAddress, length, 0, XATTR_NOFOLLOW)
             }
             return result > 0 ? data : nil
         }) else {
@@ -495,24 +517,33 @@ class FileSearchEngine {
     }
 
     private func shouldExcludeSystemPath(_ path: String) -> Bool {
-        // If we're searching a macOS root structure, check if this path is a system folder
-        // For example: /Volumes/Macintosh HD 2/System or /System
+        let normalizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        let normalizedRoot = URL(fileURLWithPath: searchRootPath).standardizedFileURL.path
 
-        // Get the path relative to the search root
-        let relativePath: String
-        if path.hasPrefix(searchRootPath) {
-            relativePath = String(path.dropFirst(searchRootPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        } else {
-            relativePath = path
+        // Check absolute macOS system roots first (handles direct /System, /private/var, /var, /tmp searches).
+        let absoluteComponents = normalizedPath.split(separator: "/").map(String.init)
+        if let top = absoluteComponents.first, systemFoldersToExclude.contains(top) {
+            return true
         }
 
-        // Get the first path component
-        let components = relativePath.components(separatedBy: "/")
-        guard let firstComponent = components.first, !firstComponent.isEmpty else {
+        // For mounted secondary macOS volumes (e.g. /Volumes/MacHD2/System), check component relative to the macOS root.
+        guard isMacOSRootStructure(normalizedRoot) else {
             return false
         }
 
-        // Check if the first component matches any system folder
+        let rootPrefix = normalizedRoot == "/" ? "/" : normalizedRoot + "/"
+        let relativePath: String
+        if normalizedPath.hasPrefix(rootPrefix) {
+            relativePath = String(normalizedPath.dropFirst(rootPrefix.count))
+        } else {
+            relativePath = normalizedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+
+        let components = relativePath.split(separator: "/").map(String.init)
+        guard let firstComponent = components.first else {
+            return false
+        }
+
         return systemFoldersToExclude.contains(firstComponent)
     }
 

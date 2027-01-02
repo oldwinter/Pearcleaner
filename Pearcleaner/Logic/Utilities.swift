@@ -38,21 +38,17 @@ func checkCLISymlink() -> Bool {
     let filePath = "/usr/local/bin/pear"
     let fileManager = FileManager.default
 
-    guard fileManager.fileExists(atPath: filePath) else { return false }
-
-    do {
-        let destination = try fileManager.destinationOfSymbolicLink(atPath: filePath)
-        return destination == Bundle.main.executablePath
-    } catch {
+    guard let destination = try? fileManager.destinationOfSymbolicLink(atPath: filePath) else {
         return false
     }
+    return destination == Bundle.main.executablePath
 }
 
 // Fix legacy pearcleaner symlink if it exists
 func fixLegacySymlink() {
     let legacyPath = "/usr/local/bin/pearcleaner"
     let fileManager = FileManager.default
-    if fileManager.fileExists(atPath: legacyPath) {
+    if fileManager.fileExists(atPath: legacyPath) || (try? fileManager.destinationOfSymbolicLink(atPath: legacyPath)) != nil {
         manageSymlink(install: false, symlinkName: "pearcleaner")
         manageSymlink(install: true, symlinkName: "pear")
     }
@@ -66,43 +62,51 @@ func manageSymlink(install: Bool, symlinkName: String = "pear") {
         printOS("Error: Unable to get the executable path.")
         return
     }
-
-    let symlinkPath = "/usr/local/bin/\(symlinkName)"
-    let symlinkExists = FileManager.default.fileExists(atPath: symlinkPath)
+    let safeName = DeletionSafety.sanitizeBundleFolderName(symlinkName)
+    let symlinkPath = "/usr/local/bin/\(safeName)"
+    let symlinkExists = DeletionSafety.entryExists(atPath: symlinkPath)
     let binPathExists = directoryExists(at: "/usr/local/bin")
 
     if install && symlinkExists {
-        printOS("Symlink already exists at \(symlinkPath). No action needed.")
-        return
+        if checkCLISymlink() {
+            printOS("Symlink already exists at \(symlinkPath). No action needed.")
+            return
+        }
     }
 
     if !install && !symlinkExists {
         printOS("Symlink does not exist at \(symlinkPath). No action needed.")
+        updateOnMain {
+            isCLISymlinked = checkCLISymlink()
+        }
         return
     }
 
-    // Prepare privileged commands
+    // Prepare privileged commands with POSIX single-quote escaping
     var command = ""
 
     if install {
-        // Create the /usr/local/bin directory if it doesn't exist, then create symlink
+        // Create the /usr/local/bin directory if it doesn't exist, then create/replace symlink
         if !binPathExists {
-            command += "mkdir -p /usr/local/bin && "
+            command += "/bin/mkdir -p -- /usr/local/bin && "
         }
-        command += "ln -s '\(appPath)' '\(symlinkPath)'"
+        command += "/bin/ln -sfn -- \(DeletionSafety.shellQuote(appPath)) \(DeletionSafety.shellQuote(symlinkPath))"
     } else {
         // Remove the symlink using FileManagerUndo for safe trash deletion
         let _ = FileManagerUndo.shared.deleteFiles(at: [URL(fileURLWithPath: symlinkPath)], bundleName: "CLI-Symlink")
+        updateOnMain {
+            isCLISymlinked = checkCLISymlink()
+        }
         return
     }
 
     // Perform privileged commands using unified wrapper (only for creating symlink)
     Task {
-        let result = try! await runSUCommand(
+        let result = (try? await runSUCommand(
             command,
             errorContext: "Failed to create CLI symlink",
             throwOnFailure: false
-        )
+        )) ?? (false, "Failed to invoke privileged command")
 
         if !result.0 {
             printOS("Symlink creation failed: \(result.1)")
@@ -145,13 +149,37 @@ func openTrash() {
     }
 }
 
-// Check if restricted app
+// Check if restricted app (case-insensitive, symlink-aware)
 func isRestricted(atPath path: URL) -> Bool {
-    if path.path.contains("/Applications/Safari") || path.path.contains(Bundle.main.name) || path.path.contains("/Applications/Utilities") {
-        return true
-    } else {
-        return false
+    let candidates: [String] = [
+        path.standardizedFileURL.path,
+        path.resolvingSymlinksInPath().standardizedFileURL.path,
+        DeletionSafety.canonicalPathPreservingFinalSymlink(path.path) ?? path.standardizedFileURL.path
+    ].map { $0.lowercased() }
+
+    let selfBundlePath = Bundle.main.bundlePath.lowercased()
+    let selfName = Bundle.main.name.lowercased()
+
+    for candidate in candidates {
+        if candidate == "/applications/safari.app" ||
+            candidate.hasPrefix("/applications/safari.app/") ||
+            candidate == "/system/applications/safari.app" ||
+            candidate.hasPrefix("/system/applications/safari.app/") ||
+            candidate == "/applications/utilities" ||
+            candidate.hasPrefix("/applications/utilities/") ||
+            candidate.hasPrefix("/system/applications/") ||
+            candidate.hasPrefix("/system/library/") {
+            return true
+        }
+        if !selfBundlePath.isEmpty && selfBundlePath.hasSuffix(".app") &&
+            (candidate == selfBundlePath || candidate.hasPrefix(selfBundlePath + "/")) {
+            return true
+        }
+        if !selfName.isEmpty && candidate.hasSuffix("/\(selfName).app") {
+            return true
+        }
     }
+    return false
 }
 
 
