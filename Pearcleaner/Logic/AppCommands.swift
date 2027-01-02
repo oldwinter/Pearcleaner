@@ -10,7 +10,7 @@ import AlinFoundation
 
 struct AppCommands: Commands {
 
-    let appState: AppState
+    @ObservedObject var appState: AppState
     let locations: Locations
     let fsm: FolderSettingsManager
     let updater: Updater
@@ -18,6 +18,7 @@ struct AppCommands: Commands {
     @AppStorage("settings.general.selectedTab") private var selectedTab: CurrentTabView = .general
     @State private var windowController = WindowManager()
     @ObservedObject private var debugLogger = UpdaterDebugLogger.shared
+    @ObservedObject private var historyManager = UndoHistoryManager.shared
 
     init(appState: AppState, locations: Locations, fsm: FolderSettingsManager, updater: Updater) {
         self.appState = appState
@@ -76,30 +77,31 @@ struct AppCommands: Commands {
 
             Button
             {
+                guard appState.canSwitchAppOrPage else { return }
                 let result = undoTrash()
                 if result {
                     if appState.currentPage == .plugins {
-                        // For plugins view, post notification to refresh
                         NotificationCenter.default.post(name: NSNotification.Name("PluginsViewShouldRefresh"), object: nil)
                     } else if appState.currentPage == .fileSearch {
-                        // For file search view, post notification to undo (has unique cache logic)
                         NotificationCenter.default.post(name: NSNotification.Name("FileSearchViewShouldUndo"), object: nil)
                     } else if appState.currentPage == .orphans {
-                        // For orphans view, post notification to refresh
                         NotificationCenter.default.post(name: NSNotification.Name("ZombieViewShouldRefresh"), object: nil)
                     } else if appState.currentPage == .packages {
-                        // For packages view, post notification to refresh
                         NotificationCenter.default.post(name: NSNotification.Name("PackagesViewShouldRefresh"), object: nil)
                     } else if appState.currentPage == .development {
-                        // For development view, post notification to refresh
                         NotificationCenter.default.post(name: NSNotification.Name("DevelopmentViewShouldRefresh"), object: nil)
-                    } else {
+                    } else if appState.currentPage == .applications {
+                        let targetApp = appState.appInfo
+                        let shouldRefreshFiles = appState.currentView == .files && !targetApp.isEmpty
                         loadApps(folderPaths: fsm.folderPaths)
-                        // After reload, if we're viewing files, refresh the file view
-                        if appState.currentView == .files {
+                        if shouldRefreshFiles {
                             Task { @MainActor in
                                 try? await Task.sleep(nanoseconds: 500_000_000)
-                                showAppInFiles(appInfo: appState.appInfo, appState: appState, locations: locations)
+                                guard appState.currentPage == .applications,
+                                      appState.currentView == .files,
+                                      appState.appInfo.path == targetApp.path,
+                                      !targetApp.isEmpty else { return }
+                                showAppInFiles(appInfo: targetApp, appState: appState, locations: locations)
                             }
                         }
                     }
@@ -109,7 +111,7 @@ struct AppCommands: Commands {
                 Label("Undo Removal", systemImage: "clear")
             }
             .keyboardShortcut("z", modifiers: .command)
-            .disabled(!FileManagerUndo.shared.undoManager.canUndo)
+            .disabled(!FileManagerUndo.shared.undoManager.canUndo || !appState.canSwitchAppOrPage)
 
             Divider()
 
@@ -119,7 +121,7 @@ struct AppCommands: Commands {
                 Label("Delete History", systemImage: "clock.arrow.circlepath")
             }
             .keyboardShortcut("y", modifiers: [.command, .shift])
-            .disabled(UndoHistoryManager.shared.history.isEmpty)
+            .disabled(historyManager.history.isEmpty || !appState.canSwitchAppOrPage)
 
         }
 
@@ -130,6 +132,7 @@ struct AppCommands: Commands {
             Menu {
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
                     appState.currentPage = .applications
 
                 } label: {
@@ -139,6 +142,8 @@ struct AppCommands: Commands {
 
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
+                    appState.selectedItems = []
                     appState.currentPage = .development
 
                 } label: {
@@ -148,6 +153,8 @@ struct AppCommands: Commands {
 
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
+                    appState.selectedItems = []
                     appState.currentPage = .fileSearch
 
                 } label: {
@@ -157,6 +164,8 @@ struct AppCommands: Commands {
 
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
+                    appState.selectedItems = []
                     appState.currentPage = .homebrew
 
                 } label: {
@@ -166,6 +175,8 @@ struct AppCommands: Commands {
 
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
+                    appState.selectedItems = []
                     appState.currentPage = .lipo
 
                 } label: {
@@ -175,6 +186,8 @@ struct AppCommands: Commands {
 
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
+                    appState.selectedItems = []
                     appState.currentPage = .orphans
 
                 } label: {
@@ -184,6 +197,8 @@ struct AppCommands: Commands {
 
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
+                    appState.selectedItems = []
                     appState.currentPage = .packages
 
                 } label: {
@@ -193,6 +208,8 @@ struct AppCommands: Commands {
 
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
+                    appState.selectedItems = []
                     appState.currentPage = .plugins
 
                 } label: {
@@ -202,6 +219,8 @@ struct AppCommands: Commands {
 
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
+                    appState.selectedItems = []
                     appState.currentPage = .services
 
                 } label: {
@@ -211,6 +230,8 @@ struct AppCommands: Commands {
 
                 Button
                 {
+                    guard appState.canSwitchAppOrPage else { return }
+                    appState.selectedItems = []
                     appState.currentPage = .updater
 
                 } label: {
@@ -221,6 +242,7 @@ struct AppCommands: Commands {
             } label: {
                 Label("Navigate To", systemImage: "location.north.fill")
             }
+            .disabled(!appState.canSwitchAppOrPage)
 
         }
 
@@ -229,10 +251,11 @@ struct AppCommands: Commands {
         CommandMenu(Text("Tools", comment: "Tools Menu")) {
 
             Button {
+                guard appState.canSwitchAppOrPage else { return }
                 Task { @MainActor in
                     switch appState.currentPage {
                     case .applications:
-                        if appState.currentView == .files {
+                        if appState.currentView == .files && !appState.appInfo.isEmpty {
                             // User is viewing an app's files - refresh the files list
                             let currentAppInfo = appState.appInfo
                             updateOnMain {
@@ -273,39 +296,40 @@ struct AppCommands: Commands {
                 Label("Refresh", systemImage: "arrow.counterclockwise.circle")
             }
             .keyboardShortcut("r", modifiers: .command)
+            .disabled(!appState.canSwitchAppOrPage)
 
             Button
             {
-                if !appState.selectedItems.isEmpty {
+                if appState.currentPage == .applications && appState.currentView == .files && !appState.selectedItems.isEmpty {
                     createTarArchive(appState: appState)
                 }
             } label: {
                 Label("Bundle Files...", systemImage: "archivebox")
             }
             .keyboardShortcut("b", modifiers: .command)
-            .disabled(appState.selectedItems.isEmpty)
+            .disabled(appState.currentPage != .applications || appState.currentView != .files || appState.selectedItems.isEmpty)
 
             Button
             {
-                if !appState.appInfo.bundleIdentifier.isEmpty {
+                if appState.currentPage == .applications && appState.currentView == .files && !appState.appInfo.bundleIdentifier.isEmpty {
                     saveURLsToFile(appState: appState)
                 }
             } label: {
                 Label("Export File Paths...", systemImage: "square.and.arrow.up")
             }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(appState.selectedItems.isEmpty)
+            .disabled(appState.currentPage != .applications || appState.currentView != .files || appState.selectedItems.isEmpty)
 
             Button
             {
-                if !appState.appInfo.bundleIdentifier.isEmpty {
+                if appState.currentPage == .applications && appState.currentView == .files && !appState.appInfo.bundleIdentifier.isEmpty {
                     saveURLsToFile(appState: appState, copy: true)
                 }
             } label: {
                 Label("Copy File Paths", systemImage: "square.and.arrow.up")
             }
             .keyboardShortcut("c", modifiers: [.command, .option])
-            .disabled(appState.selectedItems.isEmpty)
+            .disabled(appState.currentPage != .applications || appState.currentView != .files || appState.selectedItems.isEmpty)
 
         }
 

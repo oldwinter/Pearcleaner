@@ -200,12 +200,17 @@ struct MainWindow: View {
                 Menu {
                     ForEach(CurrentPage.availablePages, id: \.self) { page in
                         Button {
+                            guard appState.canSwitchAppOrPage else { return }
                             // Animate only the page content transition
                             withAnimation(.easeInOut(duration: animationEnabled ? 0.3 : 0)) {
-                                // Reset appInfo when changing pages
+                                // Reset appInfo and selections when switching pages
                                 if page == .applications {
+                                    _ = appState.resetAppUninstallState()
                                     appState.appInfo = .empty
+                                    appState.selectedItems = []
                                     appState.currentView = .empty
+                                } else {
+                                    appState.selectedItems = []
                                 }
                             }
 

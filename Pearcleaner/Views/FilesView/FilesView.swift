@@ -49,7 +49,7 @@ struct FilesView: View {
         let displaySizeTotal = formatByte(size: appState.appInfo.totalSize).human
 
         VStack(alignment: .center) {
-            if appState.showProgress {
+            if appState.isScanningAppFiles {
                 VStack {
                     Spacer()
 
@@ -127,13 +127,6 @@ struct FilesView: View {
                 infoSidebar = true
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("FileSearchViewShouldRefresh"))) { _ in
-            // Refresh current app's files
-            if !appState.appInfo.bundleIdentifier.isEmpty {
-                let currentAppInfo = appState.appInfo
-                showAppInFiles(appInfo: currentAppInfo, appState: appState, locations: locations)
-            }
-        }
         .toolbarBackground(.hidden, for: .windowToolbar)
         .toolbar {
 
@@ -178,6 +171,7 @@ struct FilesView: View {
 
 
                 Button {
+                    guard appState.canSwitchAppOrPage else { return }
                     GlobalConsoleManager.shared.appendOutput("Refreshing files for \(appState.appInfo.appName)...\n", source: CurrentPage.applications.title)
                     let currentAppInfo = appState.appInfo
                     updateOnMain {
@@ -192,6 +186,7 @@ struct FilesView: View {
                 } label: {
                     Label("Refresh", systemImage: "arrow.counterclockwise")
                 }
+                .disabled(!appState.canSwitchAppOrPage)
 
                 Button {
                     if GlobalConsoleManager.shared.showConsole {
@@ -211,53 +206,67 @@ struct FilesView: View {
 
     // Function to handle the uninstall action
     private func handleUninstallAction() {
+        // Snapshot immutable values before presenting confirmation or suspending across await points.
+        let targetApp = appState.appInfo
+        let selectedItemsArray = Array(appState.selectedItems)
+        let allFileCount = targetApp.fileSize.keys.count
+        guard !selectedItemsArray.isEmpty,
+              !targetApp.path.path.isEmpty,
+              !appState.isDeletingAppFiles,
+              !appState.isBrewCleanupInProgress else {
+            return
+        }
+
+        let confirmMessage = String(
+            localized: "Are you sure you want to remove \(selectedItemsArray.count) selected item(s) for \(targetApp.appName)?"
+        )
         showCustomAlert(
             enabled: confirmAlert, title: String(localized: "Warning"),
-            message: String(localized: "Are you sure you want to remove these files?"),
+            message: confirmMessage,
             style: .warning,
             onOk: {
-                Task {
-                    GlobalConsoleManager.shared.appendOutput("Starting deletion for \(appState.appInfo.appName)...\n", source: CurrentPage.applications.title)
-                    let selectedItemsArray = Array(appState.selectedItems)
+                Task { @MainActor in
+                    guard appState.beginAppDelete(for: targetApp.path) else {
+                        return
+                    }
+                    GlobalConsoleManager.shared.appendOutput("Starting deletion for \(targetApp.appName)...\n", source: CurrentPage.applications.title)
                     var appWasRemoved = false
 
                     // Stop Sentinel FileWatcher momentarily to ignore .app bundle being sent to Trash
                     sendStopNotificationFW()
 
                     // Kill the app before proceeding
-                    await killApp(appId: appState.appInfo.bundleIdentifier)
+                    await killApp(appId: targetApp.bundleIdentifier)
 
-                    // Trash the files
-                    let _ = moveFilesToTrash(appState: appState, at: selectedItemsArray)
+                    // Trash the files off MainActor so semaphore wait never stalls UI
+                    let deleted = await Task.detached(priority: .userInitiated) {
+                        moveFilesToTrash(appState: appState, at: selectedItemsArray)
+                    }.value
 
-                    // Always cleanup UI, regardless of whether files physically existed
-                    updateOnMain {
-                        // Remove selected items from app's file list
+                    let selectedSet = Set(selectedItemsArray)
+                    // Cleanup UI only if still viewing the same app
+                    if appState.appInfo.path == targetApp.path {
                         appState.appInfo.fileSize = appState.appInfo.fileSize.filter {
-                            !selectedItemsArray.contains($0.key)
+                            !selectedSet.contains($0.key)
                         }
                         appState.appInfo.fileIcon = appState.appInfo.fileIcon.filter {
-                            !selectedItemsArray.contains($0.key)
+                            !selectedSet.contains($0.key)
                         }
-                        appState.selectedItems.removeAll()
+                        appState.selectedItems.subtract(selectedSet)
                         updateSortedFiles()
                     }
 
-                    // Determine if it's a full delete
-                    let appPath = appState.appInfo.path.absoluteString
+                    // Determine if it's a full delete using the snapshotted targetApp
+                    let appPath = targetApp.path.absoluteString
                     let appRemoved = selectedItemsArray.contains(where: {
                         $0.absoluteString == appPath
                     })
 
-                    // For wrapped apps, also check if the container is being deleted
                     let containerRemoved: Bool = {
-                        if appState.appInfo.wrapped {
-                            // Get container path by going up two levels from inner app
-                            // e.g., Container.app/Wrapper/ActualApp.app -> Container.app
-                            let containerPath = appState.appInfo.path
-                                .deletingLastPathComponent()  // Remove ActualApp.app -> Container.app/Wrapper
-                                .deletingLastPathComponent()  // Remove Wrapper -> Container.app
-
+                        if targetApp.wrapped {
+                            let containerPath = targetApp.path
+                                .deletingLastPathComponent()
+                                .deletingLastPathComponent()
                             return selectedItemsArray.contains(where: {
                                 $0.absoluteString == containerPath.absoluteString
                             })
@@ -265,152 +274,144 @@ struct FilesView: View {
                         return false
                     }()
 
-                    let mainAppRemoved = !appState.appInfo.wrapped && appRemoved
-                    let wrappedAppRemoved = appState.appInfo.wrapped && (appRemoved || containerRemoved)
+                    let mainAppRemoved = !targetApp.wrapped && appRemoved
+                    let wrappedAppRemoved = targetApp.wrapped && (appRemoved || containerRemoved)
+                    let isInTrash = targetApp.path.path.contains(".Trash")
+                    let allRemainingSelected = allFileCount > 0 && selectedSet.count >= allFileCount
 
-                    let isInTrash = appState.appInfo.path.path.contains(".Trash")
-
-                    var deleteType: DeleteType
-
-                    if mainAppRemoved || wrappedAppRemoved || isInTrash {
-                        deleteType = .fullDelete
-                    } else {
-                        deleteType = .semiDelete
-                    }
+                    let deleteType: DeleteType = (mainAppRemoved || wrappedAppRemoved || (isInTrash && allRemainingSelected))
+                        ? .fullDelete
+                        : .semiDelete
 
                     switch deleteType {
                     case .fullDelete:
-                        // The main app bundle is deleted or is already in Trash (Sentinel delete)
                         appWasRemoved = true
-                        // Remove the app from the app list
-                        await removeApp(appState: appState, withPath: appState.appInfo.path)
-                        GlobalConsoleManager.shared.appendOutput("✓ Completed full deletion for \(appState.appInfo.appName)\n", source: CurrentPage.applications.title)
+                        await removeApp(appState: appState, withPath: targetApp.path)
+                        GlobalConsoleManager.shared.appendOutput(
+                            deleted ? "✓ Completed full deletion for \(targetApp.appName)\n"
+                                    : "⚠️ Deletion finished with errors for \(targetApp.appName)\n",
+                            source: CurrentPage.applications.title
+                        )
 
                     case .semiDelete:
-                        // Some files deleted but main app bundle remains
-                        // App remains in the list; removes only deleted items
-                        GlobalConsoleManager.shared.appendOutput("✓ Completed partial deletion for \(appState.appInfo.appName)\n", source: CurrentPage.applications.title)
-                        break
+                        GlobalConsoleManager.shared.appendOutput("✓ Completed partial deletion for \(targetApp.appName)\n", source: CurrentPage.applications.title)
                     }
 
-                    // Process the next app if in external mode
-                    processNextExternalApp(
-                        appWasRemoved: appWasRemoved, isInTrash: isInTrash)
+                    // Await optional Homebrew cleanup BEFORE re-enabling Sentinel FileWatcher
+                    await processNextExternalApp(
+                        targetApp: targetApp,
+                        appWasRemoved: appWasRemoved,
+                        isInTrash: isInTrash && allRemainingSelected
+                    )
 
-                    // Send Sentinel FileWatcher start notification
+                    // Re-enable Sentinel FileWatcher only after all deletions and brew cleanup finish
                     sendStartNotificationFW()
                 }
             })
     }
 
-    // Helper function to process the next external app
-    private func processNextExternalApp(appWasRemoved: Bool, isInTrash: Bool) {
-        // Store the current app path before any removal
-        let currentAppPath = appState.appInfo.path
+    // Helper function to process Homebrew cleanup and queued external apps
+    @MainActor
+    private func processNextExternalApp(targetApp: AppInfo, appWasRemoved: Bool, isInTrash: Bool) async {
+        let currentAppPath = targetApp.path
 
-        // Check if the current app requires brew cleanup (Is brew cleanup enabled, was main app bundle removed or was main bundle in Trash)
-        if brew && (appWasRemoved || isInTrash), let caskName = appState.appInfo.cask {
-            // Set flag to show progress indicator
-            updateOnMain {
-                appState.isBrewCleanupInProgress = true
+        // Check if the current app requires brew cleanup
+        if brew && (appWasRemoved || isInTrash), let caskName = targetApp.cask,
+           appState.beginBrewCleanup(for: currentAppPath) {
+            do {
+                try await HomebrewUninstaller.shared.uninstallPackage(
+                    name: caskName,
+                    cask: true,
+                    zap: true
+                )
+            } catch {
+                printOS("Homebrew cleanup failed for \(caskName): \(error.localizedDescription)")
             }
 
-            // Run Homebrew cleanup and WAIT for it to complete
-            Task {
-                do {
-                    try await HomebrewUninstaller.shared.uninstallPackage(
-                        name: caskName,
-                        cask: true,
-                        zap: true
-                    )
-                } catch {
-                    printOS("Homebrew cleanup failed for \(caskName): \(error.localizedDescription)")
-                }
-
-                // Remove the CURRENT app from the queue (not necessarily the first)
-                await MainActor.run {
-                    if let index = appState.externalPaths.firstIndex(of: currentAppPath) {
-                        appState.externalPaths.remove(at: index)
-                    }
-                }
-
-                // Process remaining apps (transitions UI state)
-                await processRemainingApps(appWasRemoved: appWasRemoved)
-
-                // Clear progress flag AFTER UI has transitioned
-                await MainActor.run {
-                    appState.isBrewCleanupInProgress = false
-                }
+            if appWasRemoved, let index = appState.externalPaths.firstIndex(of: currentAppPath) {
+                appState.externalPaths.remove(at: index)
             }
+
+            appState.finishBrewCleanup(for: currentAppPath)
+            await processRemainingApps(appWasRemoved: appWasRemoved, targetAppPath: currentAppPath)
             return
         }
 
-        // Remove the CURRENT app from the queue (not necessarily the first)
-        if let index = appState.externalPaths.firstIndex(of: currentAppPath) {
+        // Only advance out of externalPaths when the app itself was fully removed.
+        if appWasRemoved, let index = appState.externalPaths.firstIndex(of: currentAppPath) {
             appState.externalPaths.remove(at: index)
         }
 
-        // Continue processing remaining apps
-        Task {
-            await processRemainingApps(appWasRemoved: appWasRemoved)
-        }
+        let hasRemainingFiles = appState.appInfo.path == currentAppPath && !appState.appInfo.fileSize.isEmpty
+        appState.finishAppDelete(remainingFiles: !appWasRemoved && hasRemainingFiles, appPath: currentAppPath)
+        await processRemainingApps(appWasRemoved: appWasRemoved, targetAppPath: currentAppPath)
     }
 
     // Helper function to process remaining apps after current app is done
-    private func processRemainingApps(appWasRemoved: Bool) async {
-        // Check if there are more paths to process
-        if !appState.externalPaths.isEmpty {
-            // Get the next path
-            if let nextPath = appState.externalPaths.first {
-                // Load the next app's info
-                if let nextApp = AppInfoFetcher.getAppInfo(atPath: nextPath) {
-                    updateOnMain {
-                        appState.appInfo = nextApp
-                    }
-                    showAppInFiles(appInfo: nextApp, appState: appState, locations: locations)
-                }
-            }
-        } else {
-            // All external apps processed
-            if appWasRemoved {
-                updateOnMain {
-                    appState.appInfo = .empty
-                    withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                        appState.currentView = .empty
-                    }
-                }
-            }
+    @MainActor
+    private func processRemainingApps(appWasRemoved: Bool, targetAppPath: URL) async {
+        guard appWasRemoved else { return }
 
-            // Handle oneshot mode termination (only when launched externally for a single app)
-            if oneShotMode && appState.externalMode && !appState.multiMode {
-                updateOnMain {
-                    NSApp.terminate(nil)
-                }
+        // Advance through externalPaths, popping any dead/unreadable entries so the queue never wedges.
+        while let nextPath = appState.externalPaths.first {
+            if let nextApp = AppInfoFetcher.getAppInfo(atPath: nextPath) {
+                appState.appInfo = nextApp
+                showAppInFiles(appInfo: nextApp, appState: appState, locations: locations)
+                return
             }
+            printOS("Removing unreadable queued app path: \(nextPath.path)")
+            appState.externalPaths.removeFirst()
+        }
+
+        // All external apps processed: reset queue mode flags cleanly.
+        let wasExternalOneShot = oneShotMode && appState.externalMode && !appState.multiMode
+        appState.externalMode = false
+        appState.multiMode = false
+
+        if appState.appInfo.path == targetAppPath {
+            appState.appInfo = .empty
+            appState.selectedItems = []
+            withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
+                appState.currentView = .empty
+            }
+        }
+
+        if wasExternalOneShot {
+            NSApp.terminate(nil)
         }
     }
 
     // Function to remove a path from externalPaths and update appInfo if necessary
     private func removePath(_ path: URL) {
+        guard appState.canSwitchAppOrPage else { return }
         if let index = appState.externalPaths.firstIndex(of: path) {
             appState.externalPaths.remove(at: index)
             // Check if the removed path matches the current appInfo
             if appState.appInfo.path == path {
-                // If there are more items in externalPaths, set appInfo to the next app
-                if let nextPath = appState.externalPaths.first {
-                    let nextApp = AppInfoFetcher.getAppInfo(atPath: nextPath)!
-                    updateOnMain {
-                        appState.appInfo = nextApp
-                    }
-                    showAppInFiles(appInfo: nextApp, appState: appState, locations: locations)
-                } else {
-                    // If no more items are left, set appInfo to .empty and change page to default view
-                    updateOnMain {
-                        appState.appInfo = .empty
-                        withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                            appState.currentView = .empty
+                while let nextPath = appState.externalPaths.first {
+                    if let nextApp = AppInfoFetcher.getAppInfo(atPath: nextPath) {
+                        updateOnMain {
+                            appState.appInfo = nextApp
                         }
+                        showAppInFiles(appInfo: nextApp, appState: appState, locations: locations)
+                        return
                     }
+                    appState.externalPaths.removeFirst()
+                }
+                updateOnMain {
+                    _ = appState.resetAppUninstallState()
+                    appState.appInfo = .empty
+                    appState.selectedItems = []
+                    appState.externalMode = false
+                    appState.multiMode = false
+                    withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
+                        appState.currentView = .empty
+                    }
+                }
+            } else if appState.externalPaths.isEmpty {
+                updateOnMain {
+                    appState.externalMode = false
+                    appState.multiMode = false
                 }
             }
         }
@@ -486,12 +487,6 @@ struct FilesView: View {
 
     private func removeSingleZombieAssociation(_ path: URL) {
         updateOnMain {
-            var associatedFiles = ZombieFileStorage.shared.getAssociatedFiles(
-                for: appState.appInfo.path)
-
-            // Remove only the specified path
-            associatedFiles.removeAll { $0 == path }
-
             // Update app info storage
             appState.appInfo.fileSize.removeValue(forKey: path)
             appState.appInfo.fileIcon.removeValue(forKey: path)
@@ -502,12 +497,8 @@ struct FilesView: View {
             // Update selected items
             appState.selectedItems.remove(path)
 
-            // Update stored associations
-            if associatedFiles.isEmpty {
-                ZombieFileStorage.shared.clearAssociations(for: appState.appInfo.path)
-            } else {
-                ZombieFileStorage.shared.associatedFiles[appState.appInfo.path] = associatedFiles
-            }
+            // Persist removal cleanly via ZombieFileStorage
+            ZombieFileStorage.shared.removeAssociation(appPath: appState.appInfo.path, zombieFilePath: path)
 
             // Remove from exclusion list
             fsm.removePathZ(path.path)

@@ -42,7 +42,16 @@ struct UndoHistoryRecord: Codable, Identifiable {
         fileCount = try container.decode(Int.self, forKey: .fileCount)
 
         let pairs = try container.decode([[String]].self, forKey: .filePairs)
-        filePairs = pairs.map { ($0[0], $0[1]) }
+        filePairs = try pairs.map { pair in
+            guard pair.count == 2 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .filePairs,
+                    in: container,
+                    debugDescription: "Undo history filePair entry must contain exactly 2 paths"
+                )
+            }
+            return (pair[0], pair[1])
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -107,10 +116,12 @@ class UndoHistoryManager: ObservableObject {
 
     /// Restore selected records from history
     func restoreRecords(_ records: [UndoHistoryRecord]) async throws {
+        let trashPath = (NSHomeDirectory() as NSString).appendingPathComponent(".Trash")
         for record in records {
-            // Validate bundle folder still exists
-            guard FileManager.default.fileExists(atPath: record.bundleFolderPath) else {
-                printOS("⚠️ Skipping restore for \(record.appName) - bundle folder no longer exists")
+            // Validate bundle folder is strictly inside user Trash and still exists
+            guard isRecordValid(record),
+                  DeletionSafety.isDirectChild(record.bundleFolderPath, of: trashPath) else {
+                printOS("⚠️ Skipping restore for \(record.appName) - bundle folder is invalid or no longer exists")
                 continue
             }
 
@@ -119,18 +130,21 @@ class UndoHistoryManager: ObservableObject {
                 (trashURL: URL(fileURLWithPath: $0.trashed), originalURL: URL(fileURLWithPath: $0.original))
             }
 
-            // Restore using FileManagerUndo (runs synchronously via semaphore)
-            let success = FileManagerUndo.shared.restoreFiles(filePairs: filePairs)
+            // Run blocking restore off MainActor so UI/Authorization Services never deadlock
+            let success = await Task.detached(priority: .userInitiated) {
+                FileManagerUndo.shared.restoreFiles(filePairs: filePairs)
+            }.value
 
             if !success {
                 printOS("⚠️ Failed to restore files for \(record.appName)")
                 throw NSError(domain: "UndoHistoryManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to restore \(record.appName)"])
             }
 
-            // Remove from history after successful restore
+            // Remove from history after successful restore and reset stale in-memory undo stack
             if let index = history.firstIndex(where: { $0.id == record.id }) {
                 history.remove(at: index)
             }
+            FileManagerUndo.shared.undoManager.removeAllActions()
         }
 
         saveHistory()
@@ -144,12 +158,12 @@ class UndoHistoryManager: ObservableObject {
         }
     }
 
-    /// Remove stale entries where bundle folder no longer exists in trash
+    /// Remove stale or invalid entries where bundle folder no longer exists inside user Trash
     func cleanupStaleEntries() {
         let initialCount = history.count
 
         history.removeAll { record in
-            !FileManager.default.fileExists(atPath: record.bundleFolderPath)
+            !isRecordValid(record)
         }
 
         if history.count < initialCount {
@@ -157,9 +171,18 @@ class UndoHistoryManager: ObservableObject {
         }
     }
 
-    /// Check if a record's files still exist in trash
+    /// Check if a record's files are strictly inside user Trash and still exist
     func isRecordValid(_ record: UndoHistoryRecord) -> Bool {
-        return FileManager.default.fileExists(atPath: record.bundleFolderPath)
+        let trashPath = (NSHomeDirectory() as NSString).appendingPathComponent(".Trash")
+        guard DeletionSafety.isDirectChild(record.bundleFolderPath, of: trashPath),
+              !DeletionSafety.isSymbolicLink(atPath: record.bundleFolderPath),
+              FileManager.default.fileExists(atPath: record.bundleFolderPath),
+              !record.filePairs.isEmpty else {
+            return false
+        }
+        return record.filePairs.allSatisfy {
+            DeletionSafety.isPathStrictlyInside($0.trashed, directory: record.bundleFolderPath)
+        }
     }
 
     // MARK: - Persistence

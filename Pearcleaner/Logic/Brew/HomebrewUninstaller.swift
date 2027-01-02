@@ -29,8 +29,8 @@ class HomebrewUninstaller {
 
         do {
             if useBrewUninstallZap {
-                // Use native brew uninstall command
-                try await uninstallViaBrewCommand(name: name, cask: cask)
+                // Use native brew uninstall command, honoring the caller's zap flag
+                try await uninstallViaBrewCommand(name: name, cask: cask, zap: zap)
             } else {
                 // Use manual uninstall method
                 if cask {
@@ -77,19 +77,22 @@ class HomebrewUninstaller {
     // MARK: - Brew Command Method
 
     /// Uninstalls a package using native brew uninstall command
-    private func uninstallViaBrewCommand(name: String, cask: Bool) async throws {
+    private func uninstallViaBrewCommand(name: String, cask: Bool, zap: Bool) async throws {
         var arguments = ["uninstall"]
 
         // Add package type flag
         if cask {
             arguments.append("--cask")
-            arguments.append("--zap")
+            if zap {
+                arguments.append("--zap")
+            }
         } else {
             arguments.append("--formula")
         }
 
-        // Force uninstall
+        // Force uninstall and terminate option parsing before package name
         arguments.append("--force")
+        arguments.append("--")
 
         // Add package name
         arguments.append(name)

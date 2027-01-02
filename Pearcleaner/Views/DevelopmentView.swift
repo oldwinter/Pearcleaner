@@ -171,8 +171,8 @@ struct EnvironmentCleanerView: View {
                 }
                 .padding(.vertical)
 
-                // Add workspace storage cleaner for certain IDEs
-                let workspaceIDEs = ["VS Code", "Cursor", "Zed"]
+                // Add workspace storage cleaner for IDEs that actually use VS Code's workspaceStorage layout
+                let workspaceIDEs = ["VS Code", "Cursor"]
                 let packageManagers = ["Pip"]
 
                 if workspaceIDEs.contains(selectedEnvironment.name) {
@@ -342,6 +342,8 @@ struct EnvironmentCleanerView: View {
                                     let fm = FileManager.default
                                     for path in selectedPaths {
                                         let expanded = NSString(string: path).expandingTildeInPath
+                                        // Never traverse a symlinked directory to delete contents of its target
+                                        guard !DeletionSafety.isSymbolicLink(atPath: expanded) else { continue }
                                         if let contents = try? fm.contentsOfDirectory(atPath: expanded) {
                                             for item in contents {
                                                 let itemPath = (expanded as NSString).appendingPathComponent(item)
@@ -509,12 +511,11 @@ struct PathRowView: View {
                             }
                             .onAppear {
                                 DispatchQueue.global(qos: .userInitiated).async {
-                                    if let url = URL(string: matchedPath) {
-                                        let calculatedSize = totalSizeOnDisk(for: url)
+                                    let url = URL(fileURLWithPath: matchedPath)
+                                    let calculatedSize = totalSizeOnDisk(for: url)
 
-                                        DispatchQueue.main.async {
-                                            self.size = calculatedSize
-                                        }
+                                    DispatchQueue.main.async {
+                                        self.size = calculatedSize
                                     }
                                 }
                             }
@@ -640,6 +641,11 @@ struct PathRowView: View {
     }
 
     private func deleteFolderContents(_ matchedPath: String) {
+        // Never follow a symlinked folder and wipe its target directory's contents.
+        guard !DeletionSafety.isSymbolicLink(atPath: matchedPath) else {
+            printOS("⚠️ Refusing to delete contents through symlinked directory: \(matchedPath)")
+            return
+        }
         let fileManager = FileManager.default
         do {
             let contents = try fileManager.contentsOfDirectory(atPath: matchedPath)
@@ -829,9 +835,15 @@ struct WorkspaceStorageCleanerView: View {
     }
     
     private func findOrphanedWorkspaces() async -> [OrphanedWorkspace] {
-        let configPath = ideName == "VS Code" ? 
-            "~/Library/Application Support/Code" : 
-            "~/Library/Application Support/Cursor"
+        let configPath: String
+        switch ideName {
+        case "VS Code":
+            configPath = "~/Library/Application Support/Code"
+        case "Cursor":
+            configPath = "~/Library/Application Support/Cursor"
+        default:
+            return []
+        }
         
         let expandedPath = NSString(string: configPath).expandingTildeInPath
         let workspaceStoragePath = "\(expandedPath)/User/workspaceStorage"
@@ -872,13 +884,12 @@ struct WorkspaceStorageCleanerView: View {
               let folder = json["folder"] as? String else {
             return nil
         }
-        
-        // Remove file:// prefix and decode URL encoding
-        var cleanPath = folder.replacingOccurrences(of: "file://", with: "")
-        cleanPath = cleanPath.removingPercentEncoding ?? cleanPath
-        cleanPath = cleanPath.replacingOccurrences(of: "+", with: " ")
-        
-        return cleanPath
+
+        // Only evaluate local file:// URLs; never treat remote/SSH/container URIs (vscode-remote://...) as missing local folders.
+        guard let url = URL(string: folder), url.isFileURL else {
+            return nil
+        }
+        return url.path
     }
     
     private func calculateDirectorySize(at path: String) -> String {
@@ -1217,6 +1228,9 @@ struct PipPackageCleanerView: View {
             sitePackages = detectedPackages
         }
         .onChange(of: pythonPath) { newPath in
+            // Clear stale packages from the previous interpreter so uninstall never targets the wrong Python.
+            packages.removeAll()
+            selectedPackages.removeAll()
             // When Python path changes, detect new site-packages
             Task {
                 let detectedPackages = await detectSitePackages(pythonPath: newPath)

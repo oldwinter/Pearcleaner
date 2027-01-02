@@ -60,11 +60,13 @@ struct AppListItems: View {
             }
 
             Button(action: {
+                guard appState.canSwitchAppOrPage else { return }
                 if !isSelected {
                     showAppInFiles(appInfo: appInfo, appState: appState, locations: locations)
                 } else {
                     // Closing the same item
                     updateOnMain {
+                        guard appState.resetAppUninstallState() else { return }
                         appState.appInfo = .empty
                         appState.selectedItems = []
                         appState.currentView = .empty

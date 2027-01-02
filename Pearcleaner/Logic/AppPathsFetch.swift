@@ -38,6 +38,14 @@ struct AppFileOwnership {
     private let directories: [String: Directory]
     private static let systemNames = Set(appSupportExclusions.union(skipDeepSearch)
         .union(["Dock", "FileProvider", "Knowledge"]).map { $0.lowercased() })
+    // Shared multi-app vendor roots and macOS directories that must never be deleted
+    // as top-level children of ~/Library/Application Support, Caches, or Logs.
+    private static let protectedSharedDataNames: Set<String> = [
+        "adobe", "google", "microsoft", "jetbrains", "mozilla", "autodesk", "wacom",
+        "caches", "quick look", "coresimulator", "proapps", "siri", "cloudkit",
+        "geoservices", "passkit", "homebrew", "swiftpm", "ilife"
+    ]
+    let hasValidDomain: Bool
 
     init(app: AppInfo, locations: Locations, settings: FolderSettingsManager) {
         let parent = app.path.deletingLastPathComponent()
@@ -46,11 +54,30 @@ struct AppFileOwnership {
         let target = (wrapped ? outer : app.path).standardizedFileURL
         self.target = target
 
-        // Snapshot settings before dispatching the directory workers.
-        protectedFolders = (settings.folderPaths + [target.path]).map {
-            URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path.lowercased()
+        // Snapshot settings before dispatching the directory workers, canonicalizing both
+        // standardized and symlink-resolved forms so symlinked app folders stay protected.
+        var protectedFolderSet: Set<String> = []
+        for rawFolder in settings.folderPaths + [target.path] {
+            let expanded = (rawFolder as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded, isDirectory: true)
+            protectedFolderSet.insert(url.standardizedFileURL.path.lowercased())
+            protectedFolderSet.insert(url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased())
         }
-        excludedPaths = settings.fileFolderPathsApps.map { $0.pearFormat() }
+        protectedFolders = Array(protectedFolderSet)
+
+        var exclusionSet: Set<String> = []
+        for entry in settings.fileFolderPathsApps {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            exclusionSet.insert(trimmed.pearFormat())
+            if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+                let expanded = (trimmed as NSString).expandingTildeInPath
+                let url = URL(fileURLWithPath: expanded)
+                exclusionSet.insert(url.standardizedFileURL.path.pearFormat())
+                exclusionSet.insert(url.resolvingSymlinksInPath().standardizedFileURL.path.pearFormat())
+            }
+        }
+        excludedPaths = Array(exclusionSet)
         // A web app's title may be identical to an unrelated native application.
         let names: Set<String> = app.webApp ? [] : Set([app.appName, target.deletingPathExtension().lastPathComponent]
             .map { $0.lowercased() }.filter { $0.filter(\.isLetter).count >= 3 })
@@ -58,14 +85,18 @@ struct AppFileOwnership {
 
         let id = app.bundleIdentifier.lowercased()
         let components = id.components(separatedBy: ".")
-        // Accept the product in reverse-domain IDs (io.mpv, md.obsidian) or
-        // before a two-letter suffix (notion.id). A generic prefix is not a product.
+        // Accept the product in reverse-domain IDs (io.mpv, md.obsidian) only when the
+        // first component is not a generic TLD/prefix (rejects com.apple, com.google, org.vendor),
+        // or before a two-letter country/TLD suffix (notion.id).
         let label = app.appName.lowercased()
         let genericLabels = ["com", "org", "net", "edu", "gov", "mil", "int", "biz", "info", "app", "dev"]
-        let shortID = components.count == 2 && names.contains(label) && !genericLabels.contains(label) &&
-            (components[1] == label || (components[0] == label && components[1].count == 2 && components[1].allSatisfy(\.isLetter)))
+        let shortID = components.count == 2 && names.contains(label) && !genericLabels.contains(label) && (
+            (components[1] == label && !genericLabels.contains(components[0])) ||
+            (components[0] == label && components[1].count == 2 && components[1].allSatisfy(\.isLetter))
+        )
         let qualified = components.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" } }
         let valid = qualified && (components.count >= 3 || shortID)
+        hasValidDomain = valid
         domain = valid ? id : ""
         allowsHelpers = !app.webApp && components.count >= 3
         vendor = valid && components.count >= 3 ? components[1] : nil
@@ -90,8 +121,9 @@ struct AppFileOwnership {
 
         // Web apps can inherit the browser's shared groups. Only derive their
         // candidates from the full web app ID, even if a host group is signed.
-        let entitlements = app.webApp ? [] : (app.entitlements ?? [])
-        var groups = Set(entitlements.map { $0.lowercased() }.filter { $0.contains(".") })
+        // Invalid bundle IDs must never inherit group containers either.
+        let entitlements = (app.webApp || !valid) ? [] : (app.entitlements ?? [])
+        var groups = Set(entitlements.map { $0.lowercased() }.filter { $0.contains(".") && !$0.hasPrefix("icloud.") })
         if valid {
             groups.insert(id)
             groups.insert("group." + id)
@@ -238,15 +270,22 @@ struct AppFileOwnership {
             return ext == "plist" && UUID(uuidString: host) != nil &&
                 matchesDomain((stem as NSString).deletingPathExtension)
         case .container:
+            guard hasValidDomain else { return false }
             return matchesDomain(name) || forced.contains(url.path) ||
                 verifiedContainers.contains { $0.standardizedFileURL.path == url.path }
         case .group:
             return groups.contains(name)
         case .data, .vendor:
             guard !Self.systemNames.contains(name) else { return false }
+            if case .data = directory, Self.protectedSharedDataNames.contains(name) {
+                return false
+            }
             if forced.contains(url.path) { return true }
             let dataExtensions = ["ini", "db", "sqlite", "sqlite3", "json", "plist", "cache", "conf", "log"]
             let base = !url.hasDirectoryPath && dataExtensions.contains(ext) ? stem : name
+            if case .data = directory, Self.protectedSharedDataNames.contains(base) {
+                return false
+            }
             if matchesDomain(name) || matchesDomain(base) { return true }
             guard url.path.hasPrefix(home + "/") else { return false }
             if case .vendor = directory, let vendor, base == product, names.contains(vendor + " " + base) {
@@ -258,6 +297,7 @@ struct AppFileOwnership {
         case .diagnostics:
             return !url.hasDirectoryPath && (ext == "ips" || ext == "crash") && matchesReport(stem, ext: ext)
         case .steamGame:
+            guard steamGameID(at: target) != nil else { return false }
             return names.contains(name)
         case .steamShortcut:
             guard ext == "app", names.contains(stem), let game = steamGameID(at: target) else { return false }
@@ -276,11 +316,41 @@ struct AppFileOwnership {
         return digits.isEmpty ? nil : String(digits)
     }
 
+    func allowsAssociatedZombieFile(_ url: URL) -> Bool {
+        let standardized = url.standardizedFileURL
+        let path = standardized.path.lowercased()
+        let resolved = standardized.resolvingSymlinksInPath().standardizedFileURL.path
+        // Reject symlinks escaping or pointing elsewhere, critical roots, protected folders, and user exclusions.
+        guard resolved == standardized.path,
+              !protectedRoots.contains(path),
+              directory(at: path) == nil,
+              !excluded.contains(path),
+              !protectedFolders.contains(where: { $0 == path || $0.hasPrefix(path + "/") }) else {
+            return false
+        }
+        if !excludedPaths.isEmpty {
+            let normalized = path.pearFormat()
+            let resolvedNormalized = resolved.lowercased().pearFormat()
+            guard !excludedPaths.contains(where: { normalized.contains($0) || resolvedNormalized.contains($0) }) else {
+                return false
+            }
+        }
+        let name = standardized.lastPathComponent.pearFormat()
+        for rule in skipConditions {
+            if rule.skipPaths.contains(where: { path.hasPrefix($0.lowercased()) }) { return false }
+            if rule.skipPrefix.contains(where: name.hasPrefix) && !rule.allowPrefixes.contains(where: name.hasPrefix) {
+                return false
+            }
+        }
+        return true
+    }
+
     func allows(_ url: URL, verifiedContainers: [URL]) -> Bool {
         let path = url.path.lowercased()
         if !excludedPaths.isEmpty {
             let normalized = path.pearFormat()
-            guard !excludedPaths.contains(where: { normalized.contains($0) }) else { return false }
+            let resolvedNormalized = url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased().pearFormat()
+            guard !excludedPaths.contains(where: { normalized.contains($0) || resolvedNormalized.contains($0) }) else { return false }
         }
         if url.path == target.path { return !target.pathComponents.contains(".Trash") }
 
@@ -320,6 +390,7 @@ class AppPathFinder {
     // GUI-specific properties (can be nil for CLI)
     private var appState: AppState?
     private var undo: Bool = false
+    private var scanID: UUID?
     private var completion: (() -> Void)?
 
     // Use a Set for fast membership testing
@@ -341,12 +412,13 @@ class AppPathFinder {
     }
 
     // Initializer for both CLI and GUI
-    init(appInfo: AppInfo, locations: Locations, appState: AppState? = nil, undo: Bool = false, sensitivityOverride: SearchSensitivityLevel? = nil, completion: (() -> Void)? = nil) {
+    init(appInfo: AppInfo, locations: Locations, appState: AppState? = nil, undo: Bool = false, sensitivityOverride: SearchSensitivityLevel? = nil, scanID: UUID? = nil, completion: (() -> Void)? = nil) {
         self.appInfo = appInfo
         self.locations = locations
         self.appState = appState
         self.undo = undo
         self.overrideSensitivityLevel = sensitivityOverride
+        self.scanID = scanID
         self.completion = completion
 
         self.ownership = AppFileOwnership(app: appInfo, locations: locations, settings: .shared)
@@ -359,22 +431,16 @@ class AppPathFinder {
         }
     }
 
-    // Get all container URLs
+    // Get all container URLs (read-only: inspects ~/Library/Containers/<UUID> metadata without
+    // calling containerURL(forSecurityApplicationGroupIdentifier:), which creates directories on disk)
     private func getAllContainers(bundleURL: URL) -> [URL] {
         var containers: [URL] = []
+        guard ownership.hasValidDomain else { return containers }
         let bundleIdentifier = Bundle(url: bundleURL)?.bundleIdentifier
 
-        guard let containerBundleIdentifier = bundleIdentifier else {
+        guard let containerBundleIdentifier = bundleIdentifier,
+              containerBundleIdentifier.lowercased() == self.appInfo.bundleIdentifier.lowercased() else {
             return containers
-        }
-
-        if let groupContainer = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: containerBundleIdentifier) {
-            if FileManager.default.fileExists(atPath: groupContainer.path) {
-                containers.append(groupContainer)
-                Task { @MainActor in
-                    GlobalConsoleManager.shared.appendOutput("Found group container: \(groupContainer.lastPathComponent)\n", source: CurrentPage.applications.title)
-                }
-            }
         }
 
         if let containersPath = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?.appendingPathComponent("Containers") {
@@ -434,13 +500,15 @@ class AppPathFinder {
         locations.apps.paths.forEach(processLocation)
     }
 
-    // Check for associated zombie files
+    // Check for associated zombie files, enforcing symlink, exclusion, and protected-root safety guards
     private func fetchAssociatedZombieFiles() -> [URL] {
         let storedFiles = ZombieFileStorage.shared.getAssociatedFiles(for: self.appInfo.path)
 
-        // Only return files that actually exist on disk
-        // Keep associations in storage so they can be restored if file comes back
-        return storedFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
+        // Only return files that actually exist on disk and pass ownership safety guards.
+        // Keep associations in storage so they can be restored if file comes back.
+        return storedFiles.filter { url in
+            FileManager.default.fileExists(atPath: url.path) && ownership.allowsAssociatedZombieFile(url)
+        }
     }
 
     // Check spotlight index for leftovers missed by manual search
@@ -590,7 +658,10 @@ class AppPathFinder {
             }
         }
 
-        let supplemental = Set(containerCollection + ownership.forced.map { URL(fileURLWithPath: $0) })
+        let existingForced = ownership.forced
+            .filter { FileManager.default.fileExists(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
+        let supplemental = Set(containerCollection + existingForced)
         let spotlightOnly = Set(spotlightSupplementalPaths()).subtracting(candidates).subtracting(supplemental)
         if appState != nil && !spotlightOnly.isEmpty {
             Task { @MainActor in
@@ -676,6 +747,11 @@ class AppPathFinder {
         }
 
         DispatchQueue.main.async {
+            if let scanID = self.scanID, let state = self.appState {
+                guard state.completeAppScan(scanID: scanID, appPath: self.appInfo.path) else {
+                    return
+                }
+            }
             self.appInfo.fileSize = fileSize
             self.appInfo.fileIcon = fileIcon
             self.appInfo.arch = arch
@@ -684,7 +760,9 @@ class AppPathFinder {
                 self.appState?.selectedItems = Set(updatedCollection)
             }
             self.appState?.progressStep = 0
-            self.appState?.showProgress = false
+            if self.scanID == nil {
+                self.appState?.showProgress = false
+            }
 
             let totalSize = fileSize.values.reduce(0, +)
             let sizeString = ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file)

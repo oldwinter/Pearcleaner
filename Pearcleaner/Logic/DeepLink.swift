@@ -15,12 +15,12 @@ class DeeplinkManager {
     let updater: Updater
     let fsm: FolderSettingsManager
     @AppStorage("settings.general.oneshot") private var oneShotMode: Bool = false
-    @State private var windowController = WindowManager()
+    private let windowController = WindowManager()
 
     init(updater: Updater, fsm: FolderSettingsManager) {
         self.updater = updater
         self.fsm = fsm
-        if AppState.shared.currentPage != .applications {
+        if AppState.shared.currentPage != .applications && AppState.shared.canSwitchAppOrPage {
             updateOnMain {
                 AppState.shared.currentPage = .applications
             }
@@ -57,16 +57,30 @@ class DeeplinkManager {
         ]
     }
 
-    func manage(url: URL, appState: AppState, locations: Locations) {
-        // Set externalMode to true
-        updateOnMain {
-            appState.externalMode = true
+    /// Validates an external `.app` target supplied by Finder, Sentinel, drop, or `pear://` deep links.
+    static func validatedExternalAppURL(for rawPath: String) -> URL? {
+        guard let canonical = DeletionSafety.canonicalPathPreservingFinalSymlink(rawPath) else {
+            return nil
         }
+        let url = URL(fileURLWithPath: canonical)
+        guard url.pathExtension.lowercased() == "app",
+              !DeletionSafety.isSymbolicLink(atPath: canonical),
+              FileManager.default.fileExists(atPath: canonical),
+              !isRestricted(atPath: url),
+              FileManagerUndo.shared.validatePath(canonical) else {
+            return nil
+        }
+        return url
+    }
 
+    func manage(url: URL, appState: AppState, locations: Locations) {
         guard let scheme = url.scheme, scheme == "pear" else {
             guard !url.path.isEmpty else {
                 printOS("DLM: URL path is empty.")
                 return
+            }
+            updateOnMain {
+                appState.externalMode = true
             }
             handleAsPathOrDropped(url: url, appState: appState, locations: locations)
             return
@@ -75,6 +89,9 @@ class DeeplinkManager {
         if let host = url.host, DeepLinkActions.allActions.contains(host) {
             switch host {
             case DeepLinkActions.uninstallApp:
+                updateOnMain {
+                    appState.externalMode = true
+                }
                 handleAsPathOrDropped(url: url, appState: appState, locations: locations)
             default:
                 if let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
@@ -85,7 +102,10 @@ class DeeplinkManager {
                 }
             }
         } else {
-            // Host is nil or not in actions, treat as dropped/path scenario
+            // Host is nil or not in actions, treat as dropped/path scenario (FinderOpen / Sentinel)
+            updateOnMain {
+                appState.externalMode = true
+            }
             handleAsPathOrDropped(url: url, appState: appState, locations: locations)
         }
     }
@@ -93,9 +113,6 @@ class DeeplinkManager {
     private func handleAsPathOrDropped(url: URL, appState: AppState, locations: Locations) {
         urlQueue.append(url)
         processQueue(appState: appState, locations: locations)
-        if appState.appInfo.isEmpty {
-            loadNextAppInfo(appState: appState, locations: locations)
-        }
     }
 
     private func processQueue(appState: AppState, locations: Locations) {
@@ -104,7 +121,7 @@ class DeeplinkManager {
         isProcessing = true
 
         // Process the next URL in the queue
-        if nextURL.pathExtension == "app" {
+        if nextURL.pathExtension.lowercased() == "app" {
             handleDroppedApps(url: nextURL, appState: appState, locations: locations)
         } else if nextURL.scheme == "pear" {
             handleDeepLinkedApps(url: nextURL, appState: appState, locations: locations)
@@ -120,16 +137,23 @@ class DeeplinkManager {
         }
     }
 
-    private func handleDroppedApps(url: URL, appState: AppState, locations: Locations) {
-        // Ensure the dropped app path is added only if it's not already in externalPaths
-        if !appState.externalPaths.contains(url) {
-            appState.externalPaths.append(url)
+    private func enqueueExternalApp(_ validatedURL: URL, appState: AppState, locations: Locations) {
+        updateOnMain {
+            if !appState.externalPaths.contains(validatedURL) {
+                appState.externalPaths.append(validatedURL)
+            }
+            if appState.appInfo.isEmpty && appState.canSwitchAppOrPage {
+                self.loadNextAppInfo(appState: appState, locations: locations)
+            }
         }
+    }
 
-        // If no app is currently loaded, load the first app in the array
-        if appState.appInfo.isEmpty {
-            loadNextAppInfo(appState: appState, locations: locations)
+    private func handleDroppedApps(url: URL, appState: AppState, locations: Locations) {
+        guard let validatedURL = Self.validatedExternalAppURL(for: url.path) else {
+            printOS("DLM: Rejected unsafe or non-app drop path: \(url.path)")
+            return
         }
+        enqueueExternalApp(validatedURL, appState: appState, locations: locations)
     }
 
     func handleDeepLinkedApps(url: URL, appState: AppState, locations: Locations) {
@@ -138,22 +162,11 @@ class DeeplinkManager {
 
             // Check for "path" query item first
             if let path = queryItems.first(where: { $0.name == "path" })?.value {
-                let pathURL = URL(fileURLWithPath: path)
-
-                guard FileManager.default.fileExists(atPath: pathURL.path) else {
-                    printOS("DLM: sent path doesn't exist: \(pathURL.path)")
+                guard let validatedURL = Self.validatedExternalAppURL(for: path) else {
+                    printOS("DLM: Rejected invalid, restricted, symlink, or non-app deep link path: \(path)")
                     return
                 }
-
-                // Add path only if it's not already in externalPaths
-                if !appState.externalPaths.contains(pathURL) {
-                    appState.externalPaths.append(pathURL)
-                }
-
-                // Load the first app in externalPaths if no app is currently loaded
-                if appState.appInfo.isEmpty {
-                    loadNextAppInfo(appState: appState, locations: locations)
-                }
+                enqueueExternalApp(validatedURL, appState: appState, locations: locations)
             }
             // If "path" is not available, check for "name" query item
             else if let name = queryItems.first(where: { $0.name == "name" })?.value?.lowercased() {
@@ -170,18 +183,8 @@ class DeeplinkManager {
                         default:
                             return false
                         }
-                    }) {
-                        let pathURL = matchedApp.path
-
-                        // Add path only if it's not already in externalPaths
-                        if !appState.externalPaths.contains(pathURL) {
-                            appState.externalPaths.append(pathURL)
-                        }
-
-                        // Load the first app in externalPaths if no app is currently loaded
-                        if appState.appInfo.isEmpty {
-                            self.loadNextAppInfo(appState: appState, locations: locations)
-                        }
+                    }), let validatedURL = Self.validatedExternalAppURL(for: matchedApp.path.path) {
+                        self.enqueueExternalApp(validatedURL, appState: appState, locations: locations)
                     } else {
                         printOS("DLM: No app found matching the name '\(name)' with matchType: \(matchType)")
                     }
@@ -197,66 +200,64 @@ class DeeplinkManager {
 
 
     private func loadNextAppInfo(appState: AppState, locations: Locations) {
-        guard let nextPath = appState.externalPaths.first else { return }
-
-        // Fetch app info
-        guard let appInfo = AppInfoFetcher.getAppInfo(atPath: nextPath) else {
-            printOS("DLM: Failed to get appInfo for path: \(nextPath.path)")
-            return
+        guard appState.canSwitchAppOrPage else { return }
+        while let nextPath = appState.externalPaths.first {
+            if let validated = Self.validatedExternalAppURL(for: nextPath.path),
+               let appInfo = AppInfoFetcher.getAppInfo(atPath: validated) {
+                showAppInFiles(appInfo: appInfo, appState: appState, locations: locations)
+                return
+            }
+            // Drop dead/unreadable head-of-line entry so the queue never wedges.
+            printOS("DLM: Removing unreadable or unsafe queued path: \(nextPath.path)")
+            appState.externalPaths.removeFirst()
         }
-
-        // Pass the appInfo and trigger showAppInFiles to handle display and animations
-        showAppInFiles(appInfo: appInfo, appState: appState, locations: locations)
+        appState.externalMode = false
+        appState.multiMode = false
     }
 
     private func handleAppFunctions(action: String, queryItems: [URLQueryItem], appState: AppState, fsm: FolderSettingsManager) {
-
-        switch action {
-        case DeepLinkActions.openPearcleaner:
-            appState.currentPage = .applications
-            break
-        case DeepLinkActions.openSettings:
-            if let page = queryItems.first(where: { $0.name == "name" })?.value {
-                // Query parameter provided - match to specific tab
-                let search = page.lowercased()
-                let allPages = CurrentTabView.allCases
-                if let matchedPage = allPages.first(where: { $0.title.lowercased().contains(search) }) {
-                    openAppSettingsWindow(tab: matchedPage, updater: updater)
+        updateOnMain {
+            switch action {
+            case DeepLinkActions.openPearcleaner:
+                if appState.canSwitchAppOrPage {
+                    appState.currentPage = .applications
                 }
-            } else {
-                // No query parameter - open with saved preference (or general if none saved)
-                openAppSettingsWindow(updater: updater)
-            }
-            break
-        case DeepLinkActions.openPermissions:
-            windowController.open(with: PermissionsSheetView().ignoresSafeArea(), width: 300, height: 250, material: .hudWindow)
-            break
-        case DeepLinkActions.checkOrphanedFiles:
-            appState.currentPage = .orphans
-            break
-        case DeepLinkActions.checkDevEnv:
-            if let envName = queryItems.first(where: { $0.name == "name" })?.value {
-                let search = envName.lowercased()
-                let allEnvs = PathLibrary.getPaths()
-                if let matchedEnv = allEnvs.first(where: { $0.name.lowercased().contains(search) }) {
-                    updateOnMain() {
+            case DeepLinkActions.openSettings:
+                if let page = queryItems.first(where: { $0.name == "name" })?.value {
+                    let search = page.lowercased()
+                    let allPages = CurrentTabView.allCases
+                    if let matchedPage = allPages.first(where: { $0.title.lowercased().contains(search) }) {
+                        openAppSettingsWindow(tab: matchedPage, updater: self.updater)
+                    }
+                } else {
+                    openAppSettingsWindow(updater: self.updater)
+                }
+            case DeepLinkActions.openPermissions:
+                self.windowController.open(with: PermissionsSheetView().ignoresSafeArea(), width: 300, height: 250, material: .hudWindow)
+            case DeepLinkActions.checkOrphanedFiles:
+                if appState.canSwitchAppOrPage {
+                    appState.currentPage = .orphans
+                }
+            case DeepLinkActions.checkDevEnv:
+                if let envName = queryItems.first(where: { $0.name == "name" })?.value {
+                    let search = envName.lowercased()
+                    let allEnvs = PathLibrary.getPaths()
+                    if let matchedEnv = allEnvs.first(where: { $0.name.lowercased().contains(search) }) {
                         appState.selectedEnvironment = matchedEnv
                     }
                 }
-            }
-            appState.currentPage = .development
-            break
-        case DeepLinkActions.appLipo:
-            appState.currentPage = .lipo
-            break
-        case DeepLinkActions.checkUpdates:
-            updater.checkForUpdates(sheet: true)
-            break
-        case DeepLinkActions.appsPaths:
-            if let actionType = queryItems.first(where: { $0.name == "add" || $0.name == "remove" })?.name,
-               let pathValue = queryItems.first(where: { $0.name == "path" })?.value {
-                var isDirectory: ObjCBool = false
-                if FileManager.default.fileExists(atPath: pathValue, isDirectory: &isDirectory), isDirectory.boolValue {
+                if appState.canSwitchAppOrPage {
+                    appState.currentPage = .development
+                }
+            case DeepLinkActions.appLipo:
+                if appState.canSwitchAppOrPage {
+                    appState.currentPage = .lipo
+                }
+            case DeepLinkActions.checkUpdates:
+                self.updater.checkForUpdates(sheet: true)
+            case DeepLinkActions.appsPaths:
+                if let actionType = queryItems.first(where: { $0.name == "add" || $0.name == "remove" })?.name,
+                   let pathValue = queryItems.first(where: { $0.name == "path" })?.value {
                     switch actionType {
                     case "add":
                         fsm.addPath(pathValue)
@@ -266,39 +267,41 @@ class DeeplinkManager {
                         printOS("DLM: Invalid action type for appsPaths: \(actionType)")
                     }
                 } else {
-                    printOS("DLM: Provided path '\(pathValue)' does not exist or is not a directory.")
+                    printOS("DLM: Missing 'add' or 'remove' action, or 'path' query item for appsPaths.")
                 }
-
-            } else {
-                printOS("DLM: Missing 'add' or 'remove' action, or 'path' query item for appsPaths.")
-            }
-            break
-        case DeepLinkActions.orphanedPaths:
-            if let actionType = queryItems.first(where: { $0.name == "add" || $0.name == "remove" })?.name,
-               let pathValue = queryItems.first(where: { $0.name == "path" })?.value {
-
-                switch actionType {
-                case "add":
-                    fsm.addPathZ(pathValue)
-                case "remove":
-                    fsm.removePathZ(pathValue)
-                default:
-                    printOS("DLM: Invalid action type for orphanedPaths: \(actionType)")
+            case DeepLinkActions.orphanedPaths:
+                if let actionType = queryItems.first(where: { $0.name == "add" || $0.name == "remove" })?.name,
+                   let pathValue = queryItems.first(where: { $0.name == "path" })?.value {
+                    switch actionType {
+                    case "add":
+                        fsm.addPathZ(pathValue)
+                    case "remove":
+                        fsm.removePathZ(pathValue)
+                    default:
+                        printOS("DLM: Invalid action type for orphanedPaths: \(actionType)")
+                    }
+                } else {
+                    printOS("DLM: Missing 'add' or 'remove' action, or 'path' query item for orphanedPaths.")
                 }
-            } else {
-                printOS("DLM: Missing 'add' or 'remove' action, or 'path' query item for orphanedPaths.")
+            case DeepLinkActions.refreshAppsList:
+                if appState.canSwitchAppOrPage {
+                    reloadAppsList(appState: appState, fsm: fsm)
+                }
+            case DeepLinkActions.resetSettings:
+                showCustomAlert(
+                    title: String(localized: "Reset Settings"),
+                    message: String(localized: "An external link requested resetting all Pearcleaner settings and exclusions. Continue?"),
+                    okText: String(localized: "Reset"),
+                    style: .warning,
+                    onOk: {
+                        DispatchQueue.global(qos: .background).async {
+                            UserDefaults.standard.dictionaryRepresentation().keys.forEach(UserDefaults.standard.removeObject(forKey:))
+                        }
+                    }
+                )
+            default:
+                break
             }
-            break
-        case DeepLinkActions.refreshAppsList:
-            reloadAppsList(appState: appState, fsm: fsm)
-            break
-        case DeepLinkActions.resetSettings:
-            DispatchQueue.global(qos: .background).async {
-                UserDefaults.standard.dictionaryRepresentation().keys.forEach(UserDefaults.standard.removeObject(forKey:))
-            }
-            break
-        default:
-            break
         }
     }
 

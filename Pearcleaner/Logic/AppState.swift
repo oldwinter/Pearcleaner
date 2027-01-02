@@ -18,6 +18,183 @@ struct AutoSlimStats: Codable {
     var lastRunVersion: String
 }
 
+/// Explicit lifecycle state machine for the App Uninstall scan -> select -> confirm -> delete -> brewCleanup flow.
+enum UninstallLifecycleState: Equatable {
+    case idle
+    case scanning(scanID: UUID, appPath: URL)
+    case ready(scanID: UUID, appPath: URL)
+    case deleting(appPath: URL)
+    case brewCleaning(appPath: URL)
+
+    var isScanning: Bool {
+        if case .scanning = self { return true }
+        return false
+    }
+
+    var isDeleting: Bool {
+        if case .deleting = self { return true }
+        return false
+    }
+
+    var isBrewCleaning: Bool {
+        if case .brewCleaning = self { return true }
+        return false
+    }
+
+    var isBusyMutating: Bool {
+        isDeleting || isBrewCleaning
+    }
+}
+
+struct UninstallStateMachine {
+    private(set) var state: UninstallLifecycleState = .idle
+
+    var canSwitchAppOrPage: Bool {
+        !state.isBusyMutating
+    }
+
+    mutating func beginScan(for appPath: URL) -> UUID? {
+        guard !state.isBusyMutating else { return nil }
+        let scanID = UUID()
+        state = .scanning(scanID: scanID, appPath: appPath)
+        return scanID
+    }
+
+    mutating func completeScan(scanID: UUID, appPath: URL) -> Bool {
+        guard case .scanning(let activeID, let activePath) = state,
+              activeID == scanID,
+              activePath == appPath else {
+            return false
+        }
+        state = .ready(scanID: scanID, appPath: appPath)
+        return true
+    }
+
+    mutating func beginDelete(for appPath: URL) -> Bool {
+        guard case .ready(_, let activePath) = state, activePath == appPath else {
+            return false
+        }
+        state = .deleting(appPath: appPath)
+        return true
+    }
+
+    mutating func beginBrewCleanup(for appPath: URL) -> Bool {
+        guard case .deleting(let activePath) = state, activePath == appPath else {
+            return false
+        }
+        state = .brewCleaning(appPath: appPath)
+        return true
+    }
+
+    mutating func finishDelete(remainingFiles: Bool, appPath: URL) -> Bool {
+        guard case .deleting(let activePath) = state, activePath == appPath else {
+            return false
+        }
+        state = remainingFiles ? .ready(scanID: UUID(), appPath: appPath) : .idle
+        return true
+    }
+
+    mutating func finishBrewCleanup(for appPath: URL) -> Bool {
+        guard case .brewCleaning(let activePath) = state, activePath == appPath else {
+            return false
+        }
+        state = .idle
+        return true
+    }
+
+    mutating func reset() -> Bool {
+        guard !state.isBusyMutating else { return false }
+        state = .idle
+        return true
+    }
+}
+
+/// Explicit lifecycle state machine for the Orphaned Files scan -> select -> delete flow.
+enum OrphanLifecycleState: Equatable {
+    case idle
+    case scanning(scanID: UUID)
+    case ready
+    case deleting
+
+    var isScanning: Bool {
+        if case .scanning = self { return true }
+        return false
+    }
+
+    var isDeleting: Bool {
+        self == .deleting
+    }
+}
+
+struct OrphanStateMachine {
+    private(set) var state: OrphanLifecycleState = .idle
+
+    mutating func beginScan() -> UUID? {
+        guard !state.isDeleting else { return nil }
+        let scanID = UUID()
+        state = .scanning(scanID: scanID)
+        return scanID
+    }
+
+    mutating func completeScan(scanID: UUID) -> Bool {
+        guard case .scanning(let activeID) = state, activeID == scanID else {
+            return false
+        }
+        state = .ready
+        return true
+    }
+
+    mutating func stopScan() {
+        if case .scanning = state {
+            state = .ready
+        }
+    }
+
+    mutating func beginDelete() -> Bool {
+        guard state == .ready else { return false }
+        state = .deleting
+        return true
+    }
+
+    mutating func finishDelete() -> Bool {
+        guard state == .deleting else { return false }
+        state = .ready
+        return true
+    }
+}
+
+/// Pure selection invariants shared by FileListView, ZombieView, and unit tests.
+enum SelectionSafety {
+    static func visibleSelectedItems<T: Hashable>(selected: Set<T>, visible: [T]) -> Set<T> {
+        let visibleSet = Set(visible)
+        return selected.intersection(visibleSet)
+    }
+
+    static func areAllVisibleSelected<T: Hashable>(selected: Set<T>, visible: [T]) -> Bool {
+        guard !visible.isEmpty else { return false }
+        return visible.allSatisfy { selected.contains($0) }
+    }
+
+    static func toggleAllVisible<T: Hashable>(selected: Set<T>, visible: [T]) -> Set<T> {
+        let visibleSet = Set(visible)
+        if areAllVisibleSelected(selected: selected, visible: visible) {
+            return selected.subtracting(visibleSet)
+        } else {
+            return selected.union(visibleSet)
+        }
+    }
+
+    /// Atomically removes an excluded/linked orphan from both the displayed list and selection set.
+    static func removeItemFromListAndSelection<T: Hashable>(
+        _ item: T,
+        files: inout [T],
+        selected: inout Set<T>
+    ) {
+        selected.remove(item)
+        files.removeAll { $0 == item }
+    }
+}
+
 class AppState: ObservableObject {
     // MARK: - Singleton Instance
     static let shared = AppState()
@@ -33,6 +210,80 @@ class AppState: ObservableObject {
     @Published var sidebar: Bool = true
     @Published var showProgress: Bool = false
     @Published var isBrewCleanupInProgress: Bool = false
+    @Published private(set) var uninstallMachine = UninstallStateMachine()
+    @Published private(set) var orphanMachine = OrphanStateMachine()
+
+    var isScanningAppFiles: Bool { uninstallMachine.state.isScanning }
+    var isDeletingAppFiles: Bool { uninstallMachine.state.isDeleting }
+    var isScanningOrphans: Bool { orphanMachine.state.isScanning }
+    var isDeletingOrphans: Bool { orphanMachine.state.isDeleting }
+    var canSwitchAppOrPage: Bool { uninstallMachine.canSwitchAppOrPage && !orphanMachine.state.isDeleting }
+
+    func beginAppScan(for appPath: URL) -> UUID? {
+        guard let scanID = uninstallMachine.beginScan(for: appPath) else { return nil }
+        showProgress = true
+        return scanID
+    }
+
+    func completeAppScan(scanID: UUID, appPath: URL) -> Bool {
+        let accepted = uninstallMachine.completeScan(scanID: scanID, appPath: appPath)
+        if accepted {
+            showProgress = isScanningAppFiles || isScanningOrphans
+        }
+        return accepted
+    }
+
+    func beginAppDelete(for appPath: URL) -> Bool {
+        uninstallMachine.beginDelete(for: appPath)
+    }
+
+    func beginBrewCleanup(for appPath: URL) -> Bool {
+        guard uninstallMachine.beginBrewCleanup(for: appPath) else { return false }
+        isBrewCleanupInProgress = true
+        return true
+    }
+
+    func finishAppDelete(remainingFiles: Bool, appPath: URL) {
+        _ = uninstallMachine.finishDelete(remainingFiles: remainingFiles, appPath: appPath)
+    }
+
+    func finishBrewCleanup(for appPath: URL) {
+        _ = uninstallMachine.finishBrewCleanup(for: appPath)
+        isBrewCleanupInProgress = false
+    }
+
+    func resetAppUninstallState() -> Bool {
+        guard uninstallMachine.reset() else { return false }
+        showProgress = isScanningAppFiles || isScanningOrphans
+        return true
+    }
+
+    func beginOrphanScan() -> UUID? {
+        guard let scanID = orphanMachine.beginScan() else { return nil }
+        showProgress = true
+        return scanID
+    }
+
+    func completeOrphanScan(scanID: UUID) -> Bool {
+        let accepted = orphanMachine.completeScan(scanID: scanID)
+        if accepted {
+            showProgress = isScanningAppFiles || isScanningOrphans
+        }
+        return accepted
+    }
+
+    func stopOrphanScan() {
+        orphanMachine.stopScan()
+        showProgress = isScanningAppFiles || isScanningOrphans
+    }
+
+    func beginOrphanDelete() -> Bool {
+        orphanMachine.beginDelete()
+    }
+
+    func finishOrphanDelete() {
+        _ = orphanMachine.finishDelete()
+    }
     @Published var progressStep: Int = 0
     @Published var leftoverProgress: (String, Double) = ("", 0.0)
     @Published var finderExtensionEnabled: Bool = false
@@ -51,29 +302,27 @@ class AppState: ObservableObject {
     @Published var perAppSensitivity: [String: SearchSensitivityLevel] = [:]
 
     func getBundleSize(for appInfo: AppInfo, updateState: @escaping (Int64) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            // Step 1: Check if the size is available and not 0 in the sortedApps cache
-            if let existingAppInfo = self.sortedApps.first(where: { $0.path == appInfo.path }) {
-                if existingAppInfo.bundleSize > 0 {
-                    // Cached size is available, update the state immediately
-                    DispatchQueue.main.async {
-                        updateState(existingAppInfo.bundleSize)
-                    }
-                    return
-                }
+        let targetPath = appInfo.path
+        DispatchQueue.main.async {
+            // Step 1: Read sortedApps cache on MainActor/main queue to avoid unsynchronized data race.
+            if let existingAppInfo = self.sortedApps.first(where: { $0.path == targetPath }),
+               existingAppInfo.bundleSize > 0 {
+                updateState(existingAppInfo.bundleSize)
+                return
             }
 
-            // Step 2: If we reach here, we need to calculate the size
-            let calculatedSize = totalSizeOnDisk(for: appInfo.path)
-            DispatchQueue.main.async {
-                // Update the state and the array
-                updateState(calculatedSize)
+            // Step 2: Calculate disk size off the main queue, then write back on main.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let calculatedSize = totalSizeOnDisk(for: targetPath)
+                DispatchQueue.main.async {
+                    updateState(calculatedSize)
 
-                if let index = self.sortedApps.firstIndex(where: { $0.path == appInfo.path }) {
-                    var updatedAppInfo = self.sortedApps[index]
-                    updatedAppInfo.bundleSize = calculatedSize
-                    updatedAppInfo.arch = isOSArm() ? .arm : .intel
-                    self.sortedApps[index] = updatedAppInfo
+                    if let index = self.sortedApps.firstIndex(where: { $0.path == targetPath }) {
+                        var updatedAppInfo = self.sortedApps[index]
+                        updatedAppInfo.bundleSize = calculatedSize
+                        updatedAppInfo.arch = isOSArm() ? .arm : .intel
+                        self.sortedApps[index] = updatedAppInfo
+                    }
                 }
             }
         }

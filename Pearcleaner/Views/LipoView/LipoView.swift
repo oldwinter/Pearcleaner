@@ -280,6 +280,7 @@ struct LipoView: View {
                                         .controlSize(.mini)
                                 }
                             }
+                            .disabled(isProcessing)
                             .buttonStyle(ControlGroupButtonStyle(
                                 foregroundColor: ThemeColors.shared(for: colorScheme).accent,
                                 shape: Capsule(style: .continuous),
@@ -440,19 +441,23 @@ struct LipoView: View {
     }
 
     private func startLipo() {
-        GlobalConsoleManager.shared.appendOutput("Starting lipo operation on \(selectedApps.count) app(s)...\n", source: CurrentPage.lipo.title)
+        guard !isProcessing else { return }
+        let appsToProcess = universalApps.filter { selectedApps.contains($0.path.path) }
+        guard !appsToProcess.isEmpty else { return }
+        GlobalConsoleManager.shared.appendOutput("Starting lipo operation on \(appsToProcess.count) app(s)...\n", source: CurrentPage.lipo.title)
         isProcessing = true
         Task {
             var totalPreSize: UInt64 = 0
             var totalPostSize: UInt64 = 0
 
-            for app in universalApps where selectedApps.contains(app.path.path) {
+            for app in appsToProcess {
                 // Kill app if running before lipo'ing to prevent corruption
                 await killApp(appId: app.bundleIdentifier)
 
-                // Use the updated thinAppBundleArchitecture function with multi=true
-                let (success, sizes) = thinAppBundleArchitecture(
-                    at: app.path, of: app.arch, multi: true)
+                // Run binary thinning off MainActor to avoid blocking the UI
+                let (success, sizes) = await Task.detached(priority: .userInitiated) {
+                    thinAppBundleArchitecture(at: app.path, of: app.arch, multi: true)
+                }.value
                 if success, let sizes = sizes {
                     totalPreSize += sizes["pre"] ?? 0
                     totalPostSize += sizes["post"] ?? 0
@@ -468,9 +473,10 @@ struct LipoView: View {
                 }
             }
 
+            let actualSpaceSaved = totalPreSize > totalPostSize ? totalPreSize - totalPostSize : 0
             let overallSavings =
                 totalPreSize > 0
-                ? Int((Double(totalPreSize - totalPostSize) / Double(totalPreSize)) * 100) : 0
+                ? Int((Double(actualSpaceSaved) / Double(totalPreSize)) * 100) : 0
 
             let titleFormat = NSLocalizedString(
                 "Space Savings: %d%%\nTotal Space Saved: %@", comment: "Lipo completion title")
@@ -478,7 +484,6 @@ struct LipoView: View {
                 "The total space savings between all the lipo'd apps\nSize Before: %@\nSize After: %@",
                 comment: "Lipo completion message")
 
-            let actualSpaceSaved = totalPreSize - totalPostSize
             let title = String(
                 format: titleFormat, overallSavings, formatByte(size: Int64(actualSpaceSaved)).human
             )

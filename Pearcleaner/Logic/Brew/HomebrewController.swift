@@ -1825,9 +1825,15 @@ class HomebrewController: ObservableObject {
         var filesToDelete: [URL] = []
         var totalBytes: Int64 = 0
 
-        // 1. Everything in downloads/ folder
+        func isSymlink(_ url: URL) -> Bool {
+            (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+        }
+
+        let cacheIsSafeDir = fileManager.fileExists(atPath: cacheDir.path) && !isSymlink(cacheDir)
+
+        // 1. Everything in downloads/ folder (never follow a symlinked downloads directory)
         let downloadsDir = cacheDir.appendingPathComponent("downloads")
-        if fileManager.fileExists(atPath: downloadsDir.path) {
+        if cacheIsSafeDir && fileManager.fileExists(atPath: downloadsDir.path) && !isSymlink(downloadsDir) {
             do {
                 let downloadFiles = try fileManager.contentsOfDirectory(at: downloadsDir, includingPropertiesForKeys: nil, options: [])
                 if dryRun {
@@ -1844,27 +1850,33 @@ class HomebrewController: ObservableObject {
 
         // 2. Additional cache subdirectories (emulate brew cleanup --prune=all)
         // brew's nested_cache? removes entire directories with FileUtils.rm_rf
-        for subdirName in cacheSubdirs {
-            let subdirURL = cacheDir.appendingPathComponent(subdirName)
-            if fileManager.fileExists(atPath: subdirURL.path) {
-                if dryRun {
-                    totalBytes += totalSizeOnDisk(for: subdirURL)
-                } else {
-                    // Delete entire subdirectory (brew uses FileUtils.rm_rf on nested_cache directories)
-                    await MainActor.run {
-                        GlobalConsoleManager.shared.appendOutput("Removing \(subdirName)/\n", source: CurrentPage.homebrew.title)
+        if cacheIsSafeDir {
+            for subdirName in cacheSubdirs {
+                let subdirURL = cacheDir.appendingPathComponent(subdirName)
+                if fileManager.fileExists(atPath: subdirURL.path) && !isSymlink(subdirURL) {
+                    if dryRun {
+                        totalBytes += totalSizeOnDisk(for: subdirURL)
+                    } else {
+                        // Delete entire subdirectory (brew uses FileUtils.rm_rf on nested_cache directories)
+                        await MainActor.run {
+                            GlobalConsoleManager.shared.appendOutput("Removing \(subdirName)/\n", source: CurrentPage.homebrew.title)
+                        }
+                        filesToDelete.append(subdirURL)
                     }
-                    filesToDelete.append(subdirURL)
                 }
             }
         }
 
         // 3. Non-directory files and versioned directories in root Homebrew cache folder
-        if fileManager.fileExists(atPath: cacheDir.path) {
+        if cacheIsSafeDir {
             do {
-                let contents = try fileManager.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.isDirectoryKey], options: [])
+                let contents = try fileManager.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [])
                 for itemURL in contents {
-                    let resourceValues = try itemURL.resourceValues(forKeys: [.isDirectoryKey])
+                    let resourceValues = try itemURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    // Skip symlinks to directories at cache root so user-symlinked folders (e.g., api) aren't removed as plain files.
+                    if resourceValues.isSymbolicLink == true {
+                        continue
+                    }
 
                     if resourceValues.isDirectory == false {
                         // Skip .cleaned file (Homebrew's periodic cleanup tracker)
@@ -1889,8 +1901,8 @@ class HomebrewController: ObservableObject {
             }
         }
 
-        // 4. Everything in logs directory
-        if fileManager.fileExists(atPath: logsDir.path) {
+        // 4. Everything in logs directory (never follow a symlinked Logs/Homebrew directory)
+        if fileManager.fileExists(atPath: logsDir.path) && !isSymlink(logsDir) {
             if dryRun {
                 totalBytes += totalSizeOnDisk(for: logsDir)
             } else {

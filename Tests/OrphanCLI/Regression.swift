@@ -181,6 +181,9 @@ print("PASS linked roots, unvisited nested app directories and candidate scan er
 
 try app(extra.appendingPathComponent("Nested/Studio.app"), id: "com.fixture.studio-id", name: "Design Room")
 try app(apps.appendingPathComponent("Arc.app"), id: "a.b", name: "Arc")
+try app(apps.appendingPathComponent("Anki.app"), id: "net.ankiweb.dtop", name: "Anki")
+try app(apps.appendingPathComponent("OBS.app"), id: "com.obsproject.obs-studio", name: "OBS")
+try app(apps.appendingPathComponent("Adobe Photoshop.app"), id: "com.adobe.Photoshop", name: "Adobe Photoshop")
 try app(userApps.appendingPathComponent("UserOnly.app"), id: "org.example.personal", name: "UserOnly")
 try app(external.appendingPathComponent("Original.app"), id: "com.fixture.linked", name: "Linked App")
 try manager.createSymbolicLink(at: apps.appendingPathComponent("Shortcut.app"),
@@ -188,27 +191,51 @@ try manager.createSymbolicLink(at: apps.appendingPathComponent("Shortcut.app"),
 try app(apps.appendingPathComponent("Outer.app/Wrapper/Inner.app"), id: "com.fixture.Wrapped", name: "Inside", flat: true)
 for name in ["Signal", "org.example.Live", "ORG.EXAMPLE.LIVE.plist", "org.example.Live.savedState",
              "org.example.Live.privhelper", "com.fixture.studio-id", "Design Room", "Studio",
-             "Arc", "a.b.plist", "Outer", "Inner", "com.fixture.Wrapped", "group.shared.fixture",
+             "Arc", "a.b.plist", "Anki2", "obs-studio", "Adobe", "Outer", "Inner", "com.fixture.Wrapped", "group.shared.fixture",
              "org.example.personal", "Original", "Shortcut", "com.fixture.linked",
              "Excluded", "Contains-KeepMe", "com.apple.ignore"] {
     try directory(support.appendingPathComponent(name))
 }
+// Symlinked optional orphan root pointing to personal files must NOT be traversed into PersonalDocs.
+let personalDocs = root.appendingPathComponent("PersonalDocs")
+try directory(personalDocs)
+try Data(repeating: 0x42, count: 4096).write(to: personalDocs.appendingPathComponent("tax-return.pdf"))
+try manager.createSymbolicLink(at: unreadable, withDestinationURL: personalDocs)
+// Symlinked orphan candidate pointing to PersonalDocs must report link size (< 512B) in --dry-run, not 4096B.
+let orphanLink = support.appendingPathComponent("DeadAppAlias")
+try manager.createSymbolicLink(at: orphanLink, withDestinationURL: personalDocs)
+// Verify symlinked Wrapper directory fails closed in OrphanInventory.
+let badWrapped = extra.appendingPathComponent("Hijack.app")
+try directory(badWrapped)
+try manager.createSymbolicLink(at: badWrapped.appendingPathComponent("Wrapper"), withDestinationURL: apps)
+try scanFailure("symlinked Wrapper directory")
+try manager.removeItem(at: badWrapped)
+
 let defaultsOnly = try run(list, settings: "missing")
 check(defaultsOnly.contains("Excluded") && !defaultsOnly.contains("Signal"), defaultsOnly)
+check(!defaultsOnly.contains("tax-return.pdf"), "Symlinked scan root leaked personal files: \(defaultsOnly)")
+check(!defaultsOnly.contains("Anki2") && !defaultsOnly.contains("obs-studio") && !defaultsOnly.contains("Adobe"),
+      "Installed short-named/vendor data falsely flagged as orphan: \(defaultsOnly)")
+let linkSize = Int64((try? orphanLink.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+check(linkSize < 512, "Unexpected symlink size: \(linkSize)")
 for executable in [direct, link] {
-    let paths = [orphan.path, orphanFile.path]
+    let paths = [orphan.path, orphanLink.path, orphanFile.path].sorted()
     let listing = try run(list, via: executable, term: "dumb")
-    check(listing == paths.joined(separator: "\n") + "\n\nFound 2 orphaned files.\n\n", listing)
+    check(listing == paths.joined(separator: "\n") + "\n\nFound 3 orphaned files.\n\n", listing)
     let dry = try run(preview, via: executable)
-    check(dry.contains("Dry run:") && dry.contains("4 bytes\t\(paths[0])\n3 bytes\t\(paths[1])\n")
-          && dry.contains("Total: 2 items, approximately 7 bytes. Nothing removed."), dry)
+    let expectedTotal = 4 + 3 + linkSize
+    check(dry.contains("Dry run:") && dry.contains("4 bytes\t\(orphan.path)\n") && dry.contains("3 bytes\t\(orphanFile.path)\n")
+          && dry.contains("\(linkSize) bytes\t\(orphanLink.path)\n")
+          && dry.contains("Total: 3 items, approximately \(expectedTotal) bytes. Nothing removed."), dry)
     let actual = try run(remove, via: executable)
     check(actual.components(separatedBy: "\n").filter { $0.hasPrefix("MOCK TRASH") }
         == paths.map { "MOCK TRASH\t" + $0 }, actual)
 }
-print("PASS direct and symlink invocation, GUI exclusions, installed IDs, names, helpers, wrapped apps, previews and mock removal")
+print("PASS direct and symlink invocation, GUI exclusions, installed IDs, names, helpers, wrapped apps, symlink guards, previews and mock removal")
 try manager.removeItem(at: orphan)
+try manager.removeItem(at: orphanLink)
 try manager.removeItem(at: orphanFile)
+try manager.removeItem(at: unreadable)
 check(try run(preview).contains("Total: 0 items"), "Empty preview")
 check(try run(remove).contains("No orphaned files found"), "Empty scan called trash")
 print("PASS zero candidates and no mutation across \(runs) CLI invocations")

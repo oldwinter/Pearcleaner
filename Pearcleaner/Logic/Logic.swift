@@ -448,8 +448,11 @@ func showAppInFiles(
     @AppStorage("settings.general.searchSensitivity") var globalSensitivityLevel: SearchSensitivityLevel = .strict
 
     updateOnMain {
-        appState.showProgress = true
-        appState.appInfo = .empty
+        guard let scanID = appState.beginAppScan(for: appInfo.path) else {
+            printOS("Ignoring app scan request while deletion or cleanup is active.")
+            return
+        }
+        appState.appInfo = appInfo
         appState.selectedItems = []
 
         // Initialize per-app sensitivity from global setting if not already set
@@ -457,10 +460,14 @@ func showAppInFiles(
             appState.perAppSensitivity[appInfo.path.path] = globalSensitivityLevel
         }
 
-        // Initialize the path finder and execute its search.
-        AppPathFinder(appInfo: appInfo, locations: locations, appState: appState, sensitivityOverride: appState.perAppSensitivity[appInfo.path.path]).findPaths()
-
-        appState.appInfo = appInfo
+        // Initialize the path finder with this scan's generation token so stale scans are discarded.
+        AppPathFinder(
+            appInfo: appInfo,
+            locations: locations,
+            appState: appState,
+            sensitivityOverride: appState.perAppSensitivity[appInfo.path.path],
+            scanID: scanID
+        ).findPaths()
 
         appState.currentView = .files
     }
@@ -498,27 +505,33 @@ func moveFilesToTrashCLI(at fileURLs: [URL]) -> Bool {
 }
 
 func filterValidFiles(fileURLs: [URL]) -> [URL] {
-    let fileManager = FileManager.default
-    return fileURLs.filter { url in
-
-        // Check if file or folder exists
-        guard fileManager.fileExists(atPath: url.path) else {
-            printOS("Skipping \(url.path): File or folder does not exist.")
-            return false
+    return fileURLs.compactMap { url in
+        // Validate path BEFORE checking or mutating attributes (never unlock a blocked/protected path).
+        guard FileManagerUndo.shared.validatePath(url.path),
+              let canonical = DeletionSafety.canonicalPathPreservingFinalSymlink(url.path) else {
+            return nil
         }
 
-        // Unlock the file or folder if it is locked
-        if url.isFileLocked {
+        // Use lstat-based existence check so dangling symlinks can be removed safely.
+        guard DeletionSafety.entryExists(atPath: canonical) else {
+            printOS("Skipping \(canonical): File or folder does not exist.")
+            return nil
+        }
+
+        let canonicalURL = URL(fileURLWithPath: canonical)
+
+        // Unlock non-symlink files or folders if immutable
+        if !DeletionSafety.isSymbolicLink(atPath: canonical), canonicalURL.isFileLocked {
             do {
-                try removeImmutableAttribute(from: url)
-                printOS("Unlocked \(url.path).")
+                try removeImmutableAttribute(from: canonicalURL)
+                printOS("Unlocked \(canonical).")
             } catch {
-                printOS("Skipping \(url.path): Failed to unlock file or folder (\(error)).")
-                return false
+                printOS("Skipping \(canonical): Failed to unlock file or folder (\(error)).")
+                return nil
             }
         }
 
-        return true
+        return canonicalURL
     }
 }
 
@@ -635,18 +648,28 @@ struct LanguageInfo: Identifiable, Hashable {
 /// - Returns: Array of LanguageInfo for all languages found (excludes Base.lproj)
 func findAvailableLanguages(in appBundlePath: String) async -> [LanguageInfo] {
     let fileManager = FileManager.default
+    let bundleRootURL = URL(fileURLWithPath: appBundlePath).resolvingSymlinksInPath().standardizedFileURL
+    let bundleRootPrefix = bundleRootURL.path.hasSuffix("/") ? bundleRootURL.path : bundleRootURL.path + "/"
 
     // Find all .lproj folders in Resources, PlugIns, and Frameworks
     let searchPaths = ["Contents/Resources", "Contents/PlugIns", "Contents/Frameworks"]
     var lprojPathsByLang: [String: [URL]] = [:]
 
     for searchPath in searchPaths {
-        let fullSearchPath = URL(fileURLWithPath: appBundlePath).appendingPathComponent(searchPath)
-        guard fileManager.fileExists(atPath: fullSearchPath.path),
-              let enumerator = fileManager.enumerator(at: fullSearchPath, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { continue }
+        let fullSearchPath = bundleRootURL.appendingPathComponent(searchPath)
+        guard !DeletionSafety.isSymbolicLink(atPath: fullSearchPath.path),
+              fullSearchPath.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(bundleRootPrefix),
+              fileManager.fileExists(atPath: fullSearchPath.path),
+              let enumerator = fileManager.enumerator(at: fullSearchPath, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { continue }
 
         while let fileURL = enumerator.nextObject() as? URL {
+            if let values = try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey]), values.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
             if fileURL.pathExtension == "lproj" {
+                let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+                guard resolved.hasPrefix(bundleRootPrefix) else { continue }
                 let langCode = fileURL.deletingPathExtension().lastPathComponent
                 // Skip Base.lproj - never removable
                 if langCode != "Base" {
@@ -1149,8 +1172,10 @@ func saveURLsToFile(appState: AppState, copy: Bool = false) {
         panel.prompt = "Select Folder"
 
         if panel.runModal() == .OK, let selectedFolder = panel.url {
+            let safeName = DeletionSafety.sanitizeBundleFolderName(appState.appInfo.appName)
+            let safeVersion = DeletionSafety.sanitizeBundleFolderName(appState.appInfo.appVersion)
             let filePath = selectedFolder.appendingPathComponent(
-                "Export-\(appState.appInfo.appName)(v\(appState.appInfo.appVersion)).txt")
+                "Export-\(safeName)(v\(safeVersion)).txt")
             let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.path
             var fileContent = ""
             let sortedUrls = urls.sorted { $0.path < $1.path }
@@ -1191,7 +1216,9 @@ func exportDebugInfo(appState: AppState) {
         let filename: String
         if appState.currentView == .files && !appState.appInfo.bundleIdentifier.isEmpty {
             // App-specific debug
-            filename = "Debug-\(appState.appInfo.appName)(v\(appState.appInfo.appVersion)).txt"
+            let safeName = DeletionSafety.sanitizeBundleFolderName(appState.appInfo.appName)
+            let safeVersion = DeletionSafety.sanitizeBundleFolderName(appState.appInfo.appVersion)
+            filename = "Debug-\(safeName)(v\(safeVersion)).txt"
         } else {
             // System-only debug
             let dateFormatter = DateFormatter()
@@ -1382,9 +1409,13 @@ func launchctl(load: Bool, completion: @escaping () -> Void = {}) {
 }
 
 func createTarArchive(appState: AppState) {
-    // Filter the array to include only paths under /Users/, /Applications/, or /Library/
-    let allowedPaths = Array(appState.selectedItems).filter {
-        $0.path.starts(with: "/Users/") || $0.path.starts(with: "/Applications/")
+    // Canonicalize and filter to only paths strictly under /Users/ or /Applications/
+    let allowedPaths: [URL] = Array(appState.selectedItems).compactMap { url in
+        guard let canonical = DeletionSafety.canonicalPathPreservingFinalSymlink(url.path),
+              canonical.hasPrefix("/Users/") || canonical.hasPrefix("/Applications/") else {
+            return nil
+        }
+        return URL(fileURLWithPath: canonical)
     }
 
     guard !allowedPaths.isEmpty else {
@@ -1392,15 +1423,18 @@ func createTarArchive(appState: AppState) {
         return
     }
 
+    let safeAppName = DeletionSafety.sanitizeBundleFolderName(appState.appInfo.appName)
+
     // Create save panel
     let savePanel = NSSavePanel()
-    //    savePanel.allowedContentTypes = [.zip]
     savePanel.canCreateDirectories = true
     savePanel.showsTagField = false
 
     // Set default filename
-    savePanel.nameFieldStringValue = "Bundle-\(appState.appInfo.appName).tar"
-    savePanel.allowedContentTypes = [UTType(filenameExtension: "tar")!]
+    savePanel.nameFieldStringValue = "Bundle-\(safeAppName).tar"
+    if let tarType = UTType(filenameExtension: "tar") {
+        savePanel.allowedContentTypes = [tarType]
+    }
 
     // Show save panel
     let response = savePanel.runModal()
@@ -1409,32 +1443,33 @@ func createTarArchive(appState: AppState) {
         return
     }
 
-    do {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "Bundle-" + appState.appInfo.appName)
+    let stagingRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("Pearcleaner-Archive-\(UUID().uuidString)", isDirectory: true)
+    let tempDir = stagingRoot.appendingPathComponent("Bundle-\(safeAppName)", isDirectory: true)
 
-        // Create a temporary directory to organize the paths
+    do {
+        defer { try? FileManager.default.removeItem(at: stagingRoot) }
         try FileManager.default.createDirectory(
             at: tempDir, withIntermediateDirectories: true, attributes: nil)
 
         for path in allowedPaths {
-            // Compute the relative path for each file
             let relativePath: String
-            if path.path.starts(with: "/Users/") {
+            if path.path.hasPrefix("/Users/") {
                 relativePath = String(path.path.dropFirst("/Users/".count))
-            } else if path.path.starts(with: "/Applications/") {
+            } else if path.path.hasPrefix("/Applications/") {
                 relativePath = "Applications/" + String(path.path.dropFirst("/Applications/".count))
             } else {
                 continue
             }
 
-            // Create subdirectories as needed in the temporary directory
-            let destinationPath = tempDir.appendingPathComponent(relativePath)
+            let destinationPath = tempDir.appendingPathComponent(relativePath).standardizedFileURL
+            guard DeletionSafety.isPathStrictlyInside(destinationPath.path, directory: tempDir.path) else {
+                continue
+            }
             try FileManager.default.createDirectory(
                 at: destinationPath.deletingLastPathComponent(), withIntermediateDirectories: true,
                 attributes: nil)
 
-            // Copy the file to the corresponding relative path in the temporary directory
             try FileManager.default.copyItem(at: path, to: destinationPath)
         }
 
@@ -1449,20 +1484,18 @@ func createTarArchive(appState: AppState) {
         process.standardError = pipe
 
         try process.run()
+        try? pipe.fileHandleForWriting.close()
+        let errorData = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
 
         // Check for process errors
         if process.terminationStatus != 0 {
-            let errorData = pipe.fileHandleForReading.readDataToEndOfFile()
             let errorMessage = String(data: errorData, encoding: .utf8) ?? "Unknown error"
             throw NSError(
                 domain: "com.alienator88.Pearcleaner.archiveExport",
                 code: Int(process.terminationStatus),
                 userInfo: [NSLocalizedDescriptionKey: errorMessage])
         }
-
-        // Clean up the temporary directory
-        try FileManager.default.removeItem(at: tempDir)
 
         printOS("Archive created successfully at \(finalDestination.path)")
 

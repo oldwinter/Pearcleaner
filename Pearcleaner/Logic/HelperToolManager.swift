@@ -29,6 +29,7 @@ enum HelperToolAction {
 class HelperToolManager: ObservableObject {
     static let shared = HelperToolManager()
     private var helperConnection: NSXPCConnection?
+    private let connectionLock = NSLock()
     let helperToolIdentifier = "com.alienator88.Pearcleaner.PearcleanerHelper"
     @Published var isHelperToolInstalled: Bool = false
     @Published var message: String = String(localized: "Checking...")
@@ -53,7 +54,7 @@ class HelperToolManager: ObservableObject {
     }
 
     // Function to manage the helper tool installation/uninstallation
-    func manageHelperTool(action: HelperToolAction = .none) async {
+    func manageHelperTool(action: HelperToolAction = .none, allowRecovery: Bool = true) async {
         let plistName = "\(helperToolIdentifier).plist"
         let service = SMAppService.daemon(plistName: plistName)
         var occurredError: NSError?
@@ -74,20 +75,26 @@ class HelperToolManager: ObservableObject {
                 let isRoot = whoamiResult.0 && whoamiResult.1.trimmingCharacters(in: .whitespacesAndNewlines) == "root"
 
                 if !isRoot {
-                    // Desync detected - helper claims enabled but doesn't work
-                    printOS("Helper desync detected during install attempt, attempting auto-recovery...")
-                    updateOnMain {
-                        self.message = String(localized: "Service desynced, attempting recovery...")
+                    if allowRecovery {
+                        // Desync detected - helper claims enabled but doesn't work
+                        printOS("Helper desync detected during install attempt, attempting auto-recovery...")
+                        updateOnMain {
+                            self.message = String(localized: "Service desynced, attempting recovery...")
+                        }
+
+                        // Attempt single bounded reinstall recovery
+                        await manageHelperTool(action: .reinstall, allowRecovery: false)
+                        return // Exit early, reinstall will handle status updates
+                    } else {
+                        updateOnMain {
+                            self.message = String(localized: "Service enabled in Login Items but helper authentication failed.")
+                        }
                     }
-
-                    // Recursively call with reinstall action
-                    await manageHelperTool(action: .reinstall)
-                    return // Exit early, reinstall will handle status updates
-                }
-
-                // Helper verified working
-                updateOnMain {
-                    self.message = String(localized: "Service is already enabled.")
+                } else {
+                    // Helper verified working
+                    updateOnMain {
+                        self.message = String(localized: "Service is already enabled.")
+                    }
                 }
             default:
                 do {
@@ -115,9 +122,7 @@ class HelperToolManager: ObservableObject {
         case .uninstall:
             do {
                 try await service.unregister()
-                // Close any existing connection
-                helperConnection?.invalidate()
-                helperConnection = nil
+                invalidateConnection()
             } catch let nsError as NSError {
                 occurredError = nsError
                 printOS("Failed to unregister helper: \(nsError.localizedDescription)")
@@ -127,8 +132,7 @@ class HelperToolManager: ObservableObject {
             // Uninstall first
             do {
                 try await service.unregister()
-                helperConnection?.invalidate()
-                helperConnection = nil
+                invalidateConnection()
             } catch let nsError as NSError {
                 printOS("Reinstall: Failed to unregister: \(nsError.localizedDescription)")
             }
@@ -151,12 +155,10 @@ class HelperToolManager: ObservableObject {
             break
         }
 
-        await updateStatusMessages(with: service, occurredError: occurredError)
+        await updateStatusMessages(with: service, occurredError: occurredError, allowRecovery: allowRecovery && action != .reinstall)
         let isEnabled = (service.status == .enabled)
-        //        let whoamiResult = await runCommand("whoami", skipHelperCheck: true)
-        //        let isRoot = whoamiResult.0 && whoamiResult.1.trimmingCharacters(in: .whitespacesAndNewlines) == "root"
         updateOnMain {
-            self.isHelperToolInstalled = isEnabled// && isRoot
+            self.isHelperToolInstalled = isEnabled
             self.isInitialCheckComplete = true
         }
     }
@@ -231,25 +233,41 @@ class HelperToolManager: ObservableObject {
     }
 
 
+    private func invalidateConnection() {
+        connectionLock.lock()
+        let existing = helperConnection
+        helperConnection = nil
+        connectionLock.unlock()
+        existing?.invalidate()
+    }
+
     // Create/reuse XPC connection
     private func getConnection() -> NSXPCConnection? {
+        connectionLock.lock()
         if let connection = helperConnection {
+            connectionLock.unlock()
             return connection
         }
         let connection = NSXPCConnection(machServiceName: helperToolIdentifier, options: .privileged)
         connection.remoteObjectInterface = NSXPCInterface(with: HelperToolProtocol.self)
         connection.invalidationHandler = { [weak self] in
-            self?.helperConnection = nil
+            guard let self else { return }
+            self.connectionLock.lock()
+            if self.helperConnection === connection {
+                self.helperConnection = nil
+            }
+            self.connectionLock.unlock()
         }
         connection.resume()
         helperConnection = connection
+        connectionLock.unlock()
         return connection
     }
 
 
 
     // Helper to update helper status messages
-    func updateStatusMessages(with service: SMAppService, occurredError: NSError?) async {
+    func updateStatusMessages(with service: SMAppService, occurredError: NSError?, allowRecovery: Bool = true) async {
         if let nsError = occurredError {
             switch nsError.code {
             case kSMErrorAlreadyRegistered:
@@ -284,15 +302,20 @@ class HelperToolManager: ObservableObject {
                 let isRoot = whoamiResult.0 && whoamiResult.1.trimmingCharacters(in: .whitespacesAndNewlines) == "root"
 
                 if !isRoot {
-                    // Desync detected - try reinstall first, then nuclear reset
-                    updateOnMain {
-                        self.message = String(localized: "Service desynced, attempting recovery...")
+                    if allowRecovery {
+                        // Desync detected - attempt single bounded reinstall recovery
+                        updateOnMain {
+                            self.message = String(localized: "Service desynced, attempting recovery...")
+                        }
+
+                        await manageHelperTool(action: .reinstall, allowRecovery: false)
+                        return
+                    } else {
+                        updateOnMain {
+                            self.message = String(localized: "Service enabled but verification failed. Please reinstall or check signing.")
+                        }
+                        return
                     }
-
-                    // Try standard reinstall first
-                    await manageHelperTool(action: .reinstall)
-
-                    return // Exit early, operations will handle status updates
                 }
 
                 updateOnMain {

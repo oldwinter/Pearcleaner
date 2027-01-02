@@ -23,6 +23,7 @@ struct DeleteHistoryView: View {
             width: 700,
             height: 500,
             onClose: {
+                guard !isRestoring else { return }
                 appState.showDeleteHistory = false
             },
             content: {
@@ -75,12 +76,15 @@ struct DeleteHistoryView: View {
                 }
             },
             selectionControls: {
-                if !historyManager.history.isEmpty {
-                    Button(selectedRecords.count == historyManager.history.count ? "Deselect All" : "Select All") {
-                        if selectedRecords.count == historyManager.history.count {
+                let validRecords = historyManager.history.filter { historyManager.isRecordValid($0) }
+                let validIDs = Set(validRecords.map { $0.id })
+                let allValidSelected = !validIDs.isEmpty && validIDs.isSubset(of: selectedRecords)
+                if !validRecords.isEmpty {
+                    Button(allValidSelected ? "Deselect All" : "Select All") {
+                        if allValidSelected {
                             selectedRecords.removeAll()
                         } else {
-                            selectedRecords = Set(historyManager.history.map { $0.id })
+                            selectedRecords = validIDs
                         }
                     }
                     .buttonStyle(ControlGroupButtonStyle(
@@ -136,46 +140,49 @@ struct DeleteHistoryView: View {
     }
 
     private func restoreSelectedRecords() {
+        guard !isRestoring, appState.canSwitchAppOrPage else { return }
+        let recordsToRestore = historyManager.history.filter {
+            selectedRecords.contains($0.id) && historyManager.isRecordValid($0)
+        }
+        guard !recordsToRestore.isEmpty else { return }
         isRestoring = true
 
-        let recordsToRestore = historyManager.history.filter { selectedRecords.contains($0.id) }
-
-        Task {
+        Task { @MainActor in
             do {
                 try await historyManager.restoreRecords(recordsToRestore)
                 selectedRecords.removeAll()
                 isRestoring = false
 
-                // Refresh app list and file view (same as Undo Removal in AppCommands)
-                await MainActor.run {
-                    if appState.currentPage == .plugins {
-                        NotificationCenter.default.post(name: NSNotification.Name("PluginsViewShouldRefresh"), object: nil)
-                    } else if appState.currentPage == .fileSearch {
-                        NotificationCenter.default.post(name: NSNotification.Name("FileSearchViewShouldUndo"), object: nil)
-                    } else if appState.currentPage == .orphans {
-                        NotificationCenter.default.post(name: NSNotification.Name("ZombieViewShouldRefresh"), object: nil)
-                    } else if appState.currentPage == .packages {
-                        NotificationCenter.default.post(name: NSNotification.Name("PackagesViewShouldRefresh"), object: nil)
-                    } else if appState.currentPage == .development {
-                        NotificationCenter.default.post(name: NSNotification.Name("DevelopmentViewShouldRefresh"), object: nil)
-                    } else {
-                        // Use default non-streaming mode for undo (needs full AppInfo)
-                        loadApps(folderPaths: fsm.folderPaths)
-                        // After reload, if we're viewing files, refresh the file view
-                        if appState.currentView == .files {
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 500_000_000)
-                                showAppInFiles(appInfo: appState.appInfo, appState: appState, locations: locations)
-                            }
+                // Refresh active view cleanly (only refresh FilesView if actually on Applications/.files with valid appInfo)
+                if appState.currentPage == .plugins {
+                    NotificationCenter.default.post(name: NSNotification.Name("PluginsViewShouldRefresh"), object: nil)
+                } else if appState.currentPage == .fileSearch {
+                    NotificationCenter.default.post(name: NSNotification.Name("FileSearchViewShouldUndo"), object: nil)
+                } else if appState.currentPage == .orphans {
+                    NotificationCenter.default.post(name: NSNotification.Name("ZombieViewShouldRefresh"), object: nil)
+                } else if appState.currentPage == .packages {
+                    NotificationCenter.default.post(name: NSNotification.Name("PackagesViewShouldRefresh"), object: nil)
+                } else if appState.currentPage == .development {
+                    NotificationCenter.default.post(name: NSNotification.Name("DevelopmentViewShouldRefresh"), object: nil)
+                } else if appState.currentPage == .applications {
+                    let targetApp = appState.appInfo
+                    let shouldRefreshFiles = appState.currentView == .files && !targetApp.isEmpty
+                    loadApps(folderPaths: fsm.folderPaths)
+                    if shouldRefreshFiles {
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 500_000_000)
+                            guard appState.currentPage == .applications,
+                                  appState.currentView == .files,
+                                  appState.appInfo.path == targetApp.path,
+                                  !targetApp.isEmpty else { return }
+                            showAppInFiles(appInfo: targetApp, appState: appState, locations: locations)
                         }
                     }
                 }
 
                 // Close sheet if no history remains
                 if historyManager.history.isEmpty {
-                    await MainActor.run {
-                        appState.showDeleteHistory = false
-                    }
+                    appState.showDeleteHistory = false
                 }
             } catch {
                 printOS("❌ Failed to restore records: \(error.localizedDescription)")

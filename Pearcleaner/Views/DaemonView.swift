@@ -329,6 +329,7 @@ struct DaemonView: View {
     }
     
     private func refreshLaunchItems() {
+        guard !isLoading else { return }
         GlobalConsoleManager.shared.appendOutput("Refreshing launch services...\n", source: CurrentPage.services.title)
         isLoading = true
 
@@ -422,19 +423,19 @@ struct DaemonView: View {
     }
     
     private func scanLaunchAgents(runtimeStatus: [String: (pid: String?, status: String, isLoaded: Bool)], embeddedPlists: [String: [String]]) -> [LaunchItem] {
+        // Never expose SIP-protected /System/Library/LaunchAgents for modification or removal.
         let agentPaths = [
             "~/Library/LaunchAgents",
-            "/Library/LaunchAgents",
-            "/System/Library/LaunchAgents"
+            "/Library/LaunchAgents"
         ]
         
         return scanPlistDirectory(paths: agentPaths, type: .agent, runtimeStatus: runtimeStatus, embeddedPlists: embeddedPlists)
     }
     
     private func scanLaunchDaemons(runtimeStatus: [String: (pid: String?, status: String, isLoaded: Bool)], embeddedPlists: [String: [String]]) -> [LaunchItem] {
+        // Never expose SIP-protected /System/Library/LaunchDaemons for modification or removal.
         let daemonPaths = [
-            "/Library/LaunchDaemons",
-            "/System/Library/LaunchDaemons"
+            "/Library/LaunchDaemons"
         ]
         
         return scanPlistDirectory(paths: daemonPaths, type: .daemon, runtimeStatus: runtimeStatus, embeddedPlists: embeddedPlists)
@@ -960,31 +961,45 @@ struct LaunchItemRowView: View {
     }
     
     private func executeLaunchctlCommand(_ action: String) {
+        guard !isPerformingAction else { return }
+        let safeLabelChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-:@+"))
+        guard !item.label.isEmpty,
+              item.label.unicodeScalars.allSatisfy({ safeLabelChars.contains($0) }) else {
+            printOS("Rejected launchctl operation for unsafe service label: '\(item.label)'")
+            return
+        }
         isPerformingAction = true
 
         Task {
             let needsSudo = isDaemonOrSystemService()
             let command: String
             let domain = item.domain == "user" ? "gui/\(getuid())" : "system"
+            let hasRealPlistPath = !item.path.isEmpty &&
+                item.path != "Not found" &&
+                item.path != "Runtime Only" &&
+                item.path.hasPrefix("/")
+            let quotedPath = DeletionSafety.shellQuote(item.path)
+            let quotedService = DeletionSafety.shellQuote("\(domain)/\(item.label)")
+            let quotedLabel = DeletionSafety.shellQuote(item.label)
 
-            // Build the appropriate command based on action and privilege needs
+            // Build shell-safe launchctl command using POSIX single-quote escaping
             switch action {
             case "load":
-                if !item.path.isEmpty && item.path != "Not found" {
-                    command = needsSudo ? "sudo launchctl load '\(item.path)'" : "launchctl load '\(item.path)'"
+                if hasRealPlistPath {
+                    command = needsSudo ? "/bin/launchctl load \(quotedPath)" : "/bin/launchctl load \(quotedPath)"
                 } else {
-                    command = needsSudo ? "sudo launchctl enable \(domain)/\(item.label)" : "launchctl enable \(domain)/\(item.label)"
+                    command = "/bin/launchctl enable \(quotedService)"
                 }
             case "unload":
-                if !item.path.isEmpty && item.path != "Not found" {
-                    command = needsSudo ? "sudo launchctl unload '\(item.path)'" : "launchctl unload '\(item.path)'"
+                if hasRealPlistPath {
+                    command = "/bin/launchctl unload \(quotedPath)"
                 } else {
-                    command = needsSudo ? "sudo launchctl disable \(domain)/\(item.label)" : "launchctl disable \(domain)/\(item.label)"
+                    command = "/bin/launchctl disable \(quotedService)"
                 }
             case "kickstart":
-                command = needsSudo ? "sudo launchctl kickstart -k \(domain)/\(item.label)" : "launchctl kickstart -k \(domain)/\(item.label)"
+                command = "/bin/launchctl kickstart -k \(quotedService)"
             case "remove":
-                command = needsSudo ? "sudo launchctl remove \(item.label)" : "launchctl remove \(item.label)"
+                command = "/bin/launchctl remove \(quotedLabel)"
             default:
                 await MainActor.run {
                     isPerformingAction = false
@@ -998,11 +1013,11 @@ struct LaunchItemRowView: View {
             // Execute command based on privilege requirements
             if needsSudo {
                 // Use privileged command execution for daemons/system services
-                let result = try! await runSUCommand(
+                let result = (try? await runSUCommand(
                     command,
                     errorContext: "Daemon operation failed",
                     throwOnFailure: false
-                )
+                )) ?? (false, "Privileged execution failed")
                 success = result.0
                 output = result.1
             } else {

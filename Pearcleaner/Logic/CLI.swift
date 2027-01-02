@@ -104,10 +104,50 @@ struct PearCLI: ParsableCommand {
         }
     }
 
+    private static func isProtectedCandidate(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        let parent = url.deletingLastPathComponent().path
+        if !fm.isWritableFile(atPath: parent) {
+            return true
+        }
+        if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+            return false
+        }
+        if let attrs = try? fm.attributesOfItem(atPath: url.path), (attrs[.immutable] as? Bool) == true {
+            return true
+        }
+        return false
+    }
+
+    private static func isSafeAppBundleArgument(_ url: URL) -> Bool {
+        guard url.pathExtension.lowercased() == "app" else { return false }
+        if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+            return false
+        }
+        let lower = url.standardizedFileURL.path.lowercased()
+        let resolvedLower = url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+        for candidate in [lower, resolvedLower] {
+            if candidate.hasPrefix("/system/") ||
+                candidate == "/applications/safari.app" ||
+                candidate.hasPrefix("/applications/utilities/") {
+                return false
+            }
+        }
+        return true
+    }
+
     private static func orphanedFiles() throws -> [URL] {
         // A symlink named pear can have a different standard defaults domain.
         // Read the GUI's saved settings without initializing the writing settings manager.
-        let settings = UserDefaults.standard.persistentDomain(forName: "com.alienator88.Pearcleaner") ?? [:]
+        let persistentSettings = UserDefaults.standard.persistentDomain(forName: "com.alienator88.Pearcleaner")
+        // Running under sudo switches effective UID to root and loses the invoking user's GUI settings & ~/Applications.
+        if geteuid() == 0,
+           let sudoUser = ProcessInfo.processInfo.environment["SUDO_USER"],
+           !sudoUser.isEmpty, sudoUser != "root",
+           persistentSettings == nil {
+            throw ValidationError("Running orphan commands under sudo cannot read \(sudoUser)'s Pearcleaner settings or ~/Applications. Run without sudo and use Pearcleaner's privileged helper instead. Nothing removed.")
+        }
+        let settings = persistentSettings ?? [:]
         let defaults = FolderSettingsManager.defaultAppPaths
         guard let roots = (settings["settings.folders.apps"] ?? defaults) as? [String],
               !roots.isEmpty, roots.allSatisfy({ $0.hasPrefix("/") }),
@@ -147,9 +187,13 @@ struct PearCLI: ParsableCommand {
         @Argument(help: "Path to the application")
         var path: String
 
-        func run() async throws {
-            // Convert the provided string path to a URL
-            let url = URL(fileURLWithPath: path)
+        func run() throws {
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+
+            guard PearCLI.isSafeAppBundleArgument(url) else {
+                printOS("Error: Refusing to uninstall non-app, symlink, or restricted system bundle: \(path)\n")
+                Foundation.exit(1)
+            }
 
             // Fetch the app info and safely unwrap
             guard let appInfo = AppInfoFetcher.getAppInfo(atPath: url) else {
@@ -157,8 +201,18 @@ struct PearCLI: ParsableCommand {
                 Foundation.exit(1)
             }
 
+            if PearCLI.isProtectedCandidate(appInfo.path) && !HelperToolManager.shared.isHelperToolInstalled {
+                printOS("Protected application bundle detected. Nothing removed.\n")
+                Foundation.exit(1)
+            }
+
             // Kill app before deletion
-            await killApp(appId: appInfo.bundleIdentifier)
+            let killSemaphore = DispatchSemaphore(value: 0)
+            Task {
+                await killApp(appId: appInfo.bundleIdentifier)
+                killSemaphore.signal()
+            }
+            killSemaphore.wait()
 
             let success = moveFilesToTrashCLI(at: [appInfo.path])
 
@@ -181,9 +235,13 @@ struct PearCLI: ParsableCommand {
         @Argument(help: "Path to the application")
         var path: String
 
-        func run() async throws {
-            // Convert the provided string path to a URL
-            let url = URL(fileURLWithPath: path)
+        func run() throws {
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+
+            guard PearCLI.isSafeAppBundleArgument(url) else {
+                printOS("Error: Refusing to uninstall non-app, symlink, or restricted system bundle: \(path)")
+                Foundation.exit(1)
+            }
 
             // Fetch the app info and safely unwrap
             guard let appInfo = AppInfoFetcher.getAppInfo(atPath: url) else {
@@ -197,15 +255,16 @@ struct PearCLI: ParsableCommand {
             // Call findPaths to get the Set of URLs
             let foundPaths = appPathFinder.findPathsCLI()
 
-            // Check if any file is protected (non-writable)
+            // Check if any file is protected (checks parent writability without following symlinks)
             let protectedFiles = foundPaths.filter {
-                !FileManager.default.isWritableFile(atPath: $0.path)
+                PearCLI.isProtectedCandidate($0)
             }
 
             // If protected files are found, echo message and exit
             if !protectedFiles.isEmpty && !HelperToolManager.shared.isHelperToolInstalled {
+                let quotedPath = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
                 printOS("Protected files detected. Please run this command with sudo:\n")
-                printOS("sudo pearcleaner uninstall-all \(path)")
+                printOS("sudo pear uninstall-all \(quotedPath)")
                 printOS("\nProtected files:\n")
                 for file in protectedFiles {
                     printOS(file.path)
@@ -214,7 +273,12 @@ struct PearCLI: ParsableCommand {
             }
 
             // Kill app before deletion
-            await killApp(appId: appInfo.bundleIdentifier)
+            let killSemaphore = DispatchSemaphore(value: 0)
+            Task {
+                await killApp(appId: appInfo.bundleIdentifier)
+                killSemaphore.signal()
+            }
+            killSemaphore.wait()
 
             let success = moveFilesToTrashCLI(at: Array(foundPaths))
 
@@ -256,9 +320,9 @@ struct PearCLI: ParsableCommand {
                 return
             }
 
-            // Check if any file is protected (non-writable)
+            // Check if any file is protected (checks parent writability without following symlinks)
             let protectedFiles = foundPaths.filter {
-                !FileManager.default.isWritableFile(atPath: $0.path)
+                PearCLI.isProtectedCandidate($0)
             }
 
             // If protected files are found, echo message and exit
@@ -381,7 +445,9 @@ struct PearCLI: ParsableCommand {
 
         // Helper function to check if privileged helper is enabled
         private func isHelperEnabled() async -> Bool {
-            let result = try! await runSUCommand("whoami", skipHelperCheck: true)
+            guard let result = try? await runSUCommand("whoami", skipHelperCheck: true) else {
+                return false
+            }
             return result.0 && result.1.trimmingCharacters(in: .whitespacesAndNewlines) == "root"
         }
     }

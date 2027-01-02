@@ -128,7 +128,7 @@ struct ZombieView: View {
                         }
                         .padding(.vertical)
 
-                        if memoizedFiles.isEmpty && !appState.showProgress {
+                        if memoizedFiles.isEmpty && !appState.isScanningOrphans {
                             VStack {
                                 Spacer()
                                 Text("No orphaned files found")
@@ -148,7 +148,14 @@ struct ZombieView: View {
                                         ForEach(Array(memoizedFiles.enumerated()), id: \.element) { index, file in
                                             if let fileSize = appState.zombieFile.fileSize[file], let fileIcon = appState.zombieFile.fileIcon[file], let iconImage = fileIcon.map(Image.init(nsImage:)) {
                                                 VStack(spacing: 0) {
-                                                    ZombieFileDetailsItem(size: fileSize, icon: iconImage, path: file, memoizedFiles: $memoizedFiles, isSelected: self.binding(for: file))
+                                                    ZombieFileDetailsItem(
+                                                        size: fileSize,
+                                                        icon: iconImage,
+                                                        path: file,
+                                                        memoizedFiles: $memoizedFiles,
+                                                        selectedZombieItemsLocal: $selectedZombieItemsLocal,
+                                                        isSelected: self.binding(for: file)
+                                                    )
 
                                                     if index < memoizedFiles.count - 1 {
                                                         Divider()
@@ -172,7 +179,8 @@ struct ZombieView: View {
                                                     toggleZombieCategorySelection(group)
                                                 },
                                                 fileItemBinding: binding(for:),
-                                                memoizedFiles: $memoizedFiles
+                                                memoizedFiles: $memoizedFiles,
+                                                selectedZombieItemsLocal: $selectedZombieItemsLocal
                                             )
 
                                             if group.category != categorizedZombieFiles.last?.category {
@@ -202,17 +210,24 @@ struct ZombieView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(.horizontal, 20)
                     .safeAreaInset(edge: .bottom) {
-                        if !selectedZombieItemsLocal.isEmpty {
+                        let visibleSelected = SelectionSafety.visibleSelectedItems(
+                            selected: selectedZombieItemsLocal,
+                            visible: memoizedFiles
+                        )
+                        let allVisibleSelected = SelectionSafety.areAllVisibleSelected(
+                            selected: selectedZombieItemsLocal,
+                            visible: memoizedFiles
+                        )
+                        if !visibleSelected.isEmpty {
                             HStack {
                                 Spacer()
 
                                 HStack(spacing: 10) {
-                                    Button(selectedZombieItemsLocal.count == memoizedFiles.count ? "Deselect All" : "Select All") {
-                                        if selectedZombieItemsLocal.count == memoizedFiles.count {
-                                            selectedZombieItemsLocal.removeAll()
-                                        } else {
-                                            selectedZombieItemsLocal = Set(memoizedFiles)
-                                        }
+                                    Button(allVisibleSelected ? "Deselect All" : "Select All") {
+                                        selectedZombieItemsLocal = SelectionSafety.toggleAllVisible(
+                                            selected: visibleSelected,
+                                            visible: memoizedFiles
+                                        )
                                         updateTotalSizes()
                                     }
                                     .buttonStyle(ControlGroupButtonStyle(
@@ -221,11 +236,13 @@ struct ZombieView: View {
                                         level: .primary,
                                         skipControlGroup: true
                                     ))
+                                    .disabled(appState.isDeletingOrphans || appState.isScanningOrphans)
 
                                     Divider().frame(height: 10)
 
                                     Menu {
-                                        Button("Exclude \(selectedZombieItemsLocal.count) Selected") {
+                                        Button("Exclude \(visibleSelected.count) Selected") {
+                                            selectedZombieItemsLocal = visibleSelected
                                             excludeAllSelectedItems()
                                         }
                                         .help("This will exclude selected items from future scans. Exclusion list can be edited from Settings > Folders tab or the sidebar in this view.")
@@ -233,6 +250,7 @@ struct ZombieView: View {
                                         Menu("Link Selected to App") {
                                             ForEach(appState.sortedApps, id: \.id) { app in
                                                 Button(app.appName) {
+                                                    selectedZombieItemsLocal = visibleSelected
                                                     linkSelectedItemsToApp(app.path)
                                                 }
                                             }
@@ -247,18 +265,21 @@ struct ZombieView: View {
                                         level: .primary,
                                         skipControlGroup: true
                                     ))
+                                    .disabled(appState.isDeletingOrphans || appState.isScanningOrphans)
 
                                     Divider().frame(height: 10)
 
                                     Button {
+                                        selectedZombieItemsLocal = visibleSelected
                                         handleUninstallAction()
                                     } label: {
                                         Label {
-                                            Text("Delete \(selectedZombieItemsLocal.count) Selected")
+                                            Text("Delete \(visibleSelected.count) Selected")
                                         } icon: {
                                             Image(systemName: "trash")
                                         }
                                     }
+                                    .disabled(appState.isDeletingOrphans || appState.isScanningOrphans)
                                     .buttonStyle(ControlGroupButtonStyle(
                                         foregroundColor: ThemeColors.shared(for: colorScheme).accent,
                                         shape: Capsule(style: .continuous),
@@ -326,6 +347,20 @@ struct ZombieView: View {
                 startFileScan()
             }
         }
+        .onDisappear {
+            stopSearch()
+        }
+        .onChange(of: searchZ) { _ in
+            // Prune search-hidden selections so invisible orphans are never deleted.
+            let pruned = SelectionSafety.visibleSelectedItems(
+                selected: selectedZombieItemsLocal,
+                visible: memoizedFiles
+            )
+            if pruned != selectedZombieItemsLocal {
+                selectedZombieItemsLocal = pruned
+                updateTotalSizes()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ZombieViewShouldRefresh"))) { _ in
             // Refresh orphaned files search
             startSearch()
@@ -373,7 +408,7 @@ struct ZombieView: View {
                 }
                 .help("Sort by \(selectedSort.title). Click to cycle through options")
 
-                if appState.showProgress {
+                if appState.isScanningOrphans {
                     Button {
                         stopSearch()
                     } label: {
@@ -385,6 +420,7 @@ struct ZombieView: View {
                     } label: {
                         Label("Refresh", systemImage: "arrow.counterclockwise")
                     }
+                    .disabled(appState.isDeletingOrphans)
                 }
 
                 Button {
@@ -406,19 +442,34 @@ struct ZombieView: View {
     }
 
     private func startSearch() {
+        guard !appState.isDeletingOrphans else { return }
         GlobalConsoleManager.shared.appendOutput("Starting orphan file search...\n", source: CurrentPage.orphans.title)
         updateOnMain {
+            // Stop any prior searcher before starting a new one so overlapping scans cannot race.
+            currentSearcher?.stop()
+            currentSearcher = nil
+
+            guard let scanID = appState.beginOrphanScan() else { return }
             appState.zombieFile = .empty
-            appState.showProgress = true
             selectedZombieItemsLocal.removeAll()
 
-            let searcher = ReversePathsSearcher(appState: appState, locations: locations, fsm: fsm, sortedApps: appState.sortedApps, streamingMode: true)
+            let searcher = ReversePathsSearcher(
+                appState: appState,
+                locations: locations,
+                fsm: fsm,
+                sortedApps: appState.sortedApps,
+                streamingMode: true,
+                scanID: scanID
+            )
             currentSearcher = searcher
 
             searcher.reversePathsSearch {
                 updateOnMain {
+                    guard appState.completeOrphanScan(scanID: scanID) else { return }
+                    if self.currentSearcher === searcher {
+                        self.currentSearcher = nil
+                    }
                     self.lastRefreshDate = Date()
-                    self.currentSearcher = nil
                     GlobalConsoleManager.shared.appendOutput("✓ Completed orphan file search\n", source: CurrentPage.orphans.title)
                 }
             }
@@ -426,10 +477,11 @@ struct ZombieView: View {
     }
 
     private func stopSearch() {
+        guard currentSearcher != nil || appState.isScanningOrphans else { return }
         GlobalConsoleManager.shared.appendOutput("Stopping orphan search...\n", source: CurrentPage.orphans.title)
         currentSearcher?.stop()
         updateOnMain {
-            appState.showProgress = false
+            appState.stopOrphanScan()
             currentSearcher = nil
             GlobalConsoleManager.shared.appendOutput("✓ Orphan search stopped\n", source: CurrentPage.orphans.title)
         }
@@ -440,41 +492,50 @@ struct ZombieView: View {
     }
 
     private func handleUninstallAction() {
-        showCustomAlert(enabled: confirmAlert, title: String(localized: "Warning"), message: String(localized: "Are you sure you want to remove these files?"), style: .warning, onOk: {
-            Task {
-                GlobalConsoleManager.shared.appendOutput("Starting deletion of \(selectedZombieItemsLocal.count) orphaned file(s)...\n", source: CurrentPage.orphans.title)
+        let visibleSelected = SelectionSafety.visibleSelectedItems(
+            selected: selectedZombieItemsLocal,
+            visible: memoizedFiles
+        )
+        guard !visibleSelected.isEmpty,
+              !appState.isDeletingOrphans,
+              !appState.isScanningOrphans else {
+            return
+        }
+        let selectedItemsArray = Array(visibleSelected)
+        let confirmMessage = String(localized: "Are you sure you want to remove \(selectedItemsArray.count) orphaned file(s)?")
 
-                let selectedItemsArray = Array(selectedZombieItemsLocal)
+        showCustomAlert(enabled: confirmAlert, title: String(localized: "Warning"), message: confirmMessage, style: .warning, onOk: {
+            Task { @MainActor in
+                guard appState.beginOrphanDelete() else { return }
+                defer { appState.finishOrphanDelete() }
+
+                GlobalConsoleManager.shared.appendOutput("Starting deletion of \(selectedItemsArray.count) orphaned file(s)...\n", source: CurrentPage.orphans.title)
                 let bundleName = "Orphaned Files (\(selectedItemsArray.count))"
 
-                let result = FileManagerUndo.shared.deleteFiles(at: selectedItemsArray, bundleName: bundleName)
+                let result = await Task.detached(priority: .userInitiated) {
+                    FileManagerUndo.shared.deleteFiles(at: selectedItemsArray, bundleName: bundleName)
+                }.value
+
                 if result {
                     GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(selectedItemsArray.count) orphaned file(s)\n", source: CurrentPage.orphans.title)
 
-                    if selectedZombieItemsLocal.count == appState.zombieFile.fileSize.keys.count {
-                        updateOnMain {
-                            appState.zombieFile = .empty
-                            searchZ = ""
-                            withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                                appState.currentView = .empty
-                            }
+                    let deletedSet = Set(selectedItemsArray)
+                    let allExistingKeys = Set(appState.zombieFile.fileSize.keys)
 
-                        }
-                    } else {
-                        // Remove items from the list
-                        appState.zombieFile.fileSize = appState.zombieFile.fileSize.filter { !selectedZombieItemsLocal.contains($0.key) }
-                        appState.zombieFile.fileIcon = appState.zombieFile.fileIcon.filter { !selectedZombieItemsLocal.contains($0.key) }
-
-                        // Clear the selection
+                    if deletedSet.isSuperset(of: allExistingKeys) {
+                        appState.zombieFile = .empty
                         selectedZombieItemsLocal.removeAll()
-
-                        // Update memoized files and total sizes
+                        memoizedFiles.removeAll()
+                        searchZ = ""
+                        updateTotalSizes()
+                    } else {
+                        appState.zombieFile.fileSize = appState.zombieFile.fileSize.filter { !deletedSet.contains($0.key) }
+                        appState.zombieFile.fileIcon = appState.zombieFile.fileIcon.filter { !deletedSet.contains($0.key) }
+                        selectedZombieItemsLocal.subtract(deletedSet)
                         updateMemoizedFiles(for: searchZ, selectedSort: selectedSort, force: true)
                     }
                 }
-
             }
-
         })
     }
 
@@ -692,6 +753,7 @@ struct ZombieFileDetailsItem: View {
     let icon: Image?
     let path: URL
     @Binding var memoizedFiles: [URL]
+    @Binding var selectedZombieItemsLocal: Set<URL>
 
     @Binding var isSelected: Bool
 
@@ -780,18 +842,16 @@ struct ZombieFileDetailsItem: View {
                             ZombieFileStorage.shared.removeAssociation(appPath: app.path, zombieFilePath: path)
                             fsm.removePathZ(path.path)
                         } else {
-                            // Linking - add association and exclude (same as exclude button)
+                            // Linking - add association and exclude, removing from BOTH list and selection atomically
                             ZombieFileStorage.shared.addAssociation(appPath: app.path, zombieFilePath: path)
-                            
-                            // Run the same exclude code
                             fsm.addPathZ(path.path)
-                            memoizedFiles.removeAll { $0 == path }
+                            SelectionSafety.removeItemFromListAndSelection(
+                                path,
+                                files: &memoizedFiles,
+                                selected: &selectedZombieItemsLocal
+                            )
                             appState.zombieFile.fileSize.removeValue(forKey: path)
                             appState.zombieFile.fileIcon.removeValue(forKey: path)
-                            
-                            if isSelected {
-                                isSelected = false
-                            }
                         }
                     } label: {
                         HStack {
@@ -805,15 +865,14 @@ struct ZombieFileDetailsItem: View {
             }
             Button("Exclude") {
                 fsm.addPathZ(path.path)
-                // Remove from memoizedFiles
-                memoizedFiles.removeAll { $0 == path }
-                // Also remove from selectedZombieItemsLocal if it exists
+                // Remove from BOTH selection and memoizedFiles atomically so an excluded file can never remain selected.
+                SelectionSafety.removeItemFromListAndSelection(
+                    path,
+                    files: &memoizedFiles,
+                    selected: &selectedZombieItemsLocal
+                )
                 appState.zombieFile.fileSize.removeValue(forKey: path)
                 appState.zombieFile.fileIcon.removeValue(forKey: path)
-                // Use @EnvironmentObject to access the parent's selectedZombieItemsLocal
-                if isSelected {
-                    isSelected = false
-                }
             }
             .help("This adds the file/folder to the Exclusions list. Edit the exclusions list from Settings > Folders tab")
         }

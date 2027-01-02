@@ -250,6 +250,7 @@ struct ZombieFileCategoryView: View {
     let onToggleSelection: () -> Void
     let fileItemBinding: (URL) -> Binding<Bool>
     @Binding var memoizedFiles: [URL]
+    @Binding var selectedZombieItemsLocal: Set<URL>
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -313,6 +314,7 @@ struct ZombieFileCategoryView: View {
                                     icon: iconImage,
                                     path: path,
                                     memoizedFiles: $memoizedFiles,
+                                    selectedZombieItemsLocal: $selectedZombieItemsLocal,
                                     isSelected: fileItemBinding(path)
                                 )
                                 .padding(.leading, 35) // Indent files under category
